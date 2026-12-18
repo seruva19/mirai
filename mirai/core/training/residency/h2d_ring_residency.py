@@ -86,6 +86,18 @@ class FlatRingModuleResidency:
         return self._total_bytes
 
     @property
+    def host_bytes(self) -> int:
+        """Unique physical host-RAM backing retained by this ring unit."""
+        if self._cpu_flat is None:
+            return 0
+        return int(self._cpu_flat.untyped_storage().nbytes())
+
+    @property
+    def device_bytes(self) -> int:
+        """Ring units view preallocated pool slots counted in ring_buffer_bytes."""
+        return 0
+
+    @property
     def pinned_bytes(self) -> int:
         return self._pinned_bytes
 

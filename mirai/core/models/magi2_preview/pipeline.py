@@ -282,6 +282,9 @@ class Magi2ResidencyRequest:
     block_residency_priority: str
     block_swap_transfer_strategy: str
     offload_dir: str | None
+    block_swap_adaptive_budget: bool = False
+    block_swap_adaptive_target_free_gib: float = 0.0
+    residency_exclusive_vram_ram: bool = False
 
 
 class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
@@ -375,6 +378,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_zero_copy_reads = bool(
             getattr(memory_config, "packed_stream_zero_copy_reads", False)
         )
+        self._packed_stream_io_uring_flags = tuple(
+            getattr(memory_config, "packed_stream_io_uring_flags", ()) or ()
+        )
+        self._packed_stream_write_combined_staging = bool(
+            getattr(memory_config, "packed_stream_write_combined_staging", False)
+        )
+        self._packed_stream_cuda_batch_copy = bool(
+            getattr(memory_config, "packed_stream_cuda_batch_copy", False)
+        )
         self._packed_stream_cache_eviction = str(
             getattr(memory_config, "packed_stream_cache_eviction", "lru") or "lru"
         ).strip().lower()
@@ -384,6 +396,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_lossless_pages = getattr(memory_config, "packed_stream_lossless_pages", False)
         self._packed_adaptive_backward = getattr(memory_config, "packed_stream_adaptive_backward", False)
         self._packed_share_host_runs = getattr(memory_config, "packed_stream_share_host_runs", False)
+        self._packed_stream_cache_exclusive_vram = bool(
+            getattr(memory_config, "residency_exclusive_vram_ram", False)
+        )
         self._moe_device_group_offsets = bool(
             getattr(memory_config, "moe_device_group_offsets", False)
         )
@@ -1605,10 +1620,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             stream_lossless_pages=getattr(self, "_packed_lossless_pages", False),
             stream_adaptive_backward=getattr(self, "_packed_adaptive_backward", False),
+            stream_cache_exclusive_vram=getattr(self, "_packed_stream_cache_exclusive_vram", False),
             stream_share_host_runs=getattr(self, "_packed_share_host_runs", False),
             stream_gds_batch_depth=getattr(self, "_packed_stream_gds_batch_depth", 0),
             stream_gds_vram_lookahead_slots=getattr(self, "_packed_stream_gds_vram_lookahead_slots", 0),
             stream_gds_allow_compat=getattr(self, "_packed_stream_gds_allow_compat", False),
+            stream_io_uring_flags=getattr(self, "_packed_stream_io_uring_flags", ()),
+            stream_write_combined_staging=getattr(self, "_packed_stream_write_combined_staging", False),
+            stream_cuda_batch_copy=getattr(self, "_packed_stream_cuda_batch_copy", False),
             require_native_nvfp4_layout=getattr(self, "_native_nvfp4_layout", False),
             nvfp4_scale_rule=getattr(self, "_nvfp4_scale_rule", "standard"),
             rotation_selection=getattr(self, "_expert_quantization_rotation", "off"),
@@ -1640,14 +1659,41 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         for handle in handles:
             handle.remove()
         self._overlap_telemetry_hooks = ()
+        self._drain_active_overlap_scopes()
+
+    def _drain_active_overlap_scopes(self) -> None:
         active_scopes = getattr(self, "_active_overlap_scopes", None)
         if active_scopes:
             while active_scopes:
-                scope = active_scopes.pop()
+                entry = active_scopes.pop()
+                scope = entry[1] if isinstance(entry, tuple) else entry
+                if scope is None:
+                    continue
                 try:
                     scope.__exit__(None, None, None)
                 except Exception:
                     pass
+        self._overlap_block_forward_depth = 0
+
+    def _drain_active_block_swap_indices(self) -> None:
+        active = getattr(self, "_active_block_swap_indices", None)
+        manager = getattr(self, "_block_swap_manager", None)
+        if active:
+            while active:
+                idx = active.pop()
+                if manager is not None:
+                    try:
+                        manager.after_block(idx)
+                    except Exception:
+                        pass
+
+    @contextmanager
+    def _runtime_forward_scope(self):
+        try:
+            yield
+        finally:
+            self._drain_active_overlap_scopes()
+            self._drain_active_block_swap_indices()
 
     def _configure_overlap_telemetry_hooks(self, transformer: Any) -> None:
         self._clear_overlap_telemetry_hooks()
@@ -1667,11 +1713,29 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             return
         active_scopes: list[Any] = []
         self._active_overlap_scopes = active_scopes
+        self._overlap_block_forward_depth = 0
         handles = []
+
+        def _block_pre_hook(_mod: Any, _inputs: tuple[Any, ...]) -> None:
+            self._overlap_block_forward_depth = int(getattr(self, "_overlap_block_forward_depth", 0)) + 1
+
+        def _block_post_hook(_mod: Any, _inputs: tuple[Any, ...], _output: Any) -> None:
+            self._overlap_block_forward_depth = max(0, int(getattr(self, "_overlap_block_forward_depth", 0)) - 1)
+
+        handles.append(block.register_forward_pre_hook(_block_pre_hook))
+        handles.append(block.register_forward_hook(_block_post_hook))
         for idx, layer in enumerate(layers):
             block_id = f"block.layers.{idx}"
 
             def _pre_hook(_mod: Any, inputs: tuple[Any, ...], _bid: str = block_id) -> None:
+                # Skip gradient-checkpointing backward recomputation passes so
+                # block compute time is never double-counted per forward pass.
+                if bool(getattr(block, "gradient_checkpointing", False)) and int(
+                    getattr(self, "_overlap_block_forward_depth", 0)
+                ) <= 0:
+                    return
+                if telemetry._active_compute_block.get() == _bid:
+                    return
                 first = inputs[0] if inputs else None
                 stream = (
                     torch.cuda.current_stream(first.device)
@@ -1680,11 +1744,13 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 )
                 scope = telemetry.block_compute_scope(_bid, stream=stream)
                 scope.__enter__()
-                active_scopes.append(scope)
+                active_scopes.append((_bid, scope))
 
-            def _post_hook(_mod: Any, _inputs: tuple[Any, ...], _output: Any) -> None:
-                if active_scopes:
-                    scope = active_scopes.pop()
+            def _post_hook(
+                _mod: Any, _inputs: tuple[Any, ...], _output: Any, _bid: str = block_id
+            ) -> None:
+                if active_scopes and active_scopes[-1][0] == _bid:
+                    _, scope = active_scopes.pop()
                     scope.__exit__(None, None, None)
 
             handles.append(layer.register_forward_pre_hook(_pre_hook))
@@ -2547,6 +2613,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         block_swap_prefetch_depth: int = 1,
         block_residency_priority: str = "index",
         block_swap_transfer_strategy: str = "per_tensor",
+        block_swap_adaptive_budget: bool = False,
+        block_swap_adaptive_target_free_gib: float = 0.0,
+        residency_exclusive_vram_ram: bool = False,
         execution_mode: WeightResidencyExecutionMode | str = (
             WeightResidencyExecutionMode.TRAINING
         ),
@@ -2585,6 +2654,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             block_residency_priority=str(block_residency_priority),
             block_swap_transfer_strategy=str(block_swap_transfer_strategy),
             offload_dir=resolved_offload_dir,
+            block_swap_adaptive_budget=bool(block_swap_adaptive_budget),
+            block_swap_adaptive_target_free_gib=float(block_swap_adaptive_target_free_gib),
+            residency_exclusive_vram_ram=bool(residency_exclusive_vram_ram),
         )
         manager = BlockSwapManager(
             total_blocks=count,
@@ -2596,11 +2668,23 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             block_residency_priority=block_residency_priority,
             block_swap_transfer_strategy=block_swap_transfer_strategy,
             disk_offload_dir=resolved_offload_dir,
+            adaptive_swap=bool(block_swap_adaptive_budget),
+            adaptive_target_free_vram_bytes=int(round(float(block_swap_adaptive_target_free_gib) * (1024 ** 3))),
+            exclusive_vram_ram=bool(residency_exclusive_vram_ram),
         ) if enabled else None
         self._release_block_swap_binding()
         self._weight_residency_execution_mode = phase
         self._residency_request = request
         self._block_swap_manager = manager
+        self._packed_stream_cache_exclusive_vram = bool(residency_exclusive_vram_ram)
+        seen_readers: set[int] = set()
+        for store in getattr(self, "_expert_stores", {}).values():
+            view = getattr(store, "_packed_range_reader", None)
+            reader = getattr(view, "reader", view) if view is not None else None
+            setter = getattr(reader, "set_exclusive_vram", None)
+            if callable(setter) and id(reader) not in seen_readers:
+                seen_readers.add(id(reader))
+                setter(bool(residency_exclusive_vram_ram))
 
     def _release_block_swap_binding(self) -> None:
         handles = getattr(self, "_block_hook_handles", None)
@@ -2792,26 +2876,44 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         for handle in self._block_hook_handles:
             handle.remove()
         self._block_hook_handles.clear()
+        active_swaps: list[int] = []
+        self._active_block_swap_indices = active_swaps
         for index, layer in units:
-            self._block_hook_handles.append(
-                layer.register_forward_pre_hook(
-                    lambda _module, _args, idx=index: self._block_swap_manager.before_block(idx)
-                )
-            )
-            self._block_hook_handles.append(
-                layer.register_forward_hook(
-                    lambda _module, _args, output, idx=index: (
-                        self._block_swap_manager.after_block(idx), output
-                    )[1]
-                )
-            )
+            def _swap_pre(_module: Any, _args: Any, idx: int = index) -> None:
+                self._block_swap_manager.before_block(idx)
+                active_swaps.append(idx)
+
+            def _swap_post(_module: Any, _args: Any, output: Any, idx: int = index) -> Any:
+                if active_swaps and active_swaps[-1] == idx:
+                    active_swaps.pop()
+                self._block_swap_manager.after_block(idx)
+                return output
+
+            self._block_hook_handles.append(layer.register_forward_pre_hook(_swap_pre))
+            self._block_hook_handles.append(layer.register_forward_hook(_swap_post))
 
     def flush_runtime_offloads(self) -> None:
+        self._drain_active_overlap_scopes()
+        self._drain_active_block_swap_indices()
         if self._block_swap_manager is not None:
             self._block_swap_manager.finish_backward()
 
+    def _stream_cache_churn_rate(self) -> float:
+        mapping = getattr(self, "_stream_mapping", None)
+        cache = getattr(mapping, "_cache", None) if mapping is not None else None
+        if cache is None:
+            return 0.0
+        hits = int(getattr(cache, "hits", 0))
+        misses = int(getattr(cache, "misses", 0))
+        evictions = int(getattr(cache, "evictions", 0))
+        total = hits + misses
+        return float(evictions) / float(total) if total > 0 else 0.0
+
     def finish_backward_offloads(self) -> None:
         self.flush_runtime_offloads()
+        manager = self._block_swap_manager
+        if manager is not None and getattr(manager, "adaptive_swap", False):
+            manager.maybe_adapt_swap_budget(churn_rate=self._stream_cache_churn_rate())
 
     def get_block_swap_state(self) -> dict[str, Any]:
         if self._block_swap_manager is None:
@@ -2968,24 +3070,18 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
         if prefetch_active and runtime.planner is not None:
             timestep_bin = runtime.planner.bin_for_timestep(float(timestep.detach().float().mean().cpu()), 1.0)
-        if prefetch_active:
-            if getattr(self, "_expert_contextual_lookahead", False):
-                runtime.begin_step(timestep_bin, metadata=(packed[1], packed[2], timestep, packed[3].cu_seqlens_q))
-            else:
-                runtime.begin_step(timestep_bin)
+        step_started = False
         try:
-            with self._inference_decoupled_topk_timestep(timestep):
+            if prefetch_active:
+                if getattr(self, "_expert_contextual_lookahead", False):
+                    runtime.begin_step(timestep_bin, metadata=(packed[1], packed[2], timestep, packed[3].cu_seqlens_q))
+                else:
+                    runtime.begin_step(timestep_bin)
+                step_started = True
+            with self._runtime_forward_scope(), self._inference_decoupled_topk_timestep(timestep):
                 prediction = self.transformer(*packed)
         finally:
-            active_scopes = getattr(self, "_active_overlap_scopes", None)
-            if active_scopes:
-                while active_scopes:
-                    scope = active_scopes.pop()
-                    try:
-                        scope.__exit__(None, None, None)
-                    except Exception:
-                        pass
-            if prefetch_active:
+            if step_started:
                 runtime.finish_step(timestep_bin)
         video, audio_prediction = self.data_proxy.process_output(prediction)
         self._last_audio_prediction = audio_prediction
@@ -3159,7 +3255,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         def resident_forward(model_input):
             packed = self.data_proxy.process_input(model_input)
-            with self._inference_decoupled_topk_timestep(model_input.t):
+            with self._runtime_forward_scope(), self._inference_decoupled_topk_timestep(model_input.t):
                 if replay is not None:
                     replay.begin_step(model_input.t)
                     output = self.transformer(*packed, residual_replay=replay)
@@ -3293,7 +3389,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     run.begin_branch(index, branch)
                     try:
                         packed = proxy.process_input(self._preview_branch_input(model_input, sample))
-                        output = proxy.process_output(self.transformer(*packed))
+                        with self._runtime_forward_scope():
+                            output = proxy.process_output(self.transformer(*packed))
                     finally:
                         run.end_branch()
                     if len(output) != 2 or any(value.ndim < 1 or value.shape[0] != 1 for value in output):
@@ -3306,7 +3403,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     def _paired_preview_forward(self, model_input, first_proxy, second_proxy):
         timestep_ctx_fn = getattr(self, "_inference_decoupled_topk_timestep", None)
         timestep_ctx = timestep_ctx_fn(model_input.t) if callable(timestep_ctx_fn) else nullcontext()
-        with timestep_ctx:
+        with self._runtime_forward_scope(), timestep_ctx:
             first, second = self.transformer.forward_pair(
                 first_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 0)),
                 second_proxy.process_input(Magi2PreviewPipeline._preview_branch_input(model_input, 1)),

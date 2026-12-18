@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
@@ -266,6 +266,18 @@ class Magi2LayerwiseAdapter:
         self._reuse_bytes = int(getattr(getattr(trainer.config, "training", None), "layerwise_packed_reuse_mib", 0)) << 20
         self._prefer_device = bool(getattr(getattr(trainer.config, "training", None), "layerwise_prefer_device_rows", False))
         self._return_costs = tuple(getattr(getattr(trainer.config, "training", None), "layerwise_device_return_costs", ()))
+        self._calibrate_device_reuse = bool(
+            getattr(getattr(trainer.config, "training", None), "layerwise_device_reuse_calibrate", False)
+        )
+        self._chunked_layer_union_experts = int(
+            getattr(getattr(trainer.config, "training", None), "layerwise_chunked_layer_union_experts", 0)
+        )
+        self._exclusive_vram_ram = bool(
+            getattr(getattr(trainer.config, "memory", None), "residency_exclusive_vram_ram", False)
+        )
+        self._exclusive_vram_keys: dict[int, dict[int, tuple[Any, list[Any]]]] = {}
+        self._observed_layer_reuse_bytes: dict[int, int] = {}
+        self._calibrated_reuse_bytes = self._reuse_bytes
         self.packed_reuse_hits = self.packed_reuse_bytes = 0
         self._window_budget = int(getattr(trainer.config.training, "layerwise_window_prefetch_mib", 0)) << 20
         self._history = None
@@ -309,7 +321,13 @@ class Magi2LayerwiseAdapter:
     def _protect_routes(self, routes: dict[int, frozenset[int]]) -> None:
         from mirai.core.models.compressed_weights.packed.packed_stream_cache import packed_stream_cache_key
 
+        manager = getattr(self.pipeline, "_block_swap_manager", None)
+        plan = getattr(manager, "plan", None) if manager is not None else None
         for index, active in routes.items():
+            if self._exclusive_vram_ram and plan is not None and not plan.block_in_ram_cache(index):
+                # Hot VRAM-resident layer: mark exclusive via unified _exclusive_vram_keys registry.
+                self._sync_layer_exclusive_vram(index, active)
+                continue
             for view, field_name, ids in self._layer_fields(index, active):
                 reader = getattr(view, "reader", view)
                 if not callable(getattr(reader, "set_tail_protected_keys", None)):
@@ -319,6 +337,133 @@ class Magi2LayerwiseAdapter:
                 layers[index].extend(packed_stream_cache_key(name, (i,), access="slice") for i in ids)
         for reader, layers in self._turnaround.values():
             reader.set_tail_protected_keys([key for group in layers.values() for key in group])
+
+    def _sync_layer_exclusive_vram(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> None:
+        if not self._exclusive_vram_ram:
+            return
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import packed_stream_cache_key
+
+        manager = getattr(self.pipeline, "_block_swap_manager", None)
+        plan = getattr(manager, "plan", None) if manager is not None else None
+        if plan is None:
+            return
+        tracked = getattr(self, "_exclusive_vram_keys", None)
+        if tracked is None:
+            tracked = {}
+            self._exclusive_vram_keys = tracked
+        if not plan.block_in_ram_cache(layer_idx):
+            by_reader: dict[int, tuple[Any, list[Any]]] = tracked.setdefault(layer_idx, {})
+            if active_experts:
+                field_iter = self._layer_fields(layer_idx, active_experts)
+            else:
+                layer_prefix = f"block.layers.{layer_idx}."
+                stores = getattr(self.pipeline, "_expert_stores", {})
+                all_ids = frozenset(
+                    idx
+                    for name, store in stores.items()
+                    if name.startswith(layer_prefix)
+                    for idx in range(int(getattr(store, "num_groups", 0)))
+                )
+                field_iter = self._layer_fields(layer_idx, all_ids) if all_ids else ()
+            for view, field_name, ids in field_iter:
+                reader = getattr(view, "reader", view)
+                mark = getattr(reader, "mark_vram_resident", None)
+                if not callable(mark) or not ids:
+                    continue
+                name = getattr(view, "prefix", "") + field_name
+                keys = [packed_stream_cache_key(name, (i,), access="slice") for i in ids]
+                mark(keys)
+                _, stored = by_reader.setdefault(id(reader), (reader, set()))
+                stored.update(keys)
+        else:
+            previous = tracked.pop(layer_idx, None)
+            if previous:
+                for reader, keys in previous.values():
+                    unmark = getattr(reader, "unmark_vram_resident", None)
+                    if callable(unmark) and keys:
+                        unmark(tuple(keys))
+
+    def _estimate_layer_expert_bytes(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> int:
+        total = 0
+        for view, field_name, _ in self._layer_fields(layer_idx, active_experts):
+            reader = getattr(view, "reader", view)
+            regions = getattr(reader, "_regions", None)
+            if not isinstance(regions, Mapping):
+                continue
+            region = regions.get(getattr(view, "prefix", "") + field_name)
+            if region is not None and getattr(region, "shape", ()) and int(region.shape[0]) > 0:
+                total += int(region.nbytes) // int(region.shape[0])
+        return total
+
+    def _calibrate_reuse_for_layer(
+        self, layer_idx: int, active_experts: frozenset[int] | None = None
+    ) -> int:
+        if not self._calibrate_device_reuse or self._reuse_bytes <= 0:
+            return self._reuse_bytes
+        bytes_per_expert = self._estimate_layer_expert_bytes(layer_idx, active_experts)
+        if active_experts:
+            active_count = len(active_experts)
+        else:
+            observed = getattr(self, "_observed_layer_reuse_bytes", {}).get(layer_idx, 0)
+            if observed > 0:
+                active_count = 1
+                bytes_per_expert = observed
+            else:
+                active_count = 0
+        vram_free_bytes = None
+        device = getattr(self, "_layer_devices", {}).get(layer_idx, getattr(self, "prologue_device", None))
+        if (
+            device is not None
+            and getattr(device, "type", None) == "cuda"
+            and torch.cuda.is_available()
+        ):
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                vram_free_bytes = int(free_bytes)
+            except RuntimeError:
+                vram_free_bytes = None
+        return self.calibrate_device_reuse_budget(
+            active_expert_count=active_count,
+            bytes_per_expert=bytes_per_expert,
+            vram_free_bytes=vram_free_bytes,
+        )
+
+    def calibrate_device_reuse_budget(
+        self,
+        *,
+        active_expert_count: int,
+        bytes_per_expert: int,
+        vram_free_bytes: int | None = None,
+        headroom_fraction: float = 0.25,
+    ) -> int:
+        """Calibrate packed device-reuse budget when opt-in calibration is enabled."""
+        if not self._calibrate_device_reuse or self._reuse_bytes <= 0:
+            return self._reuse_bytes
+        demand = max(0, int(active_expert_count)) * max(0, int(bytes_per_expert))
+        cap = self._reuse_bytes
+        if vram_free_bytes is not None and int(vram_free_bytes) >= 0:
+            safe_cap = int(max(0.0, min(1.0, float(headroom_fraction))) * int(vram_free_bytes))
+            cap = min(cap, safe_cap)
+        calibrated = min(cap, demand) if demand > 0 else cap
+        self._calibrated_reuse_bytes = max(0, int(calibrated))
+        return self._calibrated_reuse_bytes
+
+    def chunk_layer_union(self, experts: frozenset[int] | Sequence[int]) -> tuple[frozenset[int], ...]:
+        """Split a layer expert union into deterministic bounded chunks when configured."""
+        ordered = sorted({int(e) for e in experts})
+        if not ordered:
+            return ()
+        limit = self._chunked_layer_union_experts
+        if limit <= 0 or len(ordered) <= limit:
+            return (frozenset(ordered),)
+        return tuple(
+            frozenset(ordered[start:start + limit])
+            for start in range(0, len(ordered), limit)
+        )
 
     def set_backward_oracle_plan(self, plan: BackwardOraclePlan) -> None:
         if getattr(self.pipeline, "_packed_stream_cache_eviction", "lru") == "scan_resistant":
@@ -441,17 +586,19 @@ class Magi2LayerwiseAdapter:
         for layer in self._oracle_plan.lookahead_layers(layer_idx, self._oracle_depth):
             if not layer.active_experts:
                 continue
-            bundles = {}
             order = layer.first_use if self.track_backward_first_use else ()
-            for view, field_name, ids in self._layer_fields(layer.layer_idx, layer.active_experts, order=order):
-                reader = getattr(view, "reader", view)
-                warm = getattr(reader, "warm_backward_layers", None)
-                if callable(warm):
-                    _, layers = by_reader.setdefault(id(reader), (warm, []))
-                    if id(view) not in bundles:
-                        bundles[id(view)] = {}
-                        layers.append(bundles[id(view)])
-                    bundles[id(view)][getattr(view, "prefix", "") + field_name] = ids
+            for expert_chunk in self.chunk_layer_union(layer.active_experts):
+                chunk_order = tuple(i for i in order if i in expert_chunk) if order else ()
+                bundles = {}
+                for view, field_name, ids in self._layer_fields(layer.layer_idx, expert_chunk, order=chunk_order):
+                    reader = getattr(view, "reader", view)
+                    warm = getattr(reader, "warm_backward_layers", None)
+                    if callable(warm):
+                        _, layers = by_reader.setdefault(id(reader), (warm, []))
+                        if id(view) not in bundles:
+                            bundles[id(view)] = {}
+                            layers.append(bundles[id(view)])
+                        bundles[id(view)][getattr(view, "prefix", "") + field_name] = ids
         for warm, layers in by_reader.values():
             warm(layers, budget_bytes=getattr(self.pipeline, "_packed_backward_bytes", 0))
 
@@ -700,7 +847,10 @@ class Magi2LayerwiseAdapter:
                     mod._mirai_expert_selection_observer = None
                     mod._mirai_router_logits_observer = None
 
-            with layerwise_training_math(), layer_route_ids() as decisions:
+            runtime_scope = getattr(self.pipeline, "_runtime_forward_scope", None)
+            with layerwise_training_math(), layer_route_ids() as decisions, (
+                runtime_scope() if callable(runtime_scope) else nullcontext()
+            ):
                 if decisions is not None and replay_routing is not None and replay_routing.trace_route_ids:
                     for idx, decision in zip(replay_routing.aux, replay_routing.trace_route_ids, strict=True):
                         decisions[moe_modules[idx]] = decision
@@ -839,12 +989,19 @@ class Magi2LayerwiseAdapter:
                         if not any(i in layers for _, layers in self._turnaround.values())
                     })
                 requests = self._packed_prefetches.get(layer_idx)
+                self._sync_layer_exclusive_vram(layer_idx, active_experts)
                 rows = None
+                active_reuse_bytes = 0
                 if self._reuse_bytes:
                     from mirai.core.models.compressed_weights.packed.packed_stream import reuse_packed_rows
 
+                    active_reuse_bytes = (
+                        self._calibrate_reuse_for_layer(layer_idx, active_experts)
+                        if self._calibrate_device_reuse
+                        else self._reuse_bytes
+                    )
                     rows = leases.enter_context(reuse_packed_rows(
-                        self._reuse_bytes, prefer_device=self._prefer_device, return_costs=self._return_costs,
+                        active_reuse_bytes, prefer_device=self._prefer_device, return_costs=self._return_costs,
                     ))
                 if self._scoped_weight_borrow and active_experts is None:
                     forward_fields = {}
@@ -879,6 +1036,12 @@ class Magi2LayerwiseAdapter:
                 if rows is not None:
                     self.packed_reuse_hits += rows.hits
                     self.packed_reuse_bytes += rows.saved_bytes
+                    if self._calibrate_device_reuse and active_reuse_bytes > 0:
+                        used_bytes = max(0, int(active_reuse_bytes) - int(getattr(rows, "remaining", 0)))
+                        if used_bytes > 0:
+                            observed = getattr(self, "_observed_layer_reuse_bytes", None)
+                            if observed is not None:
+                                observed[layer_idx] = used_bytes
         finally:
             try:
                 if self._history is not None and active_experts is None:
@@ -944,7 +1107,11 @@ class Magi2LayerwiseAdapter:
                 yield view, field_name, group_ids
 
     def prefetch_layer(
-        self, layer_idx: int, active_experts: frozenset[int] | None = None
+        self,
+        layer_idx: int,
+        active_experts: frozenset[int] | None = None,
+        *,
+        lookahead_distance: int | None = None,
     ) -> None:
         from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
             PackedStreamPrefetchRing, packed_prefetch_identity,
@@ -956,19 +1123,26 @@ class Magi2LayerwiseAdapter:
         if not active_experts:
             return
         device = self._layer_devices.get(layer_idx, self.prologue_device)
-        for view, field_name, group_ids in self._layer_fields(layer_idx, active_experts, prefetch=True):
-            reader = getattr(view, "reader", view)
-            key = getattr(view, "prefix", "") + field_name
-            fits = getattr(reader, "layer_prefetch_fits", None)
-            if self._scoped_weight_borrow and callable(fits) and not fits(key, len(group_ids)):
-                continue
-            ring = getattr(reader, "_prefetch", None)
-            # Scoped mode submits the current layer. Otherwise the oracle offers future layers only.
-            future = not self._scoped_weight_borrow and isinstance(ring, PackedStreamPrefetchRing)
-            options = {"lookahead": True} if future else {}
-            if view.prefetch_slices_to_device(field_name, group_ids, device=device, **options) and ring is not None:
-                identity = packed_prefetch_identity(key, group_ids, device=device, dtype=None)
-                self._packed_prefetches[layer_idx].append((ring, identity))
+        for expert_chunk in self.chunk_layer_union(active_experts):
+            for view, field_name, group_ids in self._layer_fields(layer_idx, expert_chunk, prefetch=True):
+                reader = getattr(view, "reader", view)
+                key = getattr(view, "prefix", "") + field_name
+                fits = getattr(reader, "layer_prefetch_fits", None)
+                if self._scoped_weight_borrow and callable(fits) and not fits(key, len(group_ids)):
+                    continue
+                ring = getattr(reader, "_prefetch", None)
+                # Scoped mode submits the current layer. Otherwise the oracle offers future layers only.
+                future = not self._scoped_weight_borrow and isinstance(ring, PackedStreamPrefetchRing)
+                if future:
+                    if lookahead_distance is not None and lookahead_distance >= 2 and getattr(ring, "_depth", 0) > 2:
+                        options: dict[str, Any] = {"lookahead_distance": 2}
+                    else:
+                        options = {"lookahead": True}
+                else:
+                    options = {}
+                if view.prefetch_slices_to_device(field_name, group_ids, device=device, **options) and ring is not None:
+                    identity = packed_prefetch_identity(key, group_ids, device=device, dtype=None)
+                    self._packed_prefetches[layer_idx].append((ring, identity))
 
     def _release_packed_prefetches(self, layer_idx: int | None = None) -> None:
         layers = tuple(self._packed_prefetches) if layer_idx is None else (layer_idx,)
@@ -981,9 +1155,19 @@ class Magi2LayerwiseAdapter:
                 cleanup.callback(ring.discard_many, identities)
 
     def _release_overlap_scopes(self) -> None:
-        scopes = getattr(self.pipeline, "_active_overlap_scopes", None)
-        while scopes:
-            scopes.pop().__exit__(None, None, None)
+        drain_scopes = getattr(self.pipeline, "_drain_active_overlap_scopes", None)
+        if callable(drain_scopes):
+            drain_scopes()
+        else:
+            scopes = getattr(self.pipeline, "_active_overlap_scopes", None)
+            while scopes:
+                entry = scopes.pop()
+                scope = entry[1] if isinstance(entry, tuple) else entry
+                if scope is not None:
+                    scope.__exit__(None, None, None)
+        drain_swaps = getattr(self.pipeline, "_drain_active_block_swap_indices", None)
+        if callable(drain_swaps):
+            drain_swaps()
 
     def release_step_leases(self) -> None:
         if self._head_depth:
@@ -997,6 +1181,13 @@ class Magi2LayerwiseAdapter:
         while self._turnaround:
             _, (reader, _) = self._turnaround.popitem()
             reader.clear_tail_protected_keys()
+        if getattr(self, "_exclusive_vram_keys", None):
+            while self._exclusive_vram_keys:
+                _, by_reader = self._exclusive_vram_keys.popitem()
+                for reader, keys in by_reader.values():
+                    unmark = getattr(reader, "unmark_vram_resident", None)
+                    if callable(unmark) and keys:
+                        unmark(keys)
         self._oracle_plan = None
         self._clear_layer_schedules()
         self._prologue_states.clear()

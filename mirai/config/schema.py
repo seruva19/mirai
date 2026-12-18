@@ -14,6 +14,14 @@ class ConfigError(ValueError):
     """Raised for invalid config payloads."""
 
 
+def _require_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(
+            f"Expected integer for '{field_name}', got {type(value).__name__} ({value!r})."
+        )
+    return int(value)
+
+
 def validate_lrmoe_settings(*, model, memory, training, adapter, optimizer) -> None:
     """Validate the common and selected-expert LRMoE execution contracts."""
     if str(training.backward_compaction_mode).strip().lower() != "lrmoe":
@@ -410,6 +418,7 @@ class InferenceConfig:
     learned_expert_prefetch_predictor_path: str = ""
     rhymeflow_keyframe_density: float = 1.0
     rhymeflow_similarity_threshold: float | None = None
+    rhymeflow_cache_budget_gib: float = 24.0
     esea_schedule_path: str = ""
     allot_plan_path: str = ""
     input_audio: str = ""
@@ -563,6 +572,8 @@ class TrainingSection:
     layerwise_packed_reuse_mib: int = 0
     layerwise_prefer_device_rows: bool = False
     layerwise_device_return_costs: list[float] = field(default_factory=list)
+    layerwise_device_reuse_calibrate: bool = False
+    layerwise_chunked_layer_union_experts: int = 0
     layerwise_window_prefetch_mib: int = 0
     layerwise_window_prefetch_policy: str = "first_use"
     layerwise_window_page_costs: list[float] = field(default_factory=list)
@@ -952,6 +963,9 @@ class MemoryConfig:
     packed_stream_lossless_pages: bool = False
     packed_stream_cache_pinned_fraction: float = 0.0
     packed_stream_prefetch_depth: int = 0
+    packed_stream_io_uring_flags: list[str] = field(default_factory=list)
+    packed_stream_write_combined_staging: bool = False
+    packed_stream_cuda_batch_copy: bool = False
     packed_stream_backward_oracle_depth: int = 0
     packed_stream_backward_budget_mib: int = 0
     packed_stream_adaptive_backward: bool = False
@@ -1004,6 +1018,9 @@ class MemoryConfig:
     block_swap_prefetch_depth: int = 1  # async prefetch ring depth (1-4)
     block_residency_priority: str = "index"  # index | routing_hot
     block_swap_transfer_strategy: str = "per_tensor"
+    block_swap_adaptive_budget: bool = False
+    block_swap_adaptive_target_free_gib: float = 0.0
+    residency_exclusive_vram_ram: bool = False
 
     def __post_init__(self) -> None:
         if type(self.tape_sac_recompute_moe_act) is not bool:
@@ -1263,6 +1280,7 @@ class TrainingConfig:
                 "learned_expert_prefetch_predictor_path",
                 "rhymeflow_keyframe_density",
                 "rhymeflow_similarity_threshold",
+                "rhymeflow_cache_budget_gib",
                 "esea_schedule_path",
                 "allot_plan_path",
                 "input_audio",
@@ -1603,6 +1621,11 @@ class TrainingConfig:
                 raise ConfigError("inference.rhymeflow_similarity_threshold must be finite and in [-1, 1].")
             if float(rhymeflow_density) == 1:
                 raise ConfigError("inference.rhymeflow_similarity_threshold requires density below 1.")
+        rhymeflow_cache_budget_gib = inference_table.get("rhymeflow_cache_budget_gib", 24.0)
+        if (type(rhymeflow_cache_budget_gib) not in {int, float}
+                or not math.isfinite(float(rhymeflow_cache_budget_gib))
+                or float(rhymeflow_cache_budget_gib) <= 0.0):
+            raise ConfigError("inference.rhymeflow_cache_budget_gib must be a positive finite number.")
         diffusion_max_reuse = inference_table.get("diffusion_cache_max_reuse", 1)
         if type(diffusion_threshold) not in {int, float} or not 0 <= diffusion_threshold < float("inf"):
             raise ValueError("inference.diffusion_cache_threshold must be finite and nonnegative.")
@@ -1942,6 +1965,8 @@ class TrainingConfig:
             "layerwise_packed_reuse_mib",
             "layerwise_prefer_device_rows",
             "layerwise_device_return_costs",
+            "layerwise_device_reuse_calibrate",
+            "layerwise_chunked_layer_union_experts",
             "layerwise_window_prefetch_mib",
             "layerwise_window_prefetch_policy",
             "layerwise_window_page_costs",
@@ -2171,6 +2196,18 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_skip_frozen_prefix requires a boolean and layerwise accumulation.")
         reuse_mib = training_table.get("layerwise_packed_reuse_mib", 0)
         prefer_device = training_table.get("layerwise_prefer_device_rows", False)
+        device_reuse_calibrate = training_table.get("layerwise_device_reuse_calibrate", False)
+        chunked_layer_union_experts = training_table.get("layerwise_chunked_layer_union_experts", 0)
+        if type(device_reuse_calibrate) is not bool or (device_reuse_calibrate and not reuse_mib):
+            raise ConfigError("training.layerwise_device_reuse_calibrate requires a boolean and positive packed reuse.")
+        if (
+            type(chunked_layer_union_experts) is not int
+            or chunked_layer_union_experts < 0
+            or (chunked_layer_union_experts and grad_accum_schedule != "layerwise")
+        ):
+            raise ConfigError(
+                "training.layerwise_chunked_layer_union_experts requires a non-negative integer and layerwise accumulation."
+            )
         window_prefetch = training_table.get("layerwise_window_prefetch_mib", 0)
         if type(window_prefetch) is not int or not 0 <= window_prefetch < 2**43 or (
             window_prefetch and grad_accum_schedule != "layerwise"
@@ -2594,6 +2631,9 @@ class TrainingConfig:
             "packed_stream_lossless_pages",
             "moe_device_group_offsets",
             "packed_stream_prefetch_depth",
+            "packed_stream_io_uring_flags",
+            "packed_stream_write_combined_staging",
+            "packed_stream_cuda_batch_copy",
             "packed_stream_backward_oracle_depth",
             "packed_stream_backward_budget_mib",
             "packed_stream_timestep_warmup_bins",
@@ -2636,6 +2676,9 @@ class TrainingConfig:
             "block_swap_prefetch_depth",
             "block_residency_priority",
             "block_swap_transfer_strategy",
+            "block_swap_adaptive_budget",
+            "block_swap_adaptive_target_free_gib",
+            "residency_exclusive_vram_ram",
         }
         _forbid_unknown("memory", memory_table, memory_allowed)
 
@@ -4003,6 +4046,8 @@ class TrainingConfig:
             layerwise_packed_reuse_mib=reuse_mib,
             layerwise_prefer_device_rows=prefer_device,
             layerwise_device_return_costs=[float(c) for c in return_costs],
+            layerwise_device_reuse_calibrate=device_reuse_calibrate,
+            layerwise_chunked_layer_union_experts=chunked_layer_union_experts,
             layerwise_window_prefetch_mib=window_prefetch,
             layerwise_window_prefetch_policy=window_policy,
             layerwise_window_page_costs=[float(c) for c in page_costs],
@@ -4593,7 +4638,10 @@ class TrainingConfig:
             enable_bucketing=bool(dataset_table.get("enable_bucketing", False)),
             bucket_resolutions=[str(v) for v in dataset_table.get("bucket_resolutions", [])],
             bucket_base_resolution=int(dataset_table.get("bucket_base_resolution", 512)),
-            frame_buckets=[int(v) for v in dataset_table.get("frame_buckets", [33])],
+            frame_buckets=[
+                _require_strict_int(v, "dataset.frame_buckets")
+                for v in dataset_table.get("frame_buckets", [33])
+            ],
             bucket_resize_mode=str(dataset_table.get("bucket_resize_mode", "resize_crop")),
             bucket_round_to=int(dataset_table.get("bucket_round_to", 16)),
             moe_routing=MoEDatasetRoutingConfig(
@@ -4816,6 +4864,26 @@ class TrainingConfig:
             packed_stream_cache_pinned_fraction=memory_table.get("packed_stream_cache_pinned_fraction", 0.0),
             packed_stream_lossless_pages=memory_table.get("packed_stream_lossless_pages", False),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
+            packed_stream_io_uring_flags=[
+                str(item).strip().lower()
+                for item in (
+                    memory_table.get("packed_stream_io_uring_flags", ())
+                    if isinstance(memory_table.get("packed_stream_io_uring_flags", ()), (list, tuple))
+                    else (
+                        [part for part in str(memory_table.get("packed_stream_io_uring_flags", "")).split(",") if part.strip()]
+                        if isinstance(memory_table.get("packed_stream_io_uring_flags", ()), str)
+                        else (_ for _ in ()).throw(
+                            ConfigError("memory.packed_stream_io_uring_flags must be a list of flag names or comma-separated string.")
+                        )
+                    )
+                )
+            ],
+            packed_stream_write_combined_staging=bool(
+                memory_table.get("packed_stream_write_combined_staging", False)
+            ),
+            packed_stream_cuda_batch_copy=bool(
+                memory_table.get("packed_stream_cuda_batch_copy", False)
+            ),
             packed_stream_backward_oracle_depth=memory_table.get(
                 "packed_stream_backward_oracle_depth", 0
             ),
@@ -4897,7 +4965,30 @@ class TrainingConfig:
             block_swap_transfer_strategy=str(
                 memory_table.get("block_swap_transfer_strategy", "per_tensor")
             ),
+            block_swap_adaptive_budget=bool(
+                memory_table.get("block_swap_adaptive_budget", False)
+            ),
+            block_swap_adaptive_target_free_gib=float(
+                memory_table.get("block_swap_adaptive_target_free_gib", 0.0)
+            ),
+            residency_exclusive_vram_ram=bool(
+                memory_table.get("residency_exclusive_vram_ram", False)
+            ),
         )
+        if not isinstance(memory_table.get("block_swap_adaptive_budget", False), bool):
+            raise ConfigError("memory.block_swap_adaptive_budget must be a boolean.")
+        adaptive_target = memory_table.get("block_swap_adaptive_target_free_gib", 0.0)
+        if (
+            isinstance(adaptive_target, bool)
+            or not isinstance(adaptive_target, (int, float))
+            or not math.isfinite(float(adaptive_target))
+            or float(adaptive_target) < 0.0
+        ):
+            raise ConfigError("memory.block_swap_adaptive_target_free_gib must be a non-negative finite number.")
+        if float(adaptive_target) > 0.0 and not memory_cfg.block_swap_adaptive_budget:
+            raise ConfigError("memory.block_swap_adaptive_target_free_gib requires memory.block_swap_adaptive_budget=true.")
+        if not isinstance(memory_table.get("residency_exclusive_vram_ram", False), bool):
+            raise ConfigError("memory.residency_exclusive_vram_ram must be a boolean.")
         if memory_cfg.tape_sac_recompute_moe_act and memory_cfg.activation_checkpointing_policy != "tape_sac":
             raise ConfigError(
                 "memory.tape_sac_recompute_moe_act requires "
@@ -5172,6 +5263,20 @@ class TrainingConfig:
             or bool(training.compile)
         ):
             raise ConfigError("SHq/Prism requires preloaded INT8 packed-state experts, active dequant, standard reference execution, and no competing expert policy.")
+        if memory_cfg.packed_stream_io_uring_flags:
+            allowed_uring_flags = {"iopoll", "single_issuer", "coop_taskrun"}
+            invalid_uring_flags = [
+                flag for flag in memory_cfg.packed_stream_io_uring_flags if flag not in allowed_uring_flags
+            ]
+            if invalid_uring_flags:
+                raise ConfigError(
+                    "memory.packed_stream_io_uring_flags contains unsupported flags: "
+                    f"{invalid_uring_flags!r}. Expected a subset of {sorted(allowed_uring_flags)!r}."
+                )
+        if not isinstance(memory_table.get("packed_stream_write_combined_staging", False), bool):
+            raise ConfigError("memory.packed_stream_write_combined_staging must be a boolean.")
+        if not isinstance(memory_table.get("packed_stream_cuda_batch_copy", False), bool):
+            raise ConfigError("memory.packed_stream_cuda_batch_copy must be a boolean.")
         if memory_cfg.packed_bitplane_streaming != bitplane_provider:
             raise ConfigError("Paged bitplane requires both memory.packed_bitplane_streaming=true and model.params.expert_weight_compression='paged_bitplane'.")
         if memory_cfg.packed_bitplane_streaming and (
@@ -5413,6 +5518,7 @@ class TrainingConfig:
                 spec_prefetch_artifact_path=spec_prefetch_path,
                 rhymeflow_keyframe_density=float(rhymeflow_density),
                 rhymeflow_similarity_threshold=(None if rhymeflow_threshold is None else float(rhymeflow_threshold)),
+                rhymeflow_cache_budget_gib=float(rhymeflow_cache_budget_gib),
                 esea_schedule_path=esea_schedule_path,
                 allot_plan_path=allot_plan_path,
                 input_audio=inference_input_audio,

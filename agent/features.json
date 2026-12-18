@@ -724,12 +724,18 @@
         "inference.block_swap_mode",
         "memory.block_residency_planner",
         "memory.block_residency_priority",
-        "memory.weight_residency_strategy"
+        "memory.weight_residency_strategy",
+        "memory.block_swap_adaptive_budget",
+        "memory.block_swap_adaptive_target_free_gib",
+        "memory.residency_exclusive_vram_ram"
       ],
       "disabled_config": {
         "training.blocks_to_swap": 0,
         "inference.blocks_to_swap": 0,
-        "memory.weight_residency_strategy": "disabled"
+        "memory.weight_residency_strategy": "disabled",
+        "memory.block_swap_adaptive_budget": false,
+        "memory.block_swap_adaptive_target_free_gib": 0.0,
+        "memory.residency_exclusive_vram_ram": false
       },
       "contract_paths": [
         "mirai/core/training/residency/contracts/block_swap.py"
@@ -5703,13 +5709,17 @@
         "memory.packed_stream_prefetch_depth",
         "memory.packed_stream_backward_oracle_depth",
         "memory.packed_stream_timestep_warmup_bins",
-        "memory.packed_stream_online_lookahead_rank"
+        "memory.packed_stream_online_lookahead_rank",
+        "memory.packed_stream_write_combined_staging",
+        "memory.packed_stream_cuda_batch_copy"
       ],
       "disabled_config": {
         "memory.packed_stream_prefetch_depth": 0,
         "memory.packed_stream_backward_oracle_depth": 0,
         "memory.packed_stream_timestep_warmup_bins": 0,
-        "memory.packed_stream_online_lookahead_rank": 0
+        "memory.packed_stream_online_lookahead_rank": 0,
+        "memory.packed_stream_write_combined_staging": false,
+        "memory.packed_stream_cuda_batch_copy": false
       },
       "contract_paths": [
         "mirai/core/models/compressed_weights/packed/contracts/residency.py",
@@ -6344,11 +6354,13 @@
       ],
       "config_keys": [
         "inference.rhymeflow_keyframe_density",
-        "inference.rhymeflow_similarity_threshold"
+        "inference.rhymeflow_similarity_threshold",
+        "inference.rhymeflow_cache_budget_gib"
       ],
       "disabled_config": {
         "inference.rhymeflow_keyframe_density": 1.0,
-        "inference.rhymeflow_similarity_threshold": null
+        "inference.rhymeflow_similarity_threshold": null,
+        "inference.rhymeflow_cache_budget_gib": 24.0
       },
       "contract_paths": [
         "mirai/core/inference/contracts/rhymeflow_scheduler.py",
@@ -9044,10 +9056,12 @@
         "IoUringPackedShardReader"
       ],
       "config_keys": [
-        "memory.packed_stream_backend"
+        "memory.packed_stream_backend",
+        "memory.packed_stream_io_uring_flags"
       ],
       "disabled_config": {
-        "memory.packed_stream_backend": "staged"
+        "memory.packed_stream_backend": "staged",
+        "memory.packed_stream_io_uring_flags": []
       },
       "contract_paths": [
         "mirai/core/models/compressed_weights/packed/contracts/residency.py"
@@ -9284,6 +9298,8 @@
         "training.layerwise_packed_reuse_mib",
         "training.layerwise_prefer_device_rows",
         "training.layerwise_device_return_costs",
+        "training.layerwise_device_reuse_calibrate",
+        "training.layerwise_chunked_layer_union_experts",
         "training.layerwise_window_prefetch_mib",
         "training.layerwise_window_prefetch_policy",
         "training.layerwise_window_page_costs",
@@ -9316,6 +9332,8 @@
         "training.layerwise_packed_reuse_mib": 0,
         "training.layerwise_prefer_device_rows": false,
         "training.layerwise_device_return_costs": [],
+        "training.layerwise_device_reuse_calibrate": false,
+        "training.layerwise_chunked_layer_union_experts": 0,
         "training.layerwise_window_prefetch_mib": 0,
         "training.layerwise_window_prefetch_policy": "first_use",
         "training.layerwise_window_page_costs": [],

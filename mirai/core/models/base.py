@@ -781,6 +781,9 @@ class BasePipeline(ABC):
         block_swap_transfer_strategy: str = "per_tensor",
         execution_mode: "WeightResidencyExecutionMode | str" = "training",
         stream_disk_direct_shards: bool = False,
+        block_swap_adaptive_budget: bool = False,
+        block_swap_adaptive_target_free_gib: float = 0.0,
+        residency_exclusive_vram_ram: bool = False,
     ) -> None:
         """Configure frozen-weight residency behavior.
 

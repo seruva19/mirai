@@ -2132,11 +2132,20 @@ def _native_fp4_grouped_projection(
         boundaries = _projection_boundaries(offset_table, store)
     if boundaries is None:
         boundaries = [0, *_grouped_boundaries(offsets)]
-    outputs = [
-        physical_store.native_fp4_projection(key, group, x_sorted[start:stop])
+    active_pairs = [
+        (group, start, stop)
         for group, start, stop in zip(group_ids, boundaries[:-1], boundaries[1:], strict=True)
         if start < stop
     ]
+    can_prefetch = bool(getattr(physical_store, "packed_prefetch_enabled", False))
+    outputs = []
+    for idx, (group, start, stop) in enumerate(active_pairs):
+        if can_prefetch and idx + 1 < len(active_pairs):
+            next_group = active_pairs[idx + 1][0]
+            physical_store.prefetch_segment(
+                key, next_group, next_group + 1, device=x_sorted.device, dtype=x_sorted.dtype
+            )
+        outputs.append(physical_store.native_fp4_projection(key, group, x_sorted[start:stop]))
     return torch.cat(outputs, dim=0) if outputs else x_sorted.new_empty((0, columns))
 
 
@@ -3042,14 +3051,22 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
             segments = ((GroupedMMSegment(0, ends.numel(), 0, x.shape[0]), 0),)
         else:
             offset_table = self._boundary_table(offsets, offset_table)
-            active, ends = _packed_expert_layout(store, offsets, offset_table) if adapters is None else (store, offsets)
+            active, ends = _packed_expert_layout(store, offsets, offset_table)
             boundaries = _projection_boundaries(offset_table, active)
+            if adapters is not None and boundaries is None:
+                boundaries = [0, *_grouped_boundaries(ends)]
             segments = _packed_group_segments(
-                ends, max_groups=1 if adapters is not None else _expert_group_span(active, x),
+                ends, max_groups=_expert_group_span(active, x),
                 routed=not persistent or self.plan.moe_packed_autotune_warmup, boundaries=boundaries,
             )
         group_ids = active.group_ids if isinstance(active, _ActiveExpertGroups) else None
+        group_ids_list = group_ids.tolist() if group_ids is not None and adapters is not None else None
         selected = {name: set(adapter.active_expert_ids()) for name, adapter in adapters.items()} if adapters else {}
+        compaction_active = False
+        if adapters is not None:
+            from mirai.core.training.objectives.backward_compaction import current_backward_compaction
+
+            compaction_active = current_backward_compaction() is not None
 
         def activate(gate, up):
             return _swiglu7_forward(
@@ -3068,6 +3085,16 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         def execute(segment, max_rows):
             start, stop = segment.group_start, segment.group_stop
             local_ends = ends[start:stop] - segment.row_start if tasks is None else tasks[0][start:stop]
+            seg_experts: list[tuple[int, int, int]] = []
+            if adapters is not None and boundaries is not None:
+                for local_group in range(start, stop):
+                    r0 = boundaries[local_group] - segment.row_start
+                    r1 = boundaries[local_group + 1] - segment.row_start
+                    if r1 > r0:
+                        expert_id = group_ids_list[local_group] if group_ids_list is not None else local_group
+                        seg_experts.append((expert_id, r0, r1))
+            seg_lora_indices: dict[Any, torch.Tensor] = {}
+            seg_pack_cache: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
 
             def project(values, key, *, transposed):
                 return store.fused_packed_projection(
@@ -3091,9 +3118,74 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     return torch.cat([
                         value if value is not None else values.new_zeros((values.shape[0], width)) for value in delta
                     ], dim=-1)
-                if start in selected.get(key, ()):
-                    return adapters[key](values, expert_idx=start)
-                return None
+                key_selected = selected.get(key, ())
+                active_selected = [item for item in seg_experts if item[0] in key_selected]
+                if not active_selected:
+                    return None
+                adapter = adapters[key]
+                total_rows = values.shape[0]
+                if len(active_selected) == 1 and active_selected[0][1] == 0 and active_selected[0][2] == total_rows:
+                    return adapter(values, expert_idx=active_selected[0][0])
+                can_grouped = (
+                    len(active_selected) > 1
+                    and not compaction_active
+                    and getattr(adapter, "supports_grouped_update", lambda: False)()
+                    and hasattr(adapter, "prepare_grouped_update")
+                )
+                if can_grouped:
+                    groups_tuple = tuple(eid for eid, _, _ in active_selected)
+                    lengths = tuple(r1 - r0 for _, r0, r1 in active_selected)
+                    count = len(active_selected)
+                    stride = max(lengths)
+                    total_sel_rows = sum(lengths)
+                    if stride * count <= max(4 * total_sel_rows, 256):
+                        covers_all = total_sel_rows == total_rows
+                        uniform = all(length == stride for length in lengths)
+                        if covers_all and uniform:
+                            low, right, scale = adapter.prepare_grouped_update(values, groups_tuple, seg_lora_indices)
+                            return (torch.bmm(low, right) * scale).flatten(0, 1)
+                        pack_key = (groups_tuple, lengths, values.device)
+                        cached_pack = seg_pack_cache.get(pack_key)
+                        if cached_pack is None:
+                            src_list: list[int] = []
+                            dst_list: list[int] = []
+                            for grp_idx, (_, r0, r1) in enumerate(active_selected):
+                                src_list.extend(range(r0, r1))
+                                base_pos = grp_idx * stride
+                                dst_list.extend(range(base_pos, base_pos + (r1 - r0)))
+                            cached_pack = (
+                                torch.tensor(src_list, dtype=torch.int64, device="cpu").to(
+                                    values.device, non_blocking=True
+                                ),
+                                torch.tensor(dst_list, dtype=torch.int64, device="cpu").to(
+                                    values.device, non_blocking=True
+                                ),
+                            )
+                            seg_pack_cache[pack_key] = cached_pack
+                        src_indices, dst_indices = cached_pack
+                        x_sel = values if covers_all else values.index_select(0, src_indices)
+                        x_packed = x_sel.new_zeros((count * stride, values.shape[-1])).index_copy(0, dst_indices, x_sel)
+                        low, right, scale = adapter.prepare_grouped_update(x_packed, groups_tuple, seg_lora_indices)
+                        delta_packed = (torch.bmm(low, right) * scale).flatten(0, 1)
+                        delta_sel = delta_packed.index_select(0, dst_indices)
+                        if covers_all:
+                            return delta_sel
+                        return values.new_zeros((total_rows, right.shape[-1])).index_copy(0, src_indices, delta_sel)
+                out_width = (
+                    int(adapter.lora_b.shape[1])
+                    if hasattr(adapter, "lora_b")
+                    else int(store.expert_weight_shape(key)[2])
+                )
+                parts: list[torch.Tensor] = []
+                cursor = 0
+                for eid, r0, r1 in active_selected:
+                    if r0 > cursor:
+                        parts.append(values.new_zeros((r0 - cursor, out_width)))
+                    parts.append(adapter(values[r0:r1], expert_idx=eid))
+                    cursor = r1
+                if cursor < total_rows:
+                    parts.append(values.new_zeros((total_rows - cursor, out_width)))
+                return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
             return packed_grouped_swiglu(
                 x[segment.row_start:segment.row_stop], local_ends, project,

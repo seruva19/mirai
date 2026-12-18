@@ -1072,5 +1072,540 @@ class InferenceWeightResidencyContractTests(unittest.TestCase):
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+class ResidencyPlanAdaptiveSwapTests(unittest.TestCase):
+    def test_residency_plan_unified_budgets_exclusive_vram_and_churn_tracker(self) -> None:
+        from mirai.core.training.residency.residency_plan import (
+            EvictionChurnTracker,
+            build_residency_plan,
+        )
+
+        plan = build_residency_plan(
+            total_blocks=8,
+            blocks_to_swap=5,
+            planner="phase_aware",
+            prefetch_depth=2,
+            host_budget_bytes=8 << 30,
+            device_budget_bytes=24 << 30,
+            staging_budget_bytes=2 << 30,
+            joint_host_budget_bytes=12 << 30,
+            exclusive_vram_ram=True,
+            scan_resistant=True,
+        )
+        self.assertEqual(plan.total_budget_bytes, 34 << 30)
+        self.assertEqual(plan.effective_host_cache_bytes, 10 << 30)
+        self.assertTrue(plan.exclusive_vram_ram)
+        self.assertTrue(plan.scan_resistant)
+        for idx in plan.resident_blocks:
+            self.assertFalse(plan.block_in_ram_cache(idx))
+        for idx in plan.swap_blocks:
+            self.assertTrue(plan.block_in_ram_cache(idx))
+
+        tracker = EvictionChurnTracker(history_capacity=64)
+        tracker.update_occupancy(host_bytes=4 << 20, device_bytes=8 << 20, staging_bytes=1 << 20)
+        self.assertFalse(tracker.record_admission("k0", 1024))
+        tracker.record_eviction("k0", 1024)
+        self.assertTrue(tracker.record_admission("k0", 1024))
+        tracker.record_eviction("k1", 512, exclusive=True)
+        snap = tracker.snapshot()
+        self.assertEqual(snap["total_residency_bytes"], 13 << 20)
+        self.assertEqual(snap["admissions"], 2)
+        self.assertEqual(snap["evictions"], 1)
+        self.assertEqual(snap["re_admissions"], 1)
+        self.assertEqual(snap["exclusive_evictions"], 1)
+        self.assertAlmostEqual(snap["churn_rate"], 0.5)
+
+    def test_adaptive_swap_hysteresis_and_disabled_baseline(self) -> None:
+        from mirai.core.training.residency.residency_plan import compute_adaptive_blocks_to_swap
+
+        disabled = BlockSwapManager(total_blocks=8, blocks_to_swap=4, mode="async")
+        self.assertFalse(disabled.adapt_swap_budget(vram_free_bytes=0, avg_block_bytes=1 << 20))
+        self.assertEqual(disabled.blocks_to_swap, 4)
+
+        adaptive = BlockSwapManager(
+            total_blocks=8,
+            blocks_to_swap=4,
+            mode="async",
+            adaptive_swap=True,
+            adaptive_target_free_vram_bytes=4 << 30,
+            adaptive_min_blocks_to_swap=2,
+            adaptive_max_blocks_to_swap=7,
+            exclusive_vram_ram=True,
+            scan_resistant=True,
+        )
+        # Below target VRAM -> increases blocks_to_swap by max_step_delta=1.
+        self.assertTrue(adaptive.adapt_swap_budget(vram_free_bytes=2 << 30, avg_block_bytes=1 << 30))
+        self.assertEqual(adaptive.blocks_to_swap, 5)
+        self.assertEqual(adaptive.gpu_blocks, 3)
+        # Within hysteresis deadband (free=4.5 GiB, target=4 GiB, avg=1 GiB) -> no change.
+        self.assertFalse(adaptive.adapt_swap_budget(vram_free_bytes=int(4.5 * (1 << 30)), avg_block_bytes=1 << 30))
+        self.assertEqual(adaptive.blocks_to_swap, 5)
+        # Surplus VRAM + elevated churn -> decreases blocks_to_swap by 1.
+        self.assertTrue(
+            adaptive.adapt_swap_budget(vram_free_bytes=6 << 30, avg_block_bytes=1 << 30, churn_rate=0.25)
+        )
+        self.assertEqual(adaptive.blocks_to_swap, 4)
+        acct = adaptive.unified_residency_accounting(host_cache_bytes=2 << 20, staging_bytes=1 << 20, churn_rate=0.25)
+        self.assertTrue(acct["adaptive_swap"])
+        self.assertTrue(acct["exclusive_vram_ram"])
+        self.assertEqual(acct["adaptive_replans"], 2)
+        self.assertEqual(acct["total_residency_bytes"], 3 << 20)
+        self.assertEqual(
+            compute_adaptive_blocks_to_swap(
+                total_blocks=4,
+                current_blocks_to_swap=2,
+                vram_free_bytes=0,
+                vram_target_free_bytes=4 << 30,
+                avg_block_bytes=1 << 30,
+                max_blocks_to_swap=3,
+            ),
+            3,
+        )
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_host_cache_eviction_churn_and_exclusive_vram_no_duplication(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+            PackedStreamHostCache,
+            packed_stream_cache_key,
+        )
+
+        t0 = torch.zeros(128, dtype=torch.uint8)
+        t1 = torch.ones(128, dtype=torch.uint8)
+        k0 = packed_stream_cache_key("w1", (0,), access="slice")
+        k1 = packed_stream_cache_key("w1", (1,), access="slice")
+
+        cache = PackedStreamHostCache(128, eviction_policy="lru", exclusive_vram=True)
+        self.assertTrue(cache.put(k0, (t0,)))
+        self.assertTrue(cache.put(k1, (t1,)))  # evicts k0
+        self.assertTrue(cache.put(k0, (t0,)))  # re-admits k0 -> churn
+        snap = cache.snapshot()
+        self.assertEqual(snap["cache_admissions"], 3)
+        self.assertEqual(snap["cache_evictions"], 2)
+        self.assertEqual(snap["cache_churn_readmissions"], 1)
+        self.assertGreater(snap["cache_churn_rate"], 0.0)
+
+        # Marking k0 VRAM-resident evicts it from RAM and rejects duplicate re-admission.
+        self.assertEqual(cache.mark_vram_resident([k0]), 1)
+        self.assertEqual(cache.snapshot()["cache_resident_bytes"], 0)
+        self.assertFalse(cache.put(k0, (t0,)))
+        self.assertEqual(cache.snapshot()["cache_exclusive_skips"], 1)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_layerwise_exclusive_vram_calibration_chunked_union_and_bf16_autograd_release(self) -> None:
+        import gc
+        import weakref
+
+        from mirai.config.schema import ConfigError
+        from mirai.core.models.compressed_weights.packed.packed_stream import layer_shared_tensor, reuse_packed_rows
+        from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+        # 1) Disabled config preserves default-off baseline; invalid values fail closed.
+        baseline = TrainingConfig.from_dict({})
+        self.assertFalse(baseline.memory.block_swap_adaptive_budget)
+        self.assertEqual(baseline.memory.block_swap_adaptive_target_free_gib, 0.0)
+        self.assertFalse(baseline.memory.residency_exclusive_vram_ram)
+        self.assertFalse(baseline.training.layerwise_device_reuse_calibrate)
+        self.assertEqual(baseline.training.layerwise_chunked_layer_union_experts, 0)
+
+        with self.assertRaises(ConfigError):
+            TrainingConfig.from_dict({"memory": {"block_swap_adaptive_target_free_gib": 2.0}})
+        with self.assertRaises(ConfigError):
+            TrainingConfig.from_dict({"training": {"layerwise_device_reuse_calibrate": True}})
+        with self.assertRaises(ConfigError):
+            TrainingConfig.from_dict({"training": {"layerwise_chunked_layer_union_experts": 4}})
+
+        # 2) Adapter calibration + chunked layer union + exclusive VRAM/RAM non-duplication.
+        adapter = Magi2LayerwiseAdapter.__new__(Magi2LayerwiseAdapter)
+        adapter._reuse_bytes = 64 << 20
+        adapter._calibrated_reuse_bytes = 64 << 20
+        adapter._calibrate_device_reuse = True
+        adapter._chunked_layer_union_experts = 3
+        adapter._exclusive_vram_ram = True
+        adapter._turnaround = {}
+
+        calibrated = adapter.calibrate_device_reuse_budget(
+            active_expert_count=4, bytes_per_expert=4 << 20, vram_free_bytes=128 << 20, headroom_fraction=0.25
+        )
+        self.assertEqual(calibrated, 16 << 20)
+        chunks = adapter.chunk_layer_union(frozenset({0, 1, 2, 3, 4, 5, 6}))
+        self.assertEqual(chunks, (frozenset({0, 1, 2}), frozenset({3, 4, 5}), frozenset({6})))
+
+        marked: list[object] = []
+        protected: list[object] = []
+
+        class _FakeReader:
+            def mark_vram_resident(self, keys):
+                marked.extend(keys)
+
+            def set_tail_protected_keys(self, keys):
+                protected.extend(keys)
+
+        reader = _FakeReader()
+        mgr = BlockSwapManager(total_blocks=4, blocks_to_swap=2, mode="async", exclusive_vram_ram=True)
+        adapter.pipeline = types.SimpleNamespace(_block_swap_manager=mgr)
+        adapter._layer_fields = lambda layer_idx, active: [(types.SimpleNamespace(reader=reader, prefix=f"l{layer_idx}."), "w1", sorted(active))]
+        # Layer 0 is VRAM-resident (in resident_set={0, 1}), layer 2 is swapped.
+        adapter._protect_routes({0: frozenset({1, 2}), 2: frozenset({3})})
+        self.assertEqual(len(marked), 2)
+        self.assertEqual(len(protected), 1)
+        self.assertIn(id(reader), adapter._turnaround)
+        self.assertNotIn(0, adapter._turnaround[id(reader)][1])
+        self.assertIn(2, adapter._turnaround[id(reader)][1])
+
+        # 3) Frozen BF16 weights must NOT be retained by the autograd graph after backward.
+        x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
+        lora = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.bfloat16) * 0.01)
+
+        def _make_bf16_loss():
+            frozen_bf16 = torch.randn(8, 8, dtype=torch.bfloat16)  # requires_grad=False
+            ref = weakref.ref(frozen_bf16)
+            with reuse_packed_rows(1 << 20):
+                shared = layer_shared_tensor(frozen_bf16, device="cpu", dtype=torch.bfloat16)
+                self.assertFalse(shared.requires_grad)
+                self.assertIsNone(shared.grad_fn)
+                y = x @ shared + x @ lora
+            return y.float().square().sum(), ref
+
+        loss, weight_ref = _make_bf16_loss()
+        loss.backward()
+        del loss
+        gc.collect()
+        self.assertIsNone(weight_ref())
+        self.assertIsNotNone(x.grad)
+        self.assertIsNotNone(lora.grad)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_bound_adaptive_replan_transactional_migration_rollback_and_boundary(self) -> None:
+        blocks = [torch.nn.Linear(8, 8, bias=False) for _ in range(4)]
+        for block in blocks:
+            for p in block.parameters():
+                p.requires_grad_(False)
+        mgr = BlockSwapManager(
+            total_blocks=4,
+            blocks_to_swap=2,
+            mode="sync",
+            adaptive_swap=True,
+            adaptive_target_free_vram_bytes=4 << 30,
+            adaptive_min_blocks_to_swap=1,
+            adaptive_max_blocks_to_swap=3,
+        )
+        mgr.bind([(i, b) for i, b in enumerate(blocks)], device=torch.device("cpu"))
+        try:
+            # 1) Safe boundary enforcement: cannot replan while a layer is held or backward is active.
+            with mgr.hold_layer_residency(2):
+                with self.assertRaisesRegex(RuntimeError, "safe execution boundary"):
+                    mgr.adapt_swap_budget(vram_free_bytes=1 << 30, avg_block_bytes=1 << 30)
+            self.assertEqual(mgr.blocks_to_swap, 2)
+            mgr._backward_active = True
+            try:
+                with self.assertRaisesRegex(RuntimeError, "safe execution boundary"):
+                    mgr.adapt_swap_budget(vram_free_bytes=1 << 30, avg_block_bytes=1 << 30)
+            finally:
+                mgr._backward_active = False
+
+            # 2) Successful bound demotion (blocks_to_swap: 2 -> 3): demoted unit offloads & gets hook.
+            old_resident = set(mgr.plan.resident_blocks)
+            self.assertTrue(mgr.adapt_swap_budget(vram_free_bytes=1 << 30, avg_block_bytes=1 << 30))
+            self.assertEqual(mgr.blocks_to_swap, 3)
+            self.assertEqual(len(mgr._backward_hooks), 3)
+            demoted = old_resident - mgr.plan.resident_set
+            self.assertEqual(len(demoted), 1)
+            for idx in demoted:
+                self.assertIsNone(mgr._units[idx]._device)
+            for idx in mgr.plan.resident_set:
+                self.assertIsNotNone(mgr._units[idx]._device)
+
+            # 3) Rollback on promotion load failure: plan, budget, unit state, and hooks stay intact.
+            prev_plan = mgr.plan
+            prev_swap = mgr.blocks_to_swap
+            prev_hooks = len(mgr._backward_hooks)
+            candidate_plan = mgr._build_plan(blocks_to_swap=2)
+            promoted_idx = next(iter(candidate_plan.resident_set - prev_plan.resident_set))
+            orig_load = mgr._units[promoted_idx].load
+
+            def _fail_load(_dev, **_kw):
+                raise RuntimeError("simulated OOM during promotion")
+
+            mgr._units[promoted_idx].load = _fail_load
+            try:
+                with self.assertRaisesRegex(RuntimeError, "simulated OOM"):
+                    mgr.adapt_swap_budget(vram_free_bytes=8 << 30, avg_block_bytes=1 << 30, churn_rate=0.5)
+            finally:
+                mgr._units[promoted_idx].load = orig_load
+            self.assertEqual(mgr.blocks_to_swap, prev_swap)
+            self.assertEqual(mgr.plan, prev_plan)
+            self.assertEqual(len(mgr._backward_hooks), prev_hooks)
+            self.assertIsNone(mgr._units[promoted_idx]._device)
+            for idx in prev_plan.resident_set:
+                self.assertIsNotNone(mgr._units[idx]._device)
+
+            # 4) Successful promotion (blocks_to_swap: 3 -> 2): promoted unit loads & drops backward hook.
+            self.assertTrue(
+                mgr.adapt_swap_budget(vram_free_bytes=8 << 30, avg_block_bytes=1 << 30, churn_rate=0.5)
+            )
+            self.assertEqual(mgr.blocks_to_swap, 2)
+            self.assertEqual(len(mgr._backward_hooks), 2)
+            self.assertIsNotNone(mgr._units[promoted_idx]._device)
+        finally:
+            mgr.release_device()
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_physical_residency_accounting_no_ring_double_count_and_includes_cpu_backing(self) -> None:
+        from mirai.core.training.residency.h2d_ring_residency import FlatRingModuleResidency
+
+        mgr = BlockSwapManager(total_blocks=2, blocks_to_swap=1, mode="sync")
+
+        class _FakeResidentUnit:
+            bytes = 100
+            host_bytes = 100
+            device_bytes = 100
+            backing_store_bytes = 0
+            device = "cuda:0"
+
+        class _FakeRingPool:
+            ring_size = 2
+            ring_buffer_bytes = 256
+            h2d_copies = 1
+            h2d_bytes = 100
+
+        ring_unit = FlatRingModuleResidency(
+            _FakeRingPool(),  # type: ignore[arg-type]
+            module=torch.nn.Identity(),
+            rank=0,
+            bindings=[],
+            cpu_flat=torch.empty(128, dtype=torch.uint8),
+            pinned_bytes=0,
+        )
+        # Simulate an active ring-backed unit loaded on GPU.
+        ring_unit._device = torch.device("cuda:0")
+        mgr._device = torch.device("cuda:0")
+        mgr._flat_ring = _FakeRingPool()  # type: ignore[assignment]
+        mgr._units = {0: _FakeResidentUnit(), 1: ring_unit}  # type: ignore[dict-item]
+
+        snap = mgr.snapshot()
+        # Ring-backed active unit MUST NOT be double-counted in resident_bytes.
+        self.assertEqual(snap["resident_bytes"], 100)
+        self.assertEqual(snap["ring_buffer_bytes"], 256)
+        # Retained CPU backing of BOTH resident unit (100B) and ring unit (128B) is accounted for.
+        self.assertEqual(snap["host_backing_bytes"], 228)
+        acct = mgr.unified_residency_accounting(host_cache_bytes=50, staging_bytes=20)
+        self.assertEqual(acct["device_bytes"], 356)
+        self.assertEqual(acct["host_bytes"], 278)
+        self.assertEqual(acct["staging_bytes"], 20)
+        self.assertEqual(acct["total_residency_bytes"], 654)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_layerwise_adapter_wires_exclusive_vram_calibration_and_chunked_union_prefetch(self) -> None:
+        from collections import defaultdict
+        from mirai.core.models.compressed_weights.packed.packed_stream_cache import (
+            PackedStreamHostCache,
+            packed_stream_cache_key,
+        )
+        from mirai.core.models.compressed_weights.packed.packed_stream_layout import PackedTensorRegion
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import (
+            _select_from_layer_fields,
+            packed_prefetch_identity,
+            reuse_layer_prefetches,
+        )
+        from mirai.core.models.magi2_preview.layerwise_adapter import Magi2LayerwiseAdapter
+
+        # 1) Exclusive VRAM transition: entering resident layer marks & evicts host cache; demotion unmarks.
+        cache = PackedStreamHostCache(4096, eviction_policy="lru", exclusive_vram=True)
+        k0 = packed_stream_cache_key("l0.w1", (0,), access="slice")
+        k1 = packed_stream_cache_key("l0.w1", (1,), access="slice")
+        self.assertTrue(cache.put(k0, (torch.zeros(64, dtype=torch.uint8),)))
+        self.assertTrue(cache.put(k1, (torch.ones(64, dtype=torch.uint8),)))
+
+        prefetched_chunks: list[list[int]] = []
+
+        class _MockRing:
+            _generation = 1
+            _depth = 2
+
+            def __init__(self) -> None:
+                self.items: dict[object, torch.Tensor] = {}
+                self.reads: list[tuple[bool, bool]] = []
+
+            def take(self, identity):
+                val = self.items.pop(identity, None)
+                return (val is not None), val
+
+            def discard_many(self, identities):
+                for ident in identities:
+                    self.items.pop(ident, None)
+
+            def record_layer_read(self, *, reuse: bool, gather: bool) -> None:
+                self.reads.append((reuse, gather))
+
+        ring = _MockRing()
+        tensor_bank = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+
+        class _MockReader:
+            def __init__(self) -> None:
+                self._regions = {
+                    "l0.w1": PackedTensorRegion("s.st", "F32", (6, 4), 0, 6 * 4 * 4),
+                }
+                self._prefetch = ring
+
+            def mark_vram_resident(self, keys):
+                return cache.mark_vram_resident(keys)
+
+            def unmark_vram_resident(self, keys):
+                cache.unmark_vram_resident(keys)
+
+        class _MockView:
+            def __init__(self, reader) -> None:
+                self.reader = reader
+                self.prefix = "l0."
+
+            def prefetch_slices_to_device(self, field_name, group_ids, *, device, **_kw):
+                prefetched_chunks.append(list(group_ids))
+                ident = packed_prefetch_identity(self.prefix + field_name, group_ids, device=device, dtype=None)
+                ring.items[ident] = tensor_bank[list(group_ids)].clone()
+                return True
+
+        mock_reader = _MockReader()
+        mock_view = _MockView(mock_reader)
+        mgr = BlockSwapManager(total_blocks=2, blocks_to_swap=1, mode="sync", exclusive_vram_ram=True)
+
+        adapter = Magi2LayerwiseAdapter.__new__(Magi2LayerwiseAdapter)
+        adapter.pipeline = types.SimpleNamespace(_block_swap_manager=mgr, _expert_stores={})
+        adapter._reuse_bytes = 1 << 20
+        adapter._calibrated_reuse_bytes = 1 << 20
+        adapter._calibrate_device_reuse = True
+        adapter._prefer_device = False
+        adapter._return_costs = ()
+        adapter._chunked_layer_union_experts = 2
+        adapter._exclusive_vram_ram = True
+        adapter._exclusive_vram_keys = {}
+        adapter._observed_layer_reuse_bytes = {}
+        adapter._packed_prefetches = defaultdict(list)
+        adapter._turnaround = {}
+        adapter._head_routes = {}
+        adapter._head_start = -1
+        adapter._scoped_weight_borrow = False
+        adapter._oracle_plan = None
+        adapter._history = None
+        adapter._scheduled_caches = []
+        adapter._first_replay_layer = 0
+        adapter._layer_devices = {0: torch.device("cpu")}
+        adapter.prologue_device = torch.device("cpu")
+        adapter.packed_reuse_hits = 0
+        adapter.packed_reuse_bytes = 0
+        adapter._layer_fields = lambda idx, active, prefetch=False, order=(): [
+            (mock_view, "w1", sorted(active) if active else [])
+        ]
+
+        # 2) Chunked layer union prefetch splits {0, 1, 2, 3, 4} into chunks of <=2 and serves cross-chunk selects.
+        adapter.prefetch_layer(0, frozenset({0, 1, 2, 3, 4}))
+        self.assertEqual(prefetched_chunks, [[0, 1], [2, 3], [4]])
+        self.assertEqual(len(adapter._packed_prefetches[0]), 3)
+        with reuse_layer_prefetches(adapter._packed_prefetches[0]):
+            from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import _layer_fields
+
+            fields_map = _layer_fields.get()
+            assert fields_map is not None
+            chunk_fields = fields_map[(ring, "l0.w1", "cpu", "None")]
+            self.assertEqual(len(chunk_fields), 3)
+            selected = _select_from_layer_fields(chunk_fields, (0, 3, 4))
+            self.assertIsNotNone(selected)
+            torch.testing.assert_close(selected[0], tensor_bank[[0, 3, 4]])
+
+        # 3) enter_layer_residency actually invokes exclusive VRAM sync AND online reuse calibration.
+        with adapter.enter_layer_residency(0, frozenset({0, 1})):
+            # Layer 0 is VRAM-resident in plan -> k0, k1 evicted from host RAM cache.
+            self.assertEqual(cache.snapshot()["cache_resident_bytes"], 0)
+            # Calibration sized reuse budget to 2 active experts * 16 bytes/expert = 32 bytes.
+            self.assertEqual(adapter._calibrated_reuse_bytes, 32)
+        # Demoting layer 0 (blocks_to_swap=2 -> resident_set empty) unmarks exclusive keys on re-entry.
+        mgr._plan = mgr._build_plan(blocks_to_swap=2)
+        with adapter.enter_layer_residency(0, frozenset({0, 1})):
+            self.assertTrue(cache.put(k0, (torch.zeros(64, dtype=torch.uint8),)))
+        # 4) _protect_routes registers exclusive keys in _exclusive_vram_keys so demotion unmarks them.
+        mgr._plan = mgr._build_plan(blocks_to_swap=1)
+        adapter._protect_routes({0: frozenset({0})})
+        self.assertIn(0, adapter._exclusive_vram_keys)
+        self.assertFalse(cache.put(k0, (torch.zeros(64, dtype=torch.uint8),)))
+        mgr._plan = mgr._build_plan(blocks_to_swap=2)
+        adapter._sync_layer_exclusive_vram(0, frozenset({0}))
+        self.assertNotIn(0, adapter._exclusive_vram_keys)
+        self.assertTrue(cache.put(k0, (torch.zeros(64, dtype=torch.uint8),)))
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_pipeline_finish_backward_offloads_invokes_adaptive_swap_via_mem_get_info(self) -> None:
+        from unittest import mock
+        from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+        class _FakeCudaUnit:
+            def __init__(self, nbytes: int, loaded: bool) -> None:
+                self.bytes = nbytes
+                self.host_bytes = nbytes
+                self.backing_store_bytes = 0
+                self._device = torch.device("cuda:0") if loaded else None
+                self.offloads = 0
+                self.loads = 0
+
+            @property
+            def device(self) -> str:
+                return "cpu" if self._device is None else str(self._device)
+
+            @property
+            def device_bytes(self) -> int:
+                return 0 if self._device is None else self.bytes
+
+            def offload(self) -> None:
+                self._device = None
+                self.offloads += 1
+
+            def load(self, device) -> None:
+                self._device = torch.device(device)
+                self.loads += 1
+
+            def module(self):
+                return None
+
+        mgr = BlockSwapManager(
+            total_blocks=4,
+            blocks_to_swap=1,
+            mode="sync",
+            adaptive_swap=True,
+            adaptive_target_free_vram_bytes=4 << 30,
+        )
+        mgr._device = torch.device("cuda:0")
+        mgr._transfer_strategy = "per_tensor"
+        mgr._units = {
+            0: _FakeCudaUnit(1 << 30, loaded=True),
+            1: _FakeCudaUnit(1 << 30, loaded=True),
+            2: _FakeCudaUnit(1 << 30, loaded=True),
+            3: _FakeCudaUnit(1 << 30, loaded=False),
+        }
+        mgr._rebuild_per_tensor_backward_hooks = lambda: None  # type: ignore[method-assign]
+        mgr._synchronize_before_replan = lambda: None  # type: ignore[method-assign]
+
+        pipe = Magi2PreviewPipeline.__new__(Magi2PreviewPipeline)
+        pipe._block_swap_manager = mgr
+        pipe._active_overlap_scopes = []
+        pipe._active_block_swap_indices = []
+        pipe._stream_mapping = None
+
+        # Error-recovery flush_runtime_offloads MUST NOT adapt the swap budget.
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.mem_get_info", return_value=(1 << 30, 32 << 30)) as mem_info,
+        ):
+            pipe.flush_runtime_offloads()
+            self.assertEqual(mgr.blocks_to_swap, 1)
+            self.assertEqual(mem_info.call_count, 0)
+
+        # Normal post-step finish_backward_offloads MUST invoke adaptive replanning via mem_get_info().
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.mem_get_info", return_value=(1 << 30, 32 << 30)) as mem_info,
+        ):
+            pipe.finish_backward_offloads()
+            self.assertEqual(mem_info.call_count, 1)
+            self.assertEqual(mgr.blocks_to_swap, 2)
+            self.assertEqual(mgr.unified_residency_accounting()["adaptive_replans"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

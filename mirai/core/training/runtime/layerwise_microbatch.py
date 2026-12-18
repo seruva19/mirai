@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import sqlite3
 import tempfile
@@ -1097,6 +1098,14 @@ class LayerwiseExecutionMetrics:
     scoped_weight_peak_leases: int = 0
     backward_oracle_active_expert_reads: int = 0
     backward_oracle_tail_layers: int = 0
+    packed_storage_bytes_forward: int = 0
+    packed_storage_bytes_reconstruct: int = 0
+    packed_storage_bytes_replay: int = 0
+    packed_storage_bytes_backward: int = 0
+    packed_h2d_bytes_forward: int = 0
+    packed_h2d_bytes_reconstruct: int = 0
+    packed_h2d_bytes_replay: int = 0
+    packed_h2d_bytes_backward: int = 0
 
 
 def _zero_param_grads(params: Sequence[Any]) -> None:
@@ -1369,14 +1378,23 @@ def execute_layerwise_microbatches(
             ]
 
             storage = config.replay_read_basis == "storage"
+            phase_storage = PackedStorageCounter()
             moe_cache = None
             if config.moe_reconstruction_mib:
                 anchors = [store.anchor(i, first_layer) if i >= first_layer else i for i in range(num_layers)]
                 moe_cache = MoEReconstructionCache(config.moe_reconstruction_mib << 20, anchors)
-            forward_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
-            rebuild_reads = [PackedStorageCounter() for _ in range(num_layers)] if storage else None
+            forward_reads = (
+                [PackedStorageCounter(parent=phase_storage) for _ in range(num_layers)]
+                if storage
+                else None
+            )
+            rebuild_reads = (
+                [PackedStorageCounter(parent=phase_storage) for _ in range(num_layers)]
+                if storage
+                else None
+            )
             demand_bytes = [0] * num_layers if read_cost and not storage else None
-            with torch.no_grad():
+            with torch.no_grad(), phase_storage.measure():
                 for layer_idx in range(num_layers):
                     metrics.layer_residency_entries += 1
                     count_rows = nullcontext()
@@ -1541,108 +1559,132 @@ def execute_layerwise_microbatches(
 
             lookahead_depth = max(1, int(config.backward_oracle_lookahead))
             prefetched_layers: set[int] = set()
-            for layer_idx in range(num_layers - 1, first_layer - 1, -1):
-                order = orders[layer_idx]
-                anchor = store.anchor(layer_idx, first_layer)
-                if moe_cache is not None:
-                    moe_cache.release(layer_idx)
-                rebuilt = None
-                if anchor != layer_idx:
-                    hold = getattr(adapter, "reconstruct_layer_residency", adapter.enter_layer_residency)
-                    with torch.no_grad():
-                        rebuilt = [store.reload_anchor(anchor, m) for m in range(window_size)]
-                        for source in range(anchor, layer_idx):
-                            metrics.layer_residency_entries += 1
-                            with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()):
-                                for m in orders[source]:
-                                    device = rebuilt[m].device
-                                    saved = rng_table[source][m]
-                                    caller = _capture_rng_state(device) if saved is not None else None
+            prefetch_accepts_distance = False
+            try:
+                sig = inspect.signature(adapter.prefetch_layer)
+                prefetch_accepts_distance = (
+                    "lookahead_distance" in sig.parameters
+                    or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                prefetch_accepts_distance = False
+            with phase_storage.measure():
+                for layer_idx in range(num_layers - 1, first_layer - 1, -1):
+                    order = orders[layer_idx]
+                    anchor = store.anchor(layer_idx, first_layer)
+                    if moe_cache is not None:
+                        moe_cache.release(layer_idx)
+                    rebuilt = None
+                    if anchor != layer_idx:
+                        hold = getattr(adapter, "reconstruct_layer_residency", adapter.enter_layer_residency)
+                        with torch.no_grad():
+                            rebuilt = [store.reload_anchor(anchor, m) for m in range(window_size)]
+                            for source in range(anchor, layer_idx):
+                                metrics.layer_residency_entries += 1
+                                with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()):
+                                    for m in orders[source]:
+                                        device = rebuilt[m].device
+                                        saved = rng_table[source][m]
+                                        caller = _capture_rng_state(device) if saved is not None else None
+                                        try:
+                                            if saved is not None:
+                                                _restore_rng_state(saved, device)
+                                            cache_scope = moe_cache.bind(source, m) if moe_cache is not None else nullcontext()
+                                            with packed_phase("reconstruct", source, window_start + m), cache_scope:
+                                                rebuilt[m], _ = adapter.forward_layer(
+                                                    source, rebuilt[m], cond_states[m], record_routing=False,
+                                                    replay_routing=routing_table[source][m],
+                                                )
+                                            reconstructed_calls += 1
+                                        finally:
+                                            if caller is not None:
+                                                _restore_rng_state(caller, device)
+                            if order == natural:
+                                rebuilt.reverse()
+                            else:
+                                rebuilt = [rebuilt[m] for m in reversed(order)]
+                    active_for_layer = backward_oracle.active_experts_for(layer_idx)
+                    if config.scoped_weight_borrow:
+                        with packed_phase("replay", layer_idx, -1):
+                            adapter.prefetch_layer(layer_idx, active_for_layer)
+                    else:
+                        for distance, upcoming in enumerate(
+                            backward_oracle.lookahead_layers(layer_idx, lookahead_depth), start=1
+                        ):
+                            if upcoming.layer_idx < first_layer:
+                                break
+                            if upcoming.layer_idx not in prefetched_layers:
+                                prefetched_layers.add(upcoming.layer_idx)
+                                with packed_phase("replay", upcoming.layer_idx, -1):
+                                    if prefetch_accepts_distance:
+                                        adapter.prefetch_layer(
+                                            upcoming.layer_idx,
+                                            upcoming.active_experts,
+                                            lookahead_distance=distance,
+                                        )
+                                    else:
+                                        adapter.prefetch_layer(upcoming.layer_idx, upcoming.active_experts)
+                    metrics.layer_residency_entries += 1
+                    scope = scoped_weight_borrow_scope() if config.scoped_weight_borrow else nullcontext()
+                    with scope as borrow_scope:
+                        try:
+                            with adapter.enter_layer_residency(layer_idx, active_for_layer):
+                                if has_next_window and layer_idx == first_layer:
+                                    prefetch_window = getattr(adapter, "prefetch_next_window", None)
+                                    if callable(prefetch_window):
+                                        prefetch_window()
+                                for position, local_m in enumerate(order):
+                                    boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
+                                    if config.boundary_prefetch:
+                                        if position + 1 < window_size:
+                                            if rebuilt is None:
+                                                store.prefetch(layer_idx, order[position + 1])
+                                        elif layer_idx > first_layer:
+                                            store.prefetch(store.anchor(layer_idx - 1, first_layer), 0)
+                                    grad_out = grad_hidden[local_m]
+                                    if grad_out is None:
+                                        continue
+                                    h_in = boundary.detach().requires_grad_(True)
+                                    saved_rng = rng_table[layer_idx][local_m]
+                                    rng_after_restore = None
+                                    if saved_rng is not None:
+                                        rng_after_restore = _capture_rng_state(h_in.device)
+                                        _restore_rng_state(saved_rng, h_in.device)
                                     try:
-                                        if saved is not None:
-                                            _restore_rng_state(saved, device)
-                                        cache_scope = moe_cache.bind(source, m) if moe_cache is not None else nullcontext()
-                                        with packed_phase("reconstruct", source, window_start + m), cache_scope:
-                                            rebuilt[m], _ = adapter.forward_layer(
-                                                source, rebuilt[m], cond_states[m], record_routing=False,
-                                                replay_routing=routing_table[source][m],
-                                            )
-                                        reconstructed_calls += 1
+                                        with torch.enable_grad():
+                                            micro = window_start + local_m
+                                            with packed_phase("replay", layer_idx, micro):
+                                                h_out, _ = adapter.forward_layer(
+                                                    layer_idx,
+                                                    h_in,
+                                                    cond_states[local_m],
+                                                    record_routing=False,
+                                                    replay_routing=routing_table[layer_idx][local_m],
+                                                )
+                                            with packed_phase("backward", layer_idx, micro):
+                                                torch.autograd.backward(h_out, grad_out)
                                     finally:
-                                        if caller is not None:
-                                            _restore_rng_state(caller, device)
-                        if order == natural:
-                            rebuilt.reverse()
-                        else:
-                            rebuilt = [rebuilt[m] for m in reversed(order)]
-                active_for_layer = backward_oracle.active_experts_for(layer_idx)
-                if config.scoped_weight_borrow:
-                    adapter.prefetch_layer(layer_idx, active_for_layer)
-                else:
-                    for upcoming in backward_oracle.lookahead_layers(layer_idx, lookahead_depth):
-                        if upcoming.layer_idx < first_layer:
-                            break
-                        if upcoming.layer_idx not in prefetched_layers:
-                            prefetched_layers.add(upcoming.layer_idx)
-                            adapter.prefetch_layer(upcoming.layer_idx, upcoming.active_experts)
-                metrics.layer_residency_entries += 1
-                scope = scoped_weight_borrow_scope() if config.scoped_weight_borrow else nullcontext()
-                with scope as borrow_scope:
-                    try:
-                        with adapter.enter_layer_residency(layer_idx, active_for_layer):
-                            if has_next_window and layer_idx == first_layer:
-                                prefetch_window = getattr(adapter, "prefetch_next_window", None)
-                                if callable(prefetch_window):
-                                    prefetch_window()
-                            for position, local_m in enumerate(order):
-                                boundary = store.pop(layer_idx, local_m) if rebuilt is None else rebuilt.pop()
-                                if config.boundary_prefetch:
-                                    if position + 1 < window_size:
-                                        if rebuilt is None:
-                                            store.prefetch(layer_idx, order[position + 1])
-                                    elif layer_idx > first_layer:
-                                        store.prefetch(store.anchor(layer_idx - 1, first_layer), 0)
-                                grad_out = grad_hidden[local_m]
-                                if grad_out is None:
-                                    continue
-                                h_in = boundary.detach().requires_grad_(True)
-                                saved_rng = rng_table[layer_idx][local_m]
-                                rng_after_restore = None
-                                if saved_rng is not None:
-                                    rng_after_restore = _capture_rng_state(h_in.device)
-                                    _restore_rng_state(saved_rng, h_in.device)
-                                try:
-                                    with torch.enable_grad():
-                                        micro = window_start + local_m
-                                        with packed_phase("replay", layer_idx, micro):
-                                            h_out, _ = adapter.forward_layer(
-                                                layer_idx,
-                                                h_in,
-                                                cond_states[local_m],
-                                                record_routing=False,
-                                                replay_routing=routing_table[layer_idx][local_m],
-                                            )
-                                        with packed_phase("backward", layer_idx, micro):
-                                            torch.autograd.backward(h_out, grad_out)
-                                finally:
-                                    if rng_after_restore is not None:
-                                        _restore_rng_state(rng_after_restore, h_in.device)
-                                grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
-                    finally:
-                        if borrow_scope is not None:
-                            borrow_scope.assert_no_leaks(f"layerwise.phase_b.layer_{layer_idx}")
-                            metrics.scoped_weight_borrows += borrow_scope.total_borrows
-                            metrics.scoped_weight_generation_checks += borrow_scope.generation_checks
-                            metrics.scoped_weight_peak_leases = max(
-                                metrics.scoped_weight_peak_leases, borrow_scope.peak_active_leases
-                            )
+                                        if rng_after_restore is not None:
+                                            _restore_rng_state(rng_after_restore, h_in.device)
+                                    grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
+                        finally:
+                            if borrow_scope is not None:
+                                borrow_scope.assert_no_leaks(f"layerwise.phase_b.layer_{layer_idx}")
+                                metrics.scoped_weight_borrows += borrow_scope.total_borrows
+                                metrics.scoped_weight_generation_checks += borrow_scope.generation_checks
+                                metrics.scoped_weight_peak_leases = max(
+                                    metrics.scoped_weight_peak_leases, borrow_scope.peak_active_leases
+                                )
 
-                if joint_bytes:
-                    # Reconstruction of earlier layers cannot revisit a later layer.
-                    saved_rng = saved = None
-                    routing_table[layer_idx].clear()
-                    rng_table[layer_idx].clear()
-                    store.release_replay(layer_idx)
+                    if joint_bytes:
+                        # Reconstruction of earlier layers cannot revisit a later layer.
+                        saved_rng = saved = None
+                        routing_table[layer_idx].clear()
+                        rng_table[layer_idx].clear()
+                        store.release_replay(layer_idx)
 
             # Phase P': replay trainable prologue/cond graph and backpropagate grad_hidden[m].
             if trainable_prologue:
@@ -1674,6 +1716,9 @@ def execute_layerwise_microbatches(
 
             if callable(finish_backward_offloads):
                 finish_backward_offloads()
+            drain_prefetches = getattr(adapter, "_release_packed_prefetches", None)
+            if callable(drain_prefetches):
+                drain_prefetches()
             for local_m, loss_val in enumerate(loss_values):
                 if callable(on_backward_completed):
                     on_backward_completed(loss_val)
@@ -1696,6 +1741,14 @@ def execute_layerwise_microbatches(
                      else forward).mean_bytes()
                     for i, (forward, rebuild) in enumerate(zip(forward_reads, rebuild_reads, strict=True))
                 )
+            metrics.packed_storage_bytes_forward += phase_storage.phase_bytes("forward")
+            metrics.packed_storage_bytes_reconstruct += phase_storage.phase_bytes("reconstruct")
+            metrics.packed_storage_bytes_replay += phase_storage.phase_bytes("replay")
+            metrics.packed_storage_bytes_backward += phase_storage.phase_bytes("backward")
+            metrics.packed_h2d_bytes_forward += phase_storage.phase_h2d_bytes("forward")
+            metrics.packed_h2d_bytes_reconstruct += phase_storage.phase_h2d_bytes("reconstruct")
+            metrics.packed_h2d_bytes_replay += phase_storage.phase_h2d_bytes("replay")
+            metrics.packed_h2d_bytes_backward += phase_storage.phase_h2d_bytes("backward")
             window_start += window_size
             if joint_bytes:
                 saved_rng = None
@@ -1751,6 +1804,34 @@ def execute_layerwise_microbatches(
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays
         diagnostics["backward_oracle_active_expert_reads"] = metrics.backward_oracle_active_expert_reads
         diagnostics["backward_oracle_tail_layers"] = metrics.backward_oracle_tail_layers
+        if any((
+            metrics.packed_storage_bytes_forward,
+            metrics.packed_storage_bytes_reconstruct,
+            metrics.packed_storage_bytes_replay,
+            metrics.packed_storage_bytes_backward,
+            metrics.packed_h2d_bytes_forward,
+            metrics.packed_h2d_bytes_reconstruct,
+            metrics.packed_h2d_bytes_replay,
+            metrics.packed_h2d_bytes_backward,
+        )):
+            diagnostics["layerwise_packed_phase_bytes"] = {
+                "forward": {
+                    "storage_bytes": metrics.packed_storage_bytes_forward,
+                    "h2d_bytes": metrics.packed_h2d_bytes_forward,
+                },
+                "reconstruct": {
+                    "storage_bytes": metrics.packed_storage_bytes_reconstruct,
+                    "h2d_bytes": metrics.packed_h2d_bytes_reconstruct,
+                },
+                "replay": {
+                    "storage_bytes": metrics.packed_storage_bytes_replay,
+                    "h2d_bytes": metrics.packed_h2d_bytes_replay,
+                },
+                "backward": {
+                    "storage_bytes": metrics.packed_storage_bytes_backward,
+                    "h2d_bytes": metrics.packed_h2d_bytes_backward,
+                },
+            }
         if config.scoped_weight_borrow:
             diagnostics["scoped_weight_borrows"] = metrics.scoped_weight_borrows
             diagnostics["scoped_weight_generation_checks"] = metrics.scoped_weight_generation_checks
@@ -1782,7 +1863,12 @@ def execute_layerwise_microbatches(
         finally:
             try:
                 if not succeeded and callable(finish_backward_offloads):
-                    finish_backward_offloads()
+                    owner = getattr(finish_backward_offloads, "__self__", None)
+                    flush_only = getattr(owner, "flush_runtime_offloads", None)
+                    if callable(flush_only):
+                        flush_only()
+                    else:
+                        finish_backward_offloads()
             finally:
                 try:
                     try:

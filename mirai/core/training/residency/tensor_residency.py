@@ -122,21 +122,36 @@ def _cuda_batch_copy():
 class PinnedHostStagingPool:
     """Stage contiguous CPU tensor bytes in a bounded, reusable host ring."""
 
-    def __init__(self, budget_bytes: int, *, slots: int = 3) -> None:
+    def __init__(
+        self,
+        budget_bytes: int,
+        *,
+        slots: int = 3,
+        write_combined: bool | None = None,
+        batch_copy: bool | None = None,
+    ) -> None:
         if slots < 2 or int(budget_bytes) < slots:
             raise ValueError("Pinned staging requires at least two nonempty slots.")
-        mode = os.environ.get("MIRAI_CUDA_BATCH_COPY", "0")
-        if mode not in {"0", "1"}:
-            raise ValueError("MIRAI_CUDA_BATCH_COPY must be 0 or 1.")
-        self._batch_copy = _cuda_batch_copy() if mode == "1" else None
+        if batch_copy is None:
+            mode = os.environ.get("MIRAI_CUDA_BATCH_COPY", "0")
+            if mode not in {"0", "1"}:
+                raise ValueError("MIRAI_CUDA_BATCH_COPY must be 0 or 1.")
+            use_batch_copy = mode == "1"
+        else:
+            use_batch_copy = bool(batch_copy)
+        self._batch_copy = _cuda_batch_copy() if use_batch_copy else None
+        self.batch_copy_requested = use_batch_copy
         self.batch_submissions = self.batched_chunks = 0
         # The CUDA host allocator can round each allocation up to a power of
         # two. Size each slot accordingly before applying the aggregate cap.
         capacity = 1 << ((int(budget_bytes) // slots).bit_length() - 1)
-        wc = os.environ.get("MIRAI_CUDA_WRITE_COMBINED", "0")
-        if wc not in {"0", "1"}:
-            raise ValueError("MIRAI_CUDA_WRITE_COMBINED must be 0 or 1.")
-        self.write_combined = wc == "1"
+        if write_combined is None:
+            wc = os.environ.get("MIRAI_CUDA_WRITE_COMBINED", "0")
+            if wc not in {"0", "1"}:
+                raise ValueError("MIRAI_CUDA_WRITE_COMBINED must be 0 or 1.")
+            self.write_combined = wc == "1"
+        else:
+            self.write_combined = bool(write_combined)
         self._events = [None] * slots
         self._buffers = [
             _write_combined_slot(capacity, self._events, slot) if self.write_combined else
@@ -644,6 +659,36 @@ class ImmutableModuleResidency:
             int(slot.cpu_tensor.numel()) * int(slot.cpu_tensor.element_size())
             for slot in self._slots
         )
+
+    @property
+    def host_bytes(self) -> int:
+        """Unique physical host-RAM backing retained by this unit (0 for disk/mmap backing)."""
+        if self._disk_path is not None or self._direct_mmap:
+            return 0
+        seen: set[tuple[int, int]] = set()
+        total = 0
+        for slot in self._slots:
+            storage = slot.cpu_tensor.untyped_storage()
+            key = (int(storage.data_ptr()), int(storage.nbytes()))
+            if key not in seen:
+                seen.add(key)
+                total += key[1]
+        return total
+
+    @property
+    def device_bytes(self) -> int:
+        """Unique physical non-CPU device memory owned by this unit."""
+        if self._device is None or self._device.type == "cpu":
+            return 0
+        seen: set[tuple[int, int]] = set()
+        total = 0
+        for tensor in self._device_tensors:
+            storage = tensor.untyped_storage()
+            key = (int(storage.data_ptr()), int(storage.nbytes()))
+            if key not in seen:
+                seen.add(key)
+                total += key[1]
+        return total
 
     @property
     def device(self) -> str:

@@ -13,6 +13,12 @@
 #define MIRAI_PAGE_BYTES 4096U
 #define MIRAI_HUGEPAGE_BYTES (2U * 1024U * 1024U)
 
+#define MIRAI_URING_OPT_IOPOLL        (1U << 0)
+#define MIRAI_URING_OPT_SINGLE_ISSUER (1U << 1)
+#define MIRAI_URING_OPT_COOP_TASKRUN  (1U << 2)
+#define MIRAI_URING_OPT_ALL_MASK \
+    (MIRAI_URING_OPT_IOPOLL | MIRAI_URING_OPT_SINGLE_ISSUER | MIRAI_URING_OPT_COOP_TASKRUN)
+
 #ifndef IOPRIO_CLASS_SHIFT
 #define IOPRIO_CLASS_SHIFT 13
 #endif
@@ -37,6 +43,8 @@ struct mirai_ring {
     int external_slots;
     int buffers_registered;
     uint32_t registered_fd_count;
+    uint32_t active_opt_flags;
+    int deferred_enable;
 };
 
 struct mirai_uring_read_op {
@@ -65,6 +73,104 @@ static uint16_t packed_ioprio(uint16_t packed)
 static size_t align_up(size_t value, size_t alignment)
 {
     return (value + alignment - 1U) / alignment * alignment;
+}
+
+static uint32_t resolve_kernel_opt_flags(uint32_t opt_flags, int sqpoll, int enable_later)
+{
+    uint32_t supported = 0;
+#ifdef IORING_SETUP_IOPOLL
+    if (opt_flags & MIRAI_URING_OPT_IOPOLL)
+        supported |= MIRAI_URING_OPT_IOPOLL;
+#endif
+#ifdef IORING_SETUP_SINGLE_ISSUER
+    if (opt_flags & MIRAI_URING_OPT_SINGLE_ISSUER) {
+#ifdef IORING_SETUP_R_DISABLED
+        supported |= MIRAI_URING_OPT_SINGLE_ISSUER;
+#else
+        if (!enable_later)
+            supported |= MIRAI_URING_OPT_SINGLE_ISSUER;
+#endif
+    }
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+    if ((opt_flags & MIRAI_URING_OPT_COOP_TASKRUN) && !sqpoll)
+        supported |= MIRAI_URING_OPT_COOP_TASKRUN;
+#endif
+    (void)sqpoll;
+    (void)enable_later;
+    return supported;
+}
+
+static void apply_opt_flags(
+    struct io_uring_params *params, int sqpoll, uint32_t mask, int enable_later)
+{
+    *params = (struct io_uring_params){0};
+    if (sqpoll) {
+        params->flags |= IORING_SETUP_SQPOLL;
+        params->sq_thread_idle = 1000;
+    }
+#ifdef IORING_SETUP_IOPOLL
+    if (mask & MIRAI_URING_OPT_IOPOLL)
+        params->flags |= IORING_SETUP_IOPOLL;
+#endif
+#ifdef IORING_SETUP_SINGLE_ISSUER
+    if (mask & MIRAI_URING_OPT_SINGLE_ISSUER) {
+        params->flags |= IORING_SETUP_SINGLE_ISSUER;
+#ifdef IORING_SETUP_R_DISABLED
+        if (enable_later)
+            params->flags |= IORING_SETUP_R_DISABLED;
+#endif
+    }
+#endif
+#ifdef IORING_SETUP_COOP_TASKRUN
+    if (mask & MIRAI_URING_OPT_COOP_TASKRUN)
+        params->flags |= IORING_SETUP_COOP_TASKRUN;
+#endif
+    (void)enable_later;
+}
+
+static int is_flag_fallback_error(int rc)
+{
+    return rc == -EINVAL || rc == -EOPNOTSUPP || rc == -EPERM || rc == -ENOSYS;
+}
+
+static int init_ring_with_fallback(
+    uint32_t depth, struct mirai_ring *state, int sqpoll, uint32_t opt_flags,
+    int enable_later, struct io_uring_params *out_params)
+{
+    uint32_t requested = resolve_kernel_opt_flags(opt_flags & MIRAI_URING_OPT_ALL_MASK, sqpoll, enable_later);
+    uint32_t candidates[4] = {
+        requested,
+        requested & ~MIRAI_URING_OPT_IOPOLL,
+        requested & ~(MIRAI_URING_OPT_IOPOLL | MIRAI_URING_OPT_COOP_TASKRUN),
+        0U,
+    };
+    int rc = -EINVAL;
+    for (int idx = 0; idx < 4; ++idx) {
+        uint32_t mask = candidates[idx];
+        int duplicate = 0;
+        for (int prev = 0; prev < idx; ++prev) {
+            if (candidates[prev] == mask) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        struct io_uring_params params;
+        apply_opt_flags(&params, sqpoll, mask, enable_later);
+        rc = io_uring_queue_init_params(depth, &state->ring, &params);
+        if (rc == 0) {
+            state->active_opt_flags = mask;
+            state->deferred_enable = (enable_later && (mask & MIRAI_URING_OPT_SINGLE_ISSUER)) ? 1 : 0;
+            if (out_params != NULL)
+                *out_params = params;
+            return 0;
+        }
+        if (mask == 0U || !is_flag_fallback_error(rc))
+            return rc;
+    }
+    return rc;
 }
 
 static int open_ring(void **result, int fixed, int sqpoll, int hugepages)
@@ -130,14 +236,19 @@ int mirai_uring_open_fixed(void **result, int sqpoll, int hugepages)
 /* The split submit/finish wave shape and I/O-priority separation are derived
    from MiniMax-AI/MFlashKV; this bridge keeps the storage-specific transport
    behind liburing rather than taking ownership of an NVMe device. */
-int mirai_uring_open_batched(
+int mirai_uring_open_batched_ex(
     void **result,
     uint32_t queue_depth,
     int sqpoll,
     int hugepages,
     uint32_t fixed_slots,
-    uint32_t slot_bytes)
+    uint32_t slot_bytes,
+    uint32_t opt_flags)
 {
+    if (result == NULL)
+        return -EINVAL;
+    if (opt_flags & ~MIRAI_URING_OPT_ALL_MASK)
+        return -EINVAL;
     uint32_t depth = queue_depth;
     if (depth < 2)
         depth = 2;
@@ -150,11 +261,10 @@ int mirai_uring_open_batched(
     if (state == NULL)
         return -ENOMEM;
     struct io_uring_params params = {0};
-    if (sqpoll) {
-        params.flags = IORING_SETUP_SQPOLL;
-        params.sq_thread_idle = 1000;
-    }
-    int rc = io_uring_queue_init_params(depth, &state->ring, &params);
+    /* Batched rings can be submitted from worker/prefetch threads and shared
+     * readers; never bind SINGLE_ISSUER to the creator thread here. */
+    uint32_t batched_opt_flags = opt_flags & ~MIRAI_URING_OPT_SINGLE_ISSUER;
+    int rc = init_ring_with_fallback(depth, state, sqpoll, batched_opt_flags, 0, &params);
     if (rc < 0) {
         free(state);
         return rc;
@@ -206,6 +316,19 @@ int mirai_uring_open_batched(
     }
     *result = state;
     return 0;
+}
+
+int mirai_uring_open_batched(
+    void **result,
+    uint32_t queue_depth,
+    int sqpoll,
+    int hugepages,
+    uint32_t fixed_slots,
+    uint32_t slot_bytes)
+{
+    return mirai_uring_open_batched_ex(
+        result, queue_depth, sqpoll, hugepages, fixed_slots, slot_bytes, 0U
+    );
 }
 
 void *mirai_uring_fixed_buffer(void *handle)
@@ -409,15 +532,18 @@ int mirai_uring_read_batch(void *handle, struct mirai_uring_read_op *ops, uint32
     return 0;
 }
 
-int mirai_uring_open_rolling(
+int mirai_uring_open_rolling_ex(
     void **result,
     uint32_t queue_depth,
     int sqpoll,
     void *external_base,
     uint32_t slot_count,
-    size_t slot_stride)
+    size_t slot_stride,
+    uint32_t opt_flags)
 {
     if (result == NULL)
+        return -EINVAL;
+    if (opt_flags & ~MIRAI_URING_OPT_ALL_MASK)
         return -EINVAL;
     uint32_t depth = queue_depth;
     if (depth < 2)
@@ -435,11 +561,7 @@ int mirai_uring_open_rolling(
     if (state == NULL)
         return -ENOMEM;
     struct io_uring_params params = {0};
-    if (sqpoll) {
-        params.flags = IORING_SETUP_SQPOLL;
-        params.sq_thread_idle = 1000;
-    }
-    int rc = io_uring_queue_init_params(depth, &state->ring, &params);
+    int rc = init_ring_with_fallback(depth, state, sqpoll, opt_flags, 1, &params);
     if (rc < 0) {
         free(state);
         return rc;
@@ -478,6 +600,40 @@ int mirai_uring_open_rolling(
     }
     *result = state;
     return 0;
+}
+
+int mirai_uring_open_rolling(
+    void **result,
+    uint32_t queue_depth,
+    int sqpoll,
+    void *external_base,
+    uint32_t slot_count,
+    size_t slot_stride)
+{
+    return mirai_uring_open_rolling_ex(
+        result, queue_depth, sqpoll, external_base, slot_count, slot_stride, 0U
+    );
+}
+
+int mirai_uring_enable_rings(void *handle)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return -EIO;
+    if (!state->deferred_enable)
+        return 0;
+    int rc = io_uring_enable_rings(&state->ring);
+    if (rc == 0)
+        state->deferred_enable = 0;
+    return rc;
+}
+
+uint32_t mirai_uring_active_opt_flags(void *handle)
+{
+    struct mirai_ring *state = handle;
+    if (state == NULL || !state->ready)
+        return 0U;
+    return state->active_opt_flags;
 }
 
 int mirai_uring_register_files(void *handle, const int *fds, uint32_t count)

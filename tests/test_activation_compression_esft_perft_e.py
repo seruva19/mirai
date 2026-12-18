@@ -622,6 +622,17 @@ def test_magi2_checkpoint_recompute_replays_routes_under_fp8_activation_compress
         gate_view = moe.gate.view(moe.num_heads, moe.num_experts, moe.d_head)
         base_g = gate_view[:, :1, :].clone()
         gate_view.copy_(base_g + (torch.randn_like(gate_view.float()) * 1e-3).to(gate_view.dtype))
+        # Deterministically align head-0 MoE gate experts 0 and 1 along the FP8
+        # quantization residual (x_fp8[0, 0] - x_in[0, 0]) so FP8 rounding always
+        # flips the winning MoE route on token 0 regardless of RNG/PyTorch version.
+        xh0 = x_in.view(-1, moe.num_heads, moe.d_head)[0, 0].detach().float()
+        xh0_fp8 = x_fp8.view(-1, moe.num_heads, moe.d_head)[0, 0].detach().float()
+        dh0 = xh0_fp8 - xh0
+        gh0 = xh0 / xh0.norm().clamp_min(1e-12)
+        oh0 = dh0 - (dh0 @ xh0) / (xh0 @ xh0).clamp_min(1e-12) * xh0
+        gate_view[0, 0].copy_(gh0.to(gate_view.dtype))
+        gate_view[0, 1].copy_((gh0 + oh0 * 10.0 - xh0 * 1e-3).to(gate_view.dtype))
+        gate_view[0, 2:].copy_((-gh0).to(gate_view.dtype).unsqueeze(0))
         # Align PERFT-E experts 0 and 1 along the quantization residual (x_fp8 - x_in)
         # so FP8 rounding deterministically flips the winning expert on token 0.
         x0 = x_in[0].detach().float()
@@ -774,3 +785,231 @@ def test_save_checkpoint_detaches_mixed_dtype_flat_ring_storage_aliases(tmp_path
     assert int(pipe["layer.0._mirai_perft_e.perft_e_top_k"].item()) == 2
     assert float(pipe["layer.0._mirai_perft_e.perft_e_alpha"].item()) == pytest.approx(16.0)
     assert torch.equal(pipe["layer.0._mirai_perft_e.router_weight"], weight_view)
+
+
+def _perft_e_reference_forward(
+    adapter: PerftEAdapter,
+    hidden_states: torch.Tensor,
+    *,
+    alias: torch.Tensor | None = None,
+    forced_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    x_flat = hidden_states.reshape(-1, adapter.hidden_size)
+    logits = torch.nn.functional.linear(
+        x_flat.float(), adapter.router_weight.to(device=x_flat.device, dtype=torch.float32)
+    )
+    probs = torch.softmax(logits, dim=-1)
+    if forced_indices is None:
+        topk_weights, topk_indices = torch.topk(probs, k=adapter.top_k, dim=-1)
+    else:
+        topk_indices = forced_indices
+        topk_weights = probs.gather(-1, topk_indices)
+    if adapter.top_k > 1:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+    phys_indices = (
+        alias.to(device=topk_indices.device, dtype=torch.int64)
+        .index_select(0, topk_indices.reshape(-1))
+        .reshape_as(topk_indices)
+        if alias is not None
+        else topk_indices
+    )
+    scale = adapter.scaling * adapter.runtime_scale
+    out = torch.zeros_like(x_flat, dtype=torch.float32)
+    for t in range(x_flat.shape[0]):
+        for slot in range(phys_indices.shape[1]):
+            expert = int(phys_indices[t, slot].item())
+            a = adapter.lora_a[expert].to(x_flat)
+            b = adapter.lora_b[expert].to(x_flat)
+            proj = torch.nn.functional.linear(torch.nn.functional.linear(x_flat[t : t + 1], a), b)
+            out[t] = out[t] + proj.squeeze(0).float() * (topk_weights[t, slot] * scale)
+    return out.to(dtype=hidden_states.dtype).reshape_as(hidden_states)
+
+
+@pytest.mark.parametrize("top_k", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_perft_e_grouped_execution_parity_and_no_tolist(monkeypatch, top_k, dtype):
+    torch.manual_seed(101 + top_k)
+    adapter = PerftEAdapter(hidden_size=16, num_experts=5, top_k=top_k, rank=4, alpha=6.0, dtype=dtype)
+    with torch.no_grad():
+        adapter.lora_b.normal_(std=0.2)
+    adapter.set_lora_scale(0.75)
+
+    ref_adapter = PerftEAdapter(hidden_size=16, num_experts=5, top_k=top_k, rank=4, alpha=6.0, dtype=dtype)
+    ref_adapter.load_state_dict(adapter.state_dict())
+    ref_adapter.set_lora_scale(0.75)
+
+    x_base = torch.randn(3, 7, 16, dtype=dtype)
+    x_grouped = x_base.clone().requires_grad_(True)
+    x_ref = x_base.clone().requires_grad_(True)
+    grad_w = torch.randn_like(x_base, dtype=torch.float32)
+
+    ref_out = _perft_e_reference_forward(ref_adapter, x_ref)
+    ref_loss = (ref_out.float() * grad_w).sum()
+    ref_loss.backward()
+
+    def _forbid_tolist(self):
+        raise AssertionError("PerftEAdapter.forward must not call Tensor.tolist()")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", _forbid_tolist)
+    grouped_out = adapter(x_grouped)
+    grouped_loss = (grouped_out.float() * grad_w).sum()
+    grouped_loss.backward()
+
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(grouped_out, ref_out, rtol=tol, atol=tol)
+    torch.testing.assert_close(grouped_loss, ref_loss, rtol=tol, atol=tol)
+    torch.testing.assert_close(x_grouped.grad, x_ref.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(adapter.router_weight.grad, ref_adapter.router_weight.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(adapter.lora_a.grad, ref_adapter.lora_a.grad, rtol=tol, atol=tol)
+    torch.testing.assert_close(adapter.lora_b.grad, ref_adapter.lora_b.grad, rtol=tol, atol=tol)
+
+
+def test_perft_e_alias_mapping_repeated_indices_scatter_order_and_grads():
+    torch.manual_seed(202)
+    # Four logical experts share two physical adapters: {0, 2} -> phys 0, {1, 3} -> phys 1.
+    alias = [0, 1, 0, 1]
+    adapter = PerftEAdapter(
+        hidden_size=16,
+        num_experts=4,
+        top_k=2,
+        rank=4,
+        alpha=8.0,
+        expert_alias_indices=alias,
+    )
+    assert adapter.lora_a.shape == (2, 4, 16)
+    assert adapter.lora_b.shape == (2, 16, 4)
+    with torch.no_grad():
+        adapter.lora_b.normal_(std=0.25)
+
+    ref_adapter = PerftEAdapter(
+        hidden_size=16,
+        num_experts=4,
+        top_k=2,
+        rank=4,
+        alpha=8.0,
+        expert_alias_indices=alias,
+    )
+    ref_adapter.load_state_dict(adapter.state_dict())
+
+    # Explicitly exercise:
+    # - token 0: logical (0, 2) -> repeated physical (0, 0) with distinct routing weights
+    # - token 1: logical (1, 1) -> repeated logical & physical (1, 1)
+    # - token 2: logical (3, 0) -> reverse scatter order (phys 1, phys 0)
+    # - token 3: logical (2, 3) -> normal mixed (phys 0, phys 1)
+    # - token 4: logical (0, 1) -> normal mixed (phys 0, phys 1)
+    forced_routes = torch.tensor([[0, 2], [1, 1], [3, 0], [2, 3], [0, 1]], dtype=torch.int64)
+    x_base = torch.randn(5, 16)
+    x_grouped = x_base.clone().requires_grad_(True)
+    x_ref = x_base.clone().requires_grad_(True)
+    grad_w = torch.randn(5, 16)
+
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        grouped_out = adapter(x_grouped, checkpoint_route=lambda _m, _idx=None: forced_routes)
+        grouped_loss = (grouped_out * grad_w).sum()
+        grouped_loss.backward()
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
+
+    ref_out = _perft_e_reference_forward(
+        ref_adapter, x_ref, alias=torch.tensor(alias, dtype=torch.int64), forced_indices=forced_routes
+    )
+    ref_loss = (ref_out * grad_w).sum()
+    ref_loss.backward()
+
+    torch.testing.assert_close(grouped_out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(grouped_loss, ref_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_grouped.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.router_weight.grad, ref_adapter.router_weight.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.lora_a.grad, ref_adapter.lora_a.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.lora_b.grad, ref_adapter.lora_b.grad, rtol=1e-5, atol=1e-5)
+
+    # Unselected physical expert receives exact zero gradient.
+    sparse_adapter = PerftEAdapter(hidden_size=16, num_experts=4, top_k=1, rank=4, alpha=4.0)
+    with torch.no_grad():
+        sparse_adapter.lora_b.normal_(std=0.2)
+    sparse_routes = torch.tensor([[0], [0], [2]], dtype=torch.int64)
+    sparse_out = sparse_adapter(torch.randn(3, 16), checkpoint_route=lambda _m, _idx=None: sparse_routes)
+    sparse_out.square().sum().backward()
+    assert torch.equal(sparse_adapter.lora_a.grad[1], torch.zeros_like(sparse_adapter.lora_a.grad[1]))
+    assert torch.equal(sparse_adapter.lora_b.grad[3], torch.zeros_like(sparse_adapter.lora_b.grad[3]))
+
+    # Invalid alias mappings fail closed.
+    with pytest.raises(ValueError, match="expert_alias_indices"):
+        PerftEAdapter(hidden_size=16, num_experts=4, top_k=1, rank=4, expert_alias_indices=[0, 1])
+    with pytest.raises(ValueError, match="expert_alias_indices"):
+        PerftEAdapter(hidden_size=16, num_experts=4, top_k=1, rank=4, expert_alias_indices=[0, -1, 0, 1])
+    with pytest.raises(ValueError, match="expert_alias_indices"):
+        adapter.set_expert_alias_indices([0, 1, 2, 0])
+
+    # Persistent alias checkpoint integrity & clearing guard.
+    state = adapter.state_dict()
+    assert "expert_alias_indices" in state
+    different_alias = PerftEAdapter(
+        hidden_size=16,
+        num_experts=4,
+        top_k=2,
+        rank=4,
+        alpha=8.0,
+        expert_alias_indices=[0, 0, 1, 1],
+    )
+    with pytest.raises(ValueError, match="expert_alias_indices"):
+        different_alias.load_state_dict(state)
+    with pytest.raises(ValueError, match="Cannot clear expert_alias_indices"):
+        adapter.set_expert_alias_indices(None)
+
+
+def test_perft_e_skewed_routing_noncontiguous_autocast_and_checkpoint_parity():
+    from torch.utils.checkpoint import checkpoint
+
+    torch.manual_seed(303)
+    adapter = PerftEAdapter(hidden_size=16, num_experts=16, top_k=2, rank=4, alpha=8.0)
+    with torch.no_grad():
+        adapter.lora_b.normal_(std=0.2)
+    ref_adapter = PerftEAdapter(hidden_size=16, num_experts=16, top_k=2, rank=4, alpha=8.0)
+    ref_adapter.load_state_dict(adapter.state_dict())
+
+    # Skewed routing triggers bounded per-expert fallback (many active experts + heavy hot expert).
+    tokens = 240
+    forced_routes = torch.zeros((tokens, 2), dtype=torch.int64)
+    for t in range(15):
+        forced_routes[t, 0] = t + 1
+        forced_routes[t, 1] = 0
+    # Non-contiguous transposed input view.
+    raw = torch.randn(16, tokens, dtype=torch.float32)
+    x_grouped = raw.transpose(0, 1).detach().clone().requires_grad_(True)
+    x_ref = raw.transpose(0, 1).detach().clone().requires_grad_(True)
+    assert not x_grouped.is_contiguous()
+
+    def _run_ckpt(inp: torch.Tensor) -> torch.Tensor:
+        return adapter(inp, checkpoint_route=lambda _m, _idx=None: forced_routes)
+
+    # 1) Exact FP32 parity on skewed non-contiguous checkpointed routing.
+    grouped_fp32 = checkpoint(_run_ckpt, x_grouped, use_reentrant=False)
+    ref_fp32 = _perft_e_reference_forward(ref_adapter, x_ref, forced_indices=forced_routes)
+    grad_w = torch.randn_like(grouped_fp32, dtype=torch.float32)
+    (grouped_fp32 * grad_w).sum().backward()
+    (ref_fp32 * grad_w).sum().backward()
+    torch.testing.assert_close(grouped_fp32, ref_fp32, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_grouped.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.lora_a.grad, ref_adapter.lora_a.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.lora_b.grad, ref_adapter.lora_b.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(adapter.router_weight.grad, ref_adapter.router_weight.grad, rtol=1e-5, atol=1e-5)
+
+    # 2) Real BF16 autocast + checkpoint recomputation parity.
+    adapter.zero_grad(set_to_none=True)
+    ref_adapter.zero_grad(set_to_none=True)
+    x_grouped_bf16 = raw.transpose(0, 1).detach().clone().requires_grad_(True)
+    x_ref_bf16 = raw.transpose(0, 1).detach().clone().requires_grad_(True)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        grouped_out = checkpoint(_run_ckpt, x_grouped_bf16, use_reentrant=False)
+        ref_out = _perft_e_reference_forward(ref_adapter, x_ref_bf16, forced_indices=forced_routes)
+    (grouped_out.float() * grad_w).sum().backward()
+    (ref_out.float() * grad_w).sum().backward()
+
+    torch.testing.assert_close(grouped_out.float(), ref_out.float(), rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(x_grouped_bf16.grad, x_ref_bf16.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(adapter.lora_a.grad, ref_adapter.lora_a.grad, rtol=8e-2, atol=1e-1)
+    torch.testing.assert_close(adapter.lora_b.grad, ref_adapter.lora_b.grad, rtol=8e-2, atol=1e-1)
+    torch.testing.assert_close(adapter.router_weight.grad, ref_adapter.router_weight.grad, rtol=1e-1, atol=2.5e-1)

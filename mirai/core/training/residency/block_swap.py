@@ -13,7 +13,11 @@ from mirai.core.training.residency.tensor_residency import ImmutableModuleReside
 from mirai.core.training.residency.h2d_ring_residency import FlatRingResidencyPool
 from mirai.core.training.residency.memory_safety import assert_system_memory_headroom
 from mirai.core.training.residency.memory_safety import current_memory_safety_policy
-from mirai.core.training.residency.residency_plan import ResidencyPlan, build_residency_plan
+from mirai.core.training.residency.residency_plan import (
+    ResidencyPlan,
+    build_residency_plan,
+    compute_adaptive_blocks_to_swap,
+)
 
 try:
     import torch
@@ -63,6 +67,12 @@ def bounded_pin_budget_bytes(
     return min(headroom, max(0, int(cap_bytes)))
 
 
+def _unit_is_loaded(unit: Any) -> bool:
+    if hasattr(unit, "_device"):
+        return getattr(unit, "_device") is not None
+    return unit.device != "cpu"
+
+
 class BlockSwapManager:
     def __init__(
         self,
@@ -78,6 +88,16 @@ class BlockSwapManager:
         block_scores: Mapping[int, float] | Sequence[float] | None = None,
         disk_offload_dir: str | None = None,
         stream_disk_direct_shards: bool = False,
+        adaptive_swap: bool = False,
+        adaptive_target_free_vram_bytes: int = 0,
+        adaptive_min_blocks_to_swap: int = 0,
+        adaptive_max_blocks_to_swap: int | None = None,
+        exclusive_vram_ram: bool = False,
+        host_budget_bytes: int = 0,
+        device_budget_bytes: int = 0,
+        staging_budget_bytes: int = 0,
+        joint_host_budget_bytes: int = 0,
+        scan_resistant: bool = False,
     ):
         self.total_blocks = max(0, int(total_blocks))
         self.blocks_to_swap = max(0, min(int(blocks_to_swap), self.total_blocks))
@@ -89,6 +109,21 @@ class BlockSwapManager:
         self._priority = str(block_residency_priority)
         self._prefetch_depth = int(block_swap_prefetch_depth)
         self._block_scores = block_scores
+        self._adaptive_swap = bool(adaptive_swap)
+        self._adaptive_target_free_vram_bytes = max(0, int(adaptive_target_free_vram_bytes))
+        self._adaptive_min_blocks_to_swap = max(0, min(int(adaptive_min_blocks_to_swap), self.total_blocks))
+        self._adaptive_max_blocks_to_swap = (
+            None
+            if adaptive_max_blocks_to_swap is None
+            else max(self._adaptive_min_blocks_to_swap, min(int(adaptive_max_blocks_to_swap), self.total_blocks))
+        )
+        self._exclusive_vram_ram = bool(exclusive_vram_ram)
+        self._host_budget_bytes = max(0, int(host_budget_bytes))
+        self._device_budget_bytes = max(0, int(device_budget_bytes))
+        self._staging_budget_bytes = max(0, int(staging_budget_bytes))
+        self._joint_host_budget_bytes = max(0, int(joint_host_budget_bytes))
+        self._scan_resistant = bool(scan_resistant)
+        self._adaptive_replans = 0
         self._transfer_strategy = str(block_swap_transfer_strategy).strip().lower()
         self._stream_disk_direct_shards = bool(stream_disk_direct_shards)
         self._disk_offload_dir = (
@@ -125,6 +160,8 @@ class BlockSwapManager:
         self._held_layers: set[int] = set()
         self._units: dict[int, ImmutableModuleResidency] = {}
         self._prelude_units: dict[int, ImmutableModuleResidency] = {}
+        self._bound_units: list[tuple[int, Any]] = []
+        self._bound_routed_units: dict[int, RoutedSwapRegion] | None = None
         self._device: Any | None = None
         self._transfer_stream: Any | None = None
         self._prefetch_events: dict[int, Any] = {}
@@ -151,15 +188,271 @@ class BlockSwapManager:
             self._memory_check_policy = policy
             self._last_memory_check = now
 
-    def _build_plan(self) -> ResidencyPlan:
+    def _build_plan(self, *, blocks_to_swap: int | None = None) -> ResidencyPlan:
         return build_residency_plan(
             total_blocks=self.total_blocks,
-            blocks_to_swap=self.blocks_to_swap,
+            blocks_to_swap=(
+                self.blocks_to_swap if blocks_to_swap is None else int(blocks_to_swap)
+            ),
             planner=self._planner,
             prefetch_depth=self._prefetch_depth,
             priority=self._priority,
             block_scores=self._block_scores,
+            host_budget_bytes=self._host_budget_bytes,
+            device_budget_bytes=self._device_budget_bytes,
+            staging_budget_bytes=self._staging_budget_bytes,
+            joint_host_budget_bytes=self._joint_host_budget_bytes,
+            exclusive_vram_ram=self._exclusive_vram_ram,
+            scan_resistant=self._scan_resistant,
         )
+
+    def _register_swap_backward_hook(self, index: int, module: Any) -> Any:
+        def offload_after_backward(
+            _module: Any,
+            _grad_input: Any,
+            _grad_output: Any,
+            *,
+            block_index: int = index,
+        ) -> None:
+            self._backward_active = True
+            if self._is_resident(block_index) or block_index in self._held_layers:
+                return
+            # Head swap blocks are needed first in the NEXT forward; keep
+            # them resident across the bwd->fwd (step) turn instead of
+            # evicting and immediately re-fetching.
+            if block_index in self._plan.backward_pin_set:
+                return
+            managed = self._units.get(block_index)
+            if managed is not None and managed.device != "cpu":
+                if self._device is not None and self._device.type == "cuda" and hasattr(managed, "mark_consumed"):
+                    managed.mark_consumed(torch.cuda.current_stream(self._device))
+                self._offload_unit(block_index, managed)
+                self.events.append(
+                    BlockSwapEvent(kind="backward_swap_out", block_idx=block_index)
+                )
+
+        return module.register_full_backward_hook(offload_after_backward)
+
+    def _rebuild_per_tensor_backward_hooks(self) -> None:
+        for handle in self._backward_hooks:
+            handle.remove()
+        self._backward_hooks.clear()
+        for index in sorted(self._units):
+            if not self._is_resident(index):
+                self._backward_hooks.append(
+                    self._register_swap_backward_hook(index, self._units[index].module)
+                )
+
+    def _synchronize_before_replan(self) -> None:
+        if (
+            torch is not None
+            and self._device is not None
+            and getattr(self._device, "type", None) == "cuda"
+            and torch.cuda.is_available()
+            and (
+                self._prefetch_events
+                or self._prelude_prefetch_events
+                or self._routed_retirement_events
+            )
+        ):
+            torch.cuda.synchronize(self._device)
+        self._prefetch_events.clear()
+        self._prelude_prefetch_events.clear()
+        self._routed_retirement_events.clear()
+        self._prefetch_q.clear()
+
+    @property
+    def adaptive_swap(self) -> bool:
+        return bool(self._adaptive_swap)
+
+    def maybe_adapt_swap_budget(
+        self,
+        *,
+        vram_free_bytes: int | None = None,
+        churn_rate: float = 0.0,
+        max_step_delta: int = 1,
+    ) -> bool:
+        """Adapt blocks_to_swap at a safe post-backward boundary using live CUDA VRAM."""
+        if not self._adaptive_swap or self.total_blocks <= 0:
+            return False
+        if self._held_layers or self._backward_active:
+            return False
+        if vram_free_bytes is None:
+            if self._device is None or self._device.type != "cuda":
+                return False
+            if not torch.cuda.is_available():
+                return False
+            free_bytes, _ = torch.cuda.mem_get_info(self._device)
+            vram_free_bytes = int(free_bytes)
+        return self.adapt_swap_budget(
+            vram_free_bytes=int(vram_free_bytes),
+            churn_rate=float(churn_rate),
+            max_step_delta=int(max_step_delta),
+        )
+
+    def adapt_swap_budget(
+        self,
+        *,
+        vram_free_bytes: int,
+        avg_block_bytes: int | None = None,
+        churn_rate: float = 0.0,
+        max_step_delta: int = 1,
+    ) -> bool:
+        """Transactionally adjust blocks_to_swap at a safe execution boundary."""
+        if not self._adaptive_swap or self.total_blocks <= 0:
+            return False
+        if avg_block_bytes is None:
+            sizes = [int(unit.bytes) for unit in self._units.values() if int(unit.bytes) > 0]
+            block_bytes = sum(sizes) // len(sizes) if sizes else 1
+        else:
+            block_bytes = max(1, int(avg_block_bytes))
+        updated = compute_adaptive_blocks_to_swap(
+            total_blocks=self.total_blocks,
+            current_blocks_to_swap=self.blocks_to_swap,
+            vram_free_bytes=int(vram_free_bytes),
+            vram_target_free_bytes=self._adaptive_target_free_vram_bytes,
+            avg_block_bytes=block_bytes,
+            min_blocks_to_swap=self._adaptive_min_blocks_to_swap,
+            max_blocks_to_swap=self._adaptive_max_blocks_to_swap,
+            churn_rate=float(churn_rate),
+            max_step_delta=int(max_step_delta),
+        )
+        if updated == self.blocks_to_swap:
+            return False
+        # Build candidate plan before mutating any state so validation failures leave manager untouched.
+        new_plan = self._build_plan(blocks_to_swap=updated)
+        if self._device is None and not self._units and not self._prelude_units:
+            self.blocks_to_swap = updated
+            self._plan = new_plan
+            self.gpu_blocks = len(new_plan.resident_blocks)
+            self._adaptive_replans += 1
+            self.events.append(BlockSwapEvent(kind="adaptive_replan", block_idx=updated))
+            return True
+        if self._held_layers or self._backward_active:
+            raise RuntimeError(
+                "Adaptive block-swap replanning requires a safe execution boundary "
+                "(no held layers or active backward)."
+            )
+        old_blocks_to_swap = self.blocks_to_swap
+        old_plan = self._plan
+        old_gpu_blocks = self.gpu_blocks
+        self._synchronize_before_replan()
+        in_place_per_tensor = (
+            self._transfer_strategy == "per_tensor"
+            and self._disk_offload_dir is None
+            and not self._stream_disk_direct_shards
+            and self._host_staging_pool is None
+            and self._flat_ring is None
+        )
+        if in_place_per_tensor:
+            was_loaded = {idx: _unit_is_loaded(unit) for idx, unit in self._units.items()}
+            to_offload = sorted(
+                idx
+                for idx, unit in self._units.items()
+                if idx not in new_plan.resident_set
+                and idx not in new_plan.backward_pin_set
+                and _unit_is_loaded(unit)
+            )
+            promoted = sorted(
+                idx
+                for idx in new_plan.resident_set
+                if idx in self._units and not _unit_is_loaded(self._units[idx])
+            )
+            try:
+                for idx in to_offload:
+                    self._units[idx].offload()
+                for idx in promoted:
+                    self._units[idx].load(self._device)
+                self.blocks_to_swap = updated
+                self._plan = new_plan
+                self.gpu_blocks = len(new_plan.resident_blocks)
+                self._rebuild_per_tensor_backward_hooks()
+            except Exception:
+                self.blocks_to_swap = old_blocks_to_swap
+                self._plan = old_plan
+                self.gpu_blocks = old_gpu_blocks
+                for idx, unit in self._units.items():
+                    if not was_loaded.get(idx, False) and _unit_is_loaded(unit):
+                        unit.offload()
+                for idx, unit in self._units.items():
+                    if was_loaded.get(idx, False) and not _unit_is_loaded(unit):
+                        unit.load(self._device)
+                self._rebuild_per_tensor_backward_hooks()
+                raise
+        else:
+            if not self._bound_units:
+                raise RuntimeError("Cannot adapt bound block swap without bound unit metadata.")
+            saved_units = list(self._bound_units)
+            saved_routed = (
+                None if self._bound_routed_units is None else dict(self._bound_routed_units)
+            )
+            saved_device = self._device
+            saved_events = list(self.events)
+            try:
+                self.blocks_to_swap = updated
+                self._plan = new_plan
+                self.gpu_blocks = len(new_plan.resident_blocks)
+                self.bind(saved_units, device=saved_device, routed_units=saved_routed)
+            except Exception:
+                self.blocks_to_swap = old_blocks_to_swap
+                self._plan = old_plan
+                self.gpu_blocks = old_gpu_blocks
+                self.bind(saved_units, device=saved_device, routed_units=saved_routed)
+                self.events[:] = saved_events
+                raise
+            self.events[:] = saved_events
+        self._adaptive_replans += 1
+        self.events.append(BlockSwapEvent(kind="adaptive_replan", block_idx=updated))
+        return True
+
+    def _physical_tier_bytes(self) -> tuple[int, int, int]:
+        """Return unique physical (host_backing_bytes, device_unit_bytes, ring_buffer_bytes)."""
+        host_backing = sum(
+            int(getattr(unit, "host_bytes", unit.bytes))
+            for unit in self._units.values()
+        ) + sum(
+            int(getattr(prelude, "host_bytes", prelude.bytes))
+            for prelude in self._prelude_units.values()
+        )
+        device_units = sum(
+            int(getattr(unit, "device_bytes", 0 if unit.device == "cpu" else unit.bytes))
+            for unit in self._units.values()
+        ) + sum(
+            int(getattr(prelude, "device_bytes", 0 if prelude.device == "cpu" else prelude.bytes))
+            for prelude in self._prelude_units.values()
+        )
+        if self._device is not None and getattr(self._device, "type", "cpu") != "cpu":
+            device_units += int(self._routed_companion_bytes)
+        ring_buffer = 0 if self._flat_ring is None else int(self._flat_ring.ring_buffer_bytes)
+        return host_backing, device_units, ring_buffer
+
+    def unified_residency_accounting(
+        self,
+        *,
+        host_cache_bytes: int = 0,
+        staging_bytes: int = 0,
+        churn_rate: float = 0.0,
+    ) -> dict[str, int | float | bool]:
+        """Return unified physical host + device + staging occupancy alongside adaptive/exclusive state."""
+        snap = self.snapshot()
+        device_bytes = int(snap["resident_bytes"]) + int(snap["ring_buffer_bytes"])
+        effective_staging = max(0, int(staging_bytes)) + int(snap["host_staging_pinned_bytes"])
+        host_bytes = max(0, int(host_cache_bytes)) + int(snap["host_backing_bytes"])
+        return {
+            "host_bytes": host_bytes,
+            "host_backing_bytes": int(snap["host_backing_bytes"]),
+            "device_bytes": device_bytes,
+            "staging_bytes": effective_staging,
+            "disk_backing_bytes": int(snap["disk_backing_bytes"]),
+            "total_residency_bytes": host_bytes + device_bytes + effective_staging,
+            "exclusive_vram_ram": bool(self._exclusive_vram_ram),
+            "scan_resistant": bool(self._scan_resistant),
+            "adaptive_swap": bool(self._adaptive_swap),
+            "adaptive_replans": int(self._adaptive_replans),
+            "blocks_to_swap": int(self.blocks_to_swap),
+            "gpu_blocks": int(self.gpu_blocks),
+            "churn_rate": float(churn_rate),
+        }
 
     @property
     def plan(self) -> ResidencyPlan:
@@ -225,6 +518,8 @@ class BlockSwapManager:
             self.release_device()
         self._routed_companion_bytes = companion_bytes if self.uses_routed_experts else 0
         parent_units = [(int(index), module) for index, module in units]
+        self._bound_units = list(parent_units)
+        self._bound_routed_units = None if routed_units is None else dict(routed_units)
         if self.uses_routed_experts and routed_units is not None:
             units = [(index, region.weights) for index, region in routed_units.items()]
         for handle in self._backward_hooks:
@@ -426,32 +721,8 @@ class BlockSwapManager:
                     if self.uses_routed_experts and routed_units is not None else unit.module
                 )
 
-                def offload_after_backward(
-                    _module: Any,
-                    _grad_input: Any,
-                    _grad_output: Any,
-                    *,
-                    block_index: int = index,
-                ) -> None:
-                    self._backward_active = True
-                    if block_index in self._held_layers:
-                        return
-                    # Head swap blocks are needed first in the NEXT forward; keep
-                    # them resident across the bwd->fwd (step) turn instead of
-                    # evicting and immediately re-fetching.
-                    if block_index in self._plan.backward_pin_set:
-                        return
-                    managed = self._units.get(block_index)
-                    if managed is not None and managed.device != "cpu":
-                        if self._device.type == "cuda" and hasattr(managed, "mark_consumed"):
-                            managed.mark_consumed(torch.cuda.current_stream(self._device))
-                        self._offload_unit(block_index, managed)
-                        self.events.append(
-                            BlockSwapEvent(kind="backward_swap_out", block_idx=block_index)
-                        )
-
                 self._backward_hooks.append(
-                    module.register_full_backward_hook(offload_after_backward)
+                    self._register_swap_backward_hook(index, module)
                 )
                 if self.uses_routed_experts:
                     self._routed_entry_hooks.append(module.register_forward_pre_hook(
@@ -522,6 +793,8 @@ class BlockSwapManager:
         self._prelude_prefetch_events.clear()
         self._units.clear()
         self._prelude_units.clear()
+        self._bound_units.clear()
+        self._bound_routed_units = None
         self._flat_ring = None
         self._host_staging_pool = None
         self._routed_companion_bytes = 0
@@ -687,6 +960,12 @@ class BlockSwapManager:
         if self.uses_split_block:
             self._retire_abandoned_preludes(keep_idx=idx)
         if self._is_resident(idx):
+            unit = self._units.get(idx)
+            if unit is not None and not _unit_is_loaded(unit) and self._device is not None:
+                unit.load(self._device)
+            prelude = self._prelude_units.get(idx)
+            if prelude is not None and not _unit_is_loaded(prelude) and self._device is not None:
+                prelude.load(self._device)
             return
         if self.uses_split_block:
             self._wait_for_prelude(idx)
@@ -775,6 +1054,7 @@ class BlockSwapManager:
         self._check_memory_headroom(f"block {idx} swap-out")
 
     def snapshot(self) -> dict[str, Any]:
+        host_backing_bytes, device_unit_bytes, ring_buffer_bytes = self._physical_tier_bytes()
         return {
             "total_blocks": self.total_blocks,
             "blocks_to_swap": self.blocks_to_swap,
@@ -790,9 +1070,7 @@ class BlockSwapManager:
                 None if self._disk_offload_dir is None else str(self._disk_offload_dir)
             ),
             "ring_slots": 0 if self._flat_ring is None else self._flat_ring.ring_size,
-            "ring_buffer_bytes": (
-                0 if self._flat_ring is None else self._flat_ring.ring_buffer_bytes
-            ),
+            "ring_buffer_bytes": ring_buffer_bytes,
             "h2d_batch_submissions": getattr(self._host_staging_pool, "batch_submissions", 0),
             "h2d_batched_chunks": getattr(self._host_staging_pool, "batched_chunks", 0),
             "h2d_write_combined": getattr(self._host_staging_pool, "write_combined", False),
@@ -804,16 +1082,13 @@ class BlockSwapManager:
             "resident_blocks": list(self._plan.resident_blocks),
             "forward_to_backward_pins": list(self._plan.forward_to_backward_pins),
             "backward_to_forward_pins": list(self._plan.backward_to_forward_pins),
-            "resident_bytes": sum(
-                unit.bytes for unit in self._units.values() if unit.device != "cpu"
-            ) + sum(
-                prelude.bytes for prelude in self._prelude_units.values() if prelude.device != "cpu"
-            ) + self._routed_companion_bytes,
+            "resident_bytes": device_unit_bytes,
             "offloaded_bytes": sum(
                 unit.bytes for unit in self._units.values() if unit.device == "cpu"
             ) + sum(
                 prelude.bytes for prelude in self._prelude_units.values() if prelude.device == "cpu"
             ),
+            "host_backing_bytes": host_backing_bytes,
             "disk_backing_bytes": sum(
                 unit.backing_store_bytes for unit in self._units.values()
             ) + sum(

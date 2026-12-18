@@ -4094,6 +4094,120 @@ def test_magi2_cache_rejects_a_bucket_off_the_latent_spatial_grid(
     assert vae.seen == []
 
 
+def test_magi2_cache_enforces_explicit_temporal_stride_contract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Cache temporal stride matches VideoLatentLayout and rejects off-grid frame buckets."""
+    from mirai.core.models.magi2_preview.cache import (
+        MAGI2_TEMPORAL_REMAINDER,
+        MAGI2_TEMPORAL_STRIDE,
+        validate_magi2_temporal_stride,
+    )
+
+    layout = _bare_pipeline().get_video_latent_layout()
+    assert MAGI2_TEMPORAL_STRIDE == layout.temporal_downsample == 8
+    assert MAGI2_TEMPORAL_REMAINDER == layout.frame_count_remainder == 1
+    assert validate_magi2_temporal_stride(1) == 1
+    assert validate_magi2_temporal_stride(17) == 17
+    with pytest.raises(ValueError, match="8n \\+ 1"):
+        validate_magi2_temporal_stride(10)
+    with pytest.raises(ValueError, match="integer"):
+        validate_magi2_temporal_stride(True)
+
+    source = _synthetic_clip(frames=25, height=64, width=96)
+    bad_encoder, bad_vae = _magi2_cache_encoder(
+        monkeypatch,
+        source,
+        enable_bucketing=True,
+        resolution_buckets=[(32, 64)],
+        frame_buckets=[10],
+    )
+    with pytest.raises(ValueError, match="8n \\+ 1"):
+        bad_encoder.encode_latent(tmp_path / "clip.mp4")
+    assert bad_vae.seen == []
+
+    good_encoder, good_vae = _magi2_cache_encoder(
+        monkeypatch,
+        source,
+        enable_bucketing=True,
+        resolution_buckets=[(32, 64)],
+        frame_buckets=[9, 17],
+    )
+    _latent, bucket = good_encoder.encode_latent(tmp_path / "clip.mp4")
+    assert good_vae.seen == [(1, 3, 17, 32, 64)]
+    assert bucket.bucket_frames == 17
+
+
+def test_magi2_overlap_hooks_skip_checkpoint_recompute_and_unwind_on_exception() -> None:
+    """Gradient checkpoint recompute does not double-count compute and exceptions unwind scopes."""
+    from types import SimpleNamespace
+    from torch.utils.checkpoint import checkpoint
+    from mirai.core.models.compressed_weights.packed.packed_stream import PackedStreamOverlapTelemetry
+
+    class _ToyLayer(torch.nn.Module):
+        def __init__(self, fail: bool = False) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, 4))
+            self.fail = fail
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.fail:
+                raise RuntimeError("boom inside layer")
+            return x @ self.weight
+
+    class _ToyBlock(torch.nn.Module):
+        def __init__(self, layers: list[torch.nn.Module], gc: bool) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList(layers)
+            self.gradient_checkpointing = gc
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                if self.gradient_checkpointing and torch.is_grad_enabled():
+                    x = checkpoint(layer, x, use_reentrant=False)
+                else:
+                    x = layer(x)
+            return x
+
+    telemetry = PackedStreamOverlapTelemetry()
+    pipeline = _bare_pipeline()
+    pipeline._packed_stream_overlap_telemetry = True
+    pipeline._expert_stores = {
+        "layer0": SimpleNamespace(
+            _packed_range_reader=SimpleNamespace(
+                reader=SimpleNamespace(overlap_telemetry=telemetry)
+            )
+        )
+    }
+    transformer = SimpleNamespace(block=_ToyBlock([_ToyLayer()], gc=True))
+    pipeline._configure_overlap_telemetry_hooks(transformer)
+
+    x = torch.randn(2, 4, requires_grad=True)
+    with pipeline._runtime_forward_scope():
+        out = transformer.block(x)
+    out.sum().backward()
+    # Forward ran once + backward recompute ran once; only the forward pass is recorded.
+    assert len(telemetry._blocks["block.layers.0"].computes) == 1
+    assert pipeline._active_overlap_scopes == []
+
+    # Exception safety: active overlap scopes and block-swap indices must unwind cleanly.
+    exited: list[int] = []
+    pipeline._block_swap_manager = SimpleNamespace(
+        before_block=lambda idx: None,
+        after_block=lambda idx: exited.append(idx),
+    )
+    failing_layer = _ToyLayer(fail=True)
+    failing_transformer = SimpleNamespace(block=_ToyBlock([failing_layer], gc=False))
+    pipeline._configure_overlap_telemetry_hooks(failing_transformer)
+    pipeline._active_block_swap_indices = [0]
+    with pytest.raises(RuntimeError, match="boom inside layer"):
+        with pipeline._runtime_forward_scope():
+            failing_transformer.block(torch.randn(2, 4))
+    assert pipeline._active_overlap_scopes == []
+    assert pipeline._active_block_swap_indices == []
+    assert exited == [0]
+
+
 def test_magi2_cache_loop_produces_records_without_clip_conditioning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:

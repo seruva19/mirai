@@ -570,3 +570,234 @@ def test_chunked_frozen_dx_matches_dense_rows(monkeypatch, pair, backend):
         actual = pe.FrozenPersistentStreamedLinear.backward(ctx, grad)[0]
     assert calls == [(0, 1), (2, 3), (4,)]
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("expert_autograd", ["standard", "segmented_recompute"])
+@pytest.mark.parametrize("basis", ["independent", "shared"])
+@pytest.mark.parametrize("partial_selection", [False, True])
+def test_packed_mlp_grouped_lora_multi_group_parity(expert_autograd, basis, partial_selection):
+    from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+
+    torch.manual_seed(41)
+    rng = torch.Generator().manual_seed(42)
+    num_experts = 6
+    store = Magi2PackedExpertStore(num_groups=num_experts, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        shape = (num_experts, 6, 4) if key == "W_down" else (num_experts, 4, 6)
+        store.quantize_dense(key, torch.randn(shape, generator=rng) * 0.25)
+
+    def _make_adapters():
+        adapters = torch.nn.ModuleDict({
+            key: Magi2ExpertLoRA(
+                in_features=6 if key == "W_down" else 4,
+                out_features=4 if key == "W_down" else 6,
+                num_experts=num_experts,
+                rank=2,
+                alpha=3.0,
+                adapter_name=key,
+                basis=basis,
+            )
+            for key in ("W_gate", "W_up", "W_down")
+        })
+        if partial_selection:
+            adapters["W_gate"].set_active_experts([0, 2, 4])
+            adapters["W_up"].set_active_experts([0, 2, 3, 4])
+            adapters["W_down"].set_active_experts([2, 4, 5])
+        return adapters
+
+    ref_adapters = _make_adapters()
+    with torch.no_grad():
+        for adapter in ref_adapters.values():
+            adapter.lora_b.normal_(std=0.2)
+    fused_adapters = _make_adapters()
+    fused_adapters.load_state_dict(ref_adapters.state_dict())
+
+    ref_module = torch.nn.Module()
+    setattr(ref_module, MAGI2_NF4_STORE_ATTR, store)
+    ref_module._mirai_expert_lora = ref_adapters
+
+    fused_module = torch.nn.Module()
+    setattr(fused_module, MAGI2_NF4_STORE_ATTR, store)
+    fused_module._mirai_expert_lora = fused_adapters
+
+    # Ragged expert counts with an empty expert (expert 1 has 0 tokens).
+    ends = torch.tensor([2, 2, 5, 6, 9, 11], dtype=torch.int32)
+    order = torch.randperm(11, generator=rng)
+    base_rows = torch.randn(11, 1, 4, generator=rng)
+    weights = torch.randn(11, 4, generator=rng)
+
+    ref_x = base_rows.clone().requires_grad_(True)
+    fused_x = base_rows.clone().requires_grad_(True)
+
+    observed_spans: list[int] = []
+    orig_proj = store.fused_packed_projection
+
+    def spy_proj(key, start, stop, *args, **kwargs):
+        observed_spans.append(stop - start)
+        return orig_proj(key, start, stop, *args, **kwargs)
+
+    store.fused_packed_projection = spy_proj
+    try:
+        ref_backend = Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(), expert_autograd=expert_autograd
+        )
+        fused_backend = Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused"),
+            expert_autograd=expert_autograd,
+        )
+        ref_out = ref_backend.branch_features(ref_module, ref_x, order, ends, "bmm", "bmm")
+        fused_out = fused_backend.branch_features(fused_module, fused_x, order, ends, "bmm", "bmm")
+        ref_loss = (ref_out * weights).sum()
+        fused_loss = (fused_out * weights).sum()
+        ref_loss.backward()
+        fused_loss.backward()
+    finally:
+        store.fused_packed_projection = orig_proj
+
+    assert max(observed_spans) > 1, f"expected multi-group segments (>1), observed spans={observed_spans}"
+    torch.testing.assert_close(fused_out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fused_loss, ref_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fused_x.grad, ref_x.grad, rtol=1e-5, atol=1e-5)
+    for key in ("W_gate", "W_up", "W_down"):
+        torch.testing.assert_close(
+            fused_adapters[key].lora_a.grad, ref_adapters[key].lora_a.grad, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            fused_adapters[key].lora_b.grad, ref_adapters[key].lora_b.grad, rtol=1e-5, atol=1e-5
+        )
+
+
+def test_packed_mlp_grouped_lora_hook_fallback_parity():
+    from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+
+    torch.manual_seed(53)
+    store = _store()
+    ref_adapters = torch.nn.ModuleDict({
+        key: Magi2ExpertLoRA(
+            in_features=5 if key == "W_down" else 4,
+            out_features=4 if key == "W_down" else 5,
+            num_experts=3, rank=2, alpha=2.0, adapter_name=key,
+        )
+        for key in ("W_gate", "W_up", "W_down")
+    })
+    with torch.no_grad():
+        for adapter in ref_adapters.values():
+            adapter.lora_b.normal_(std=0.2)
+    fused_adapters = torch.nn.ModuleDict({
+        key: Magi2ExpertLoRA(
+            in_features=5 if key == "W_down" else 4,
+            out_features=4 if key == "W_down" else 5,
+            num_experts=3, rank=2, alpha=2.0, adapter_name=key,
+        )
+        for key in ("W_gate", "W_up", "W_down")
+    })
+    fused_adapters.load_state_dict(ref_adapters.state_dict())
+    hook_calls: list[int] = []
+    handle = fused_adapters["W_gate"].register_forward_hook(lambda _m, _inp, out: hook_calls.append(out.shape[0]))
+    try:
+        ref_module = torch.nn.Module()
+        setattr(ref_module, MAGI2_NF4_STORE_ATTR, store)
+        ref_module._mirai_expert_lora = ref_adapters
+        fused_module = torch.nn.Module()
+        setattr(fused_module, MAGI2_NF4_STORE_ATTR, store)
+        fused_module._mirai_expert_lora = fused_adapters
+
+        ends = torch.tensor([2, 2, 5], dtype=torch.int32)
+        order = torch.tensor([0, 1, 2, 3, 4])
+        base_x = torch.randn(5, 1, 4)
+        ref_x = base_x.clone().requires_grad_(True)
+        fused_x = base_x.clone().requires_grad_(True)
+
+        ref_out = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan()).branch_features(
+            ref_module, ref_x, order, ends, "bmm", "bmm"
+        )
+        fused_out = Magi2QuantizedGroupedMoEBackend(
+            Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused")
+        ).branch_features(fused_module, fused_x, order, ends, "bmm", "bmm")
+        ref_out.square().sum().backward()
+        fused_out.square().sum().backward()
+    finally:
+        handle.remove()
+
+    assert len(hook_calls) >= 2
+    torch.testing.assert_close(fused_out, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fused_x.grad, ref_x.grad, rtol=1e-5, atol=1e-5)
+    for key in ("W_gate", "W_up", "W_down"):
+        torch.testing.assert_close(
+            fused_adapters[key].lora_a.grad, ref_adapters[key].lora_a.grad, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            fused_adapters[key].lora_b.grad, ref_adapters[key].lora_b.grad, rtol=1e-5, atol=1e-5
+        )
+
+
+def test_packed_mlp_grouped_lora_noncontiguous_autocast_and_checkpoint_parity():
+    from torch.utils.checkpoint import checkpoint
+    from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
+
+    rng = torch.Generator().manual_seed(79)
+    store = Magi2PackedExpertStore(num_groups=6, quant_format="int4")
+    for key in ("W_gate", "W_up", "W_down"):
+        shape = (6, 5, 4) if key == "W_down" else (6, 4, 5)
+        store.quantize_dense(key, torch.randn(shape, generator=rng) * 0.3)
+    ref_adapters = torch.nn.ModuleDict({
+        key: Magi2ExpertLoRA(
+            in_features=5 if key == "W_down" else 4,
+            out_features=4 if key == "W_down" else 5,
+            num_experts=6, rank=2, alpha=4.0, adapter_name=key,
+        )
+        for key in ("W_gate", "W_up", "W_down")
+    })
+    with torch.no_grad():
+        for adapter in ref_adapters.values():
+            adapter.lora_b.normal_(std=0.2, generator=rng)
+    fused_adapters = torch.nn.ModuleDict({
+        key: Magi2ExpertLoRA(
+            in_features=5 if key == "W_down" else 4,
+            out_features=4 if key == "W_down" else 5,
+            num_experts=6, rank=2, alpha=4.0, adapter_name=key,
+        )
+        for key in ("W_gate", "W_up", "W_down")
+    })
+    fused_adapters.load_state_dict(ref_adapters.state_dict())
+
+    ref_module = torch.nn.Module()
+    setattr(ref_module, MAGI2_NF4_STORE_ATTR, store)
+    ref_module._mirai_expert_lora = ref_adapters
+    fused_module = torch.nn.Module()
+    setattr(fused_module, MAGI2_NF4_STORE_ATTR, store)
+    fused_module._mirai_expert_lora = fused_adapters
+
+    ends = torch.tensor([2, 2, 5, 6, 9, 11], dtype=torch.int32)
+    order = torch.randperm(11, generator=rng)
+    # Non-contiguous [11, 1, 4] view via transpose.
+    raw = torch.randn(4, 1, 11, generator=rng)
+    ref_x = raw.transpose(0, 2).detach().clone().requires_grad_(True)
+    fused_x = raw.transpose(0, 2).detach().clone().requires_grad_(True)
+    assert not fused_x.is_contiguous()
+    weights = torch.randn(11, 4, generator=rng)
+
+    ref_backend = Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEPlan())
+    fused_backend = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(moe_packed_backward="triton_w4a16_fused")
+    )
+
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        ref_out = ref_backend.branch_features(ref_module, ref_x, order, ends, "bmm", "bmm")
+        fused_out = checkpoint(
+            lambda inp: fused_backend.branch_features(fused_module, inp, order, ends, "bmm", "bmm"),
+            fused_x,
+            use_reentrant=False,
+        )
+    (ref_out.float() * weights).sum().backward()
+    (fused_out.float() * weights).sum().backward()
+
+    torch.testing.assert_close(fused_out.float(), ref_out.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(fused_x.grad, ref_x.grad, rtol=2e-2, atol=2e-2)
+    for key in ("W_gate", "W_up", "W_down"):
+        torch.testing.assert_close(
+            fused_adapters[key].lora_a.grad, ref_adapters[key].lora_a.grad, rtol=2e-2, atol=2e-2
+        )
+        torch.testing.assert_close(
+            fused_adapters[key].lora_b.grad, ref_adapters[key].lora_b.grad, rtol=2e-2, atol=2e-2
+        )

@@ -18,12 +18,33 @@ from mirai.core.dataset.native_encode import (
 from mirai.core.models.providers import NativeCacheEncoderConfig
 
 
-# Spatial stride of the MAGI-2 preview latent grid. Cached frames must be a
-# multiple of it for the same reason generated frames are: the patch grid cannot
-# express a fractional latent cell. It mirrors the ``spatial_downsample`` the
-# pipeline's ``VideoLatentLayout`` declares, and is duplicated here so cache
-# encoding stays free of the vendored runtime import.
+# Spatial and temporal strides of the MAGI-2 preview latent grid. Cached frames
+# must align to both strides for the same reason generated frames do: the patch
+# grid cannot express fractional spatial or temporal latent cells. They mirror
+# the ``spatial_downsample`` and ``temporal_downsample`` declared by the
+# pipeline's ``VideoLatentLayout`` and are duplicated here so cache encoding
+# stays free of the vendored runtime import.
 MAGI2_SPATIAL_STRIDE = 16
+MAGI2_TEMPORAL_STRIDE = 8
+MAGI2_TEMPORAL_REMAINDER = 1
+
+
+def validate_magi2_temporal_stride(frame_count: int) -> int:
+    """Validate that ``frame_count`` lies on the ``8n + 1`` MAGI-2 temporal grid."""
+    if type(frame_count) is bool or not isinstance(frame_count, int):
+        raise ValueError(
+            f"MAGI-2 frame count must be an integer, got {frame_count!r}."
+        )
+    if (
+        frame_count < MAGI2_TEMPORAL_REMAINDER
+        or (frame_count - MAGI2_TEMPORAL_REMAINDER) % MAGI2_TEMPORAL_STRIDE != 0
+    ):
+        raise ValueError(
+            f"MAGI-2 frame count {frame_count} does not satisfy "
+            f"{MAGI2_TEMPORAL_STRIDE}n + {MAGI2_TEMPORAL_REMAINDER}; "
+            "the preview latent grid cannot express it."
+        )
+    return frame_count
 
 
 def magi2_cache_frame_trim(frame_count: int) -> int:
@@ -33,7 +54,12 @@ def magi2_cache_frame_trim(frame_count: int) -> int:
     is the same grid the generation path declares in its latent layout, so a
     cached clip and a generated clip express lengths identically.
     """
-    return max(1, 1 + 8 * max(0, (int(frame_count) - 1) // 8))
+    return max(
+        MAGI2_TEMPORAL_REMAINDER,
+        MAGI2_TEMPORAL_REMAINDER
+        + MAGI2_TEMPORAL_STRIDE
+        * max(0, (int(frame_count) - MAGI2_TEMPORAL_REMAINDER) // MAGI2_TEMPORAL_STRIDE),
+    )
 
 
 class Magi2PreviewNativeCacheEncoder:
@@ -109,6 +135,19 @@ class Magi2PreviewNativeCacheEncoder:
         """
         video = _load_video_media(media_path, max_frames=self.max_frames)
         valid_frames = magi2_cache_frame_trim(int(video.shape[1]))
+        if bool(self.config.enable_bucketing) and self.config.frame_buckets:
+            from mirai.core.dataset.bucketing.bucket_resolve import choose_frame_bucket
+
+            validated_frame_buckets = []
+            for bucket in self.config.frame_buckets:
+                if type(bucket) is not int:
+                    raise ValueError(
+                        f"frame_buckets entries must be integers, got {type(bucket).__name__}."
+                    )
+                validated_frame_buckets.append(validate_magi2_temporal_stride(bucket))
+            chosen_frames = choose_frame_bucket(valid_frames, validated_frame_buckets)
+            if chosen_frames <= valid_frames:
+                valid_frames = chosen_frames
         video = video[:, :valid_frames]
         height = int(video.shape[-2])
         width = int(video.shape[-1])

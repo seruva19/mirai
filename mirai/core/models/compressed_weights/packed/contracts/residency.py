@@ -1214,6 +1214,74 @@ class PackedStreamOverlapTelemetryTests(unittest.TestCase):
                     _ = reader.get_slice("experts", 0)
                 self.assertIn("overlap_stall_ratio", reader.snapshot())
 
+    def test_unified_cpu_gpu_timeline_and_non_double_counted_compute(self) -> None:
+        from unittest import mock
+        from mirai.core.models.compressed_weights.packed import packed_stream as ps_mod
+        from mirai.core.models.compressed_weights.packed.packed_stream import PackedStreamOverlapTelemetry
+
+        class _FakeClock:
+            def __init__(self) -> None:
+                self.now_s = 100.0
+
+            def __call__(self) -> float:
+                return self.now_s
+
+        clock = _FakeClock()
+
+        class _FakeCudaEvent:
+            def __init__(self, enable_timing: bool = True) -> None:
+                self.enable_timing = enable_timing
+                self.ts_s = 0.0
+                self.completed = False
+
+            def record(self, _stream: object = None) -> None:
+                self.ts_s = clock.now_s
+
+            def query(self) -> bool:
+                return self.completed
+
+            def synchronize(self) -> None:
+                self.completed = True
+
+            def elapsed_time(self, other: _FakeCudaEvent) -> float:
+                return (other.ts_s - self.ts_s) * 1000.0
+
+        class _FakeStream:
+            device = "cuda:0"
+
+        telemetry = PackedStreamOverlapTelemetry()
+        with mock.patch.object(ps_mod.time, "perf_counter", clock), mock.patch.object(
+            ps_mod.torch.cuda, "Event", _FakeCudaEvent
+        ):
+            with telemetry.block_compute_scope("layer_0", stream=_FakeStream()):
+                clock.now_s = 100.004
+                telemetry.record_io_wait("layer_0", start_s=100.002, end_s=100.008)
+                clock.now_s = 100.012
+            # Overlapping compute interval on the same block must merge rather than double-count.
+            telemetry.record_block_compute("layer_0", start_s=100.000, end_s=100.010)
+            snap = telemetry.snapshot()
+        self.assertAlmostEqual(snap["blocks"]["layer_0"]["t_block_compute_ms"], 12.0, places=4)
+        self.assertAlmostEqual(snap["blocks"]["layer_0"]["exposed_io_wait_ms"], 0.0, places=4)
+
+        # Without an observed completion sync (already-completed events with
+        # unknown prior stream backlog), CUDA and CPU timelines stay uncorrelated.
+        class _AlreadyDoneEvent(_FakeCudaEvent):
+            def query(self) -> bool:
+                return True
+
+        uncorr = PackedStreamOverlapTelemetry()
+        clock.now_s = 200.0
+        with mock.patch.object(ps_mod.time, "perf_counter", clock), mock.patch.object(
+            ps_mod.torch.cuda, "Event", _AlreadyDoneEvent
+        ):
+            with uncorr.block_compute_scope("layer_0", stream=_FakeStream()):
+                clock.now_s = 200.004
+                uncorr.record_io_wait("layer_0", start_s=200.002, end_s=200.008)
+                clock.now_s = 200.012
+            uncorr_snap = uncorr.snapshot()
+        self.assertAlmostEqual(uncorr_snap["blocks"]["layer_0"]["t_block_compute_ms"], 12.0, places=4)
+        self.assertAlmostEqual(uncorr_snap["blocks"]["layer_0"]["exposed_io_wait_ms"], 6.0, places=4)
+
 
 class PackedStreamWaveArenaAndZeroCopyTests(unittest.TestCase):
     def test_aligned_tensor_and_persistent_wave_arena_reuse(self) -> None:
@@ -1493,6 +1561,266 @@ class PackedStreamCacheEvictionTests(unittest.TestCase):
         self.assertIn(("slice", "w", (0,)), cache._entries)
         self.assertIn(("slice", "w", (2,)), cache._entries)
         self.assertNotIn(("slice", "w", (1,)), cache._entries)
+
+    def test_gds_slot_nonblocking_excludes_unfinished_event_and_quarantines_on_fence_failure(self) -> None:
+        import threading
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import (
+            GdsUnavailableError,
+            KvikioGdsReader,
+            _GdsSlot,
+        )
+
+        class _Event:
+            def __init__(self, *, done: bool = False, fail_record: bool = False, fail_sync: bool = False) -> None:
+                self.done = done
+                self.fail_record = fail_record
+                self.fail_sync = fail_sync
+                self.synced = 0
+
+            def query(self) -> bool:
+                return self.done
+
+            def record(self, _stream) -> None:
+                if self.fail_record:
+                    raise RuntimeError("cudaEventRecord failed")
+
+            def synchronize(self) -> None:
+                self.synced += 1
+                if self.fail_sync:
+                    raise RuntimeError("cudaEventSynchronize failed")
+                self.done = True
+
+        class _Stream:
+            def __init__(self, *, fail_sync: bool = False) -> None:
+                self.fail_sync = fail_sync
+                self.synced = 0
+
+            def synchronize(self) -> None:
+                self.synced += 1
+                if self.fail_sync:
+                    raise RuntimeError("cudaStreamSynchronize failed")
+
+        reader = KvikioGdsReader.__new__(KvikioGdsReader)
+        reader._closed = False
+        reader._drain_failed = False
+        reader._slot_device = None
+        reader._slot_condition = threading.Condition()
+        reader._arena_lock = threading.Lock()
+        reader._arena = None
+        reader._quarantined_arenas = []
+        reader._compat_mode_active = False
+        reader._lookahead = None
+        reader._batch_backend = None
+        reader._files = {}
+        reader._file_sizes = {}
+        reader._slots = [_GdsSlot(), _GdsSlot()]
+
+        # 1) wait=False MUST exclude an idle slot whose released_event has not completed yet.
+        unfinished = _Event(done=False)
+        reader._slots[0].released_event = unfinished
+        reader._slots[1].busy = True
+        with reader._acquire_slot(0, wait=False) as acquired:
+            self.assertIsNone(acquired)
+        self.assertEqual(unfinished.synced, 0)
+
+        # Once the consumer event completes, wait=False may acquire slot 0.
+        unfinished.done = True
+        with reader._acquire_slot(0, wait=False) as acquired:
+            self.assertIsNotNone(acquired)
+            assert acquired is not None
+            self.assertEqual(acquired[0], 0)
+
+        # 2) Fence record failure synchronizes consumer stream; if consumer sync also fails, slot is quarantined.
+        failing_stream = _Stream(fail_sync=True)
+        with mock.patch("torch.cuda.Event", return_value=_Event(fail_record=True)):
+            with self.assertRaisesRegex(RuntimeError, "cudaEventRecord failed"):
+                reader._record_consumer_release_fence(failing_stream, (reader._slots[0],))
+        self.assertEqual(failing_stream.synced, 1)
+        self.assertTrue(reader._slots[0].quarantined)
+        self.assertTrue(reader._slots[0].busy)
+        reader._slots[1].quarantined = True
+        with self.assertRaises(GdsUnavailableError):
+            with reader._acquire_slot(0, wait=True):
+                pass
+
+        # 3) close() quarantines arena instead of closing it when synchronization fails.
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import _GDS_DMA_QUARANTINE
+
+        class _FakeArena:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        arena = _FakeArena()
+        reader._arena = arena
+        reader._slots = [_GdsSlot(stream=_Stream(fail_sync=True), released_event=_Event(fail_sync=True))]
+        with self.assertRaisesRegex(RuntimeError, "cudaEventSynchronize failed"):
+            reader.close()
+        self.assertFalse(arena.closed)
+        self.assertIs(reader._arena, arena)
+        self.assertTrue(reader._slots[0].quarantined)
+        self.assertTrue(any(entry[1] is arena for entry in _GDS_DMA_QUARANTINE))
+
+    def test_zero_copy_non_batch_borrow_device_enabled_for_single_field(self) -> None:
+        import contextlib
+        import tempfile
+        from pathlib import Path
+        from safetensors.torch import save_file
+        from mirai.core.models.compressed_weights.packed.packed_stream import (
+            PackedCudaTransfer,
+            StreamingPackedTensorMapping,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "single_field.safetensors"
+            weight = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+            save_file({"w": weight}, path)
+            with StreamingPackedTensorMapping(path, backend="staged") as mapping:
+                called: list[tuple[str, int, int, bool]] = []
+                ready_events: list[object] = []
+
+                class _FakeStream:
+                    def __init__(self) -> None:
+                        self.device = torch.device("cpu")
+                        self.waited: list[object] = []
+
+                    def wait_event(self, event: object) -> None:
+                        self.waited.append(event)
+
+                class _FakeGds:
+                    vram_lookahead_enabled = False
+
+                    def close(self) -> None:
+                        pass
+
+                    @contextlib.contextmanager
+                    def borrow_device(self, shard: str, *, offset: int, nbytes: int, device, wait: bool = True):
+                        called.append((str(shard), int(offset), int(nbytes), bool(wait)))
+                        raw = weight[[1, 2]].contiguous().view(torch.uint8).reshape(-1)
+                        sentinel = object()
+                        ready_events.append(sentinel)
+                        yield PackedCudaTransfer(raw, sentinel)
+
+                fake_stream = _FakeStream()
+                mapping._gds = _FakeGds()
+                mapping._gds_batch_depth = 0
+                mapping._cuda_stream = lambda _target: fake_stream  # type: ignore[method-assign]
+                with (
+                    mock.patch("torch.cuda.current_stream", return_value=fake_stream),
+                    contextlib.ExitStack() as leases,
+                ):
+                    out = mapping._try_borrow_gds_field("w", (1, 2), torch.device("cpu"), leases)
+                self.assertIsNotNone(out)
+                assert out is not None
+                torch.testing.assert_close(out, weight[[1, 2]])
+                self.assertEqual(len(called), 1)
+                self.assertFalse(called[0][3])
+                self.assertEqual(fake_stream.waited, ready_events)
+                self.assertEqual(mapping._read_ops, 1)
+                self.assertEqual(mapping._read_bytes, weight[[1, 2]].nbytes)
+
+    def test_gds_close_quarantines_failed_lookahead_and_still_syncs_or_quarantines_main_slots(self) -> None:
+        from contextlib import ExitStack
+        import threading
+        from mirai.core.models.compressed_weights.packed.packed_stream_gds import (
+            _GDS_DMA_QUARANTINE,
+            _GdsSlot,
+            _LookaheadEntry,
+            GdsVramLookaheadCache,
+            KvikioGdsReader,
+        )
+
+        class _Event:
+            def __init__(self, *, done: bool = False, fail_sync: bool = False) -> None:
+                self.done = done
+                self.fail_sync = fail_sync
+                self.synced = 0
+
+            def query(self) -> bool:
+                return self.done
+
+            def synchronize(self) -> None:
+                self.synced += 1
+                if self.fail_sync:
+                    raise RuntimeError("main event sync failed")
+                self.done = True
+
+        class _Stream:
+            def __init__(self, *, fail_sync: bool = False, msg: str = "stream sync failed") -> None:
+                self.fail_sync = fail_sync
+                self.msg = msg
+                self.synced = 0
+
+            def synchronize(self) -> None:
+                self.synced += 1
+                if self.fail_sync:
+                    raise RuntimeError(self.msg)
+
+        class _FakeArena:
+            def __init__(self) -> None:
+                self.synced = 0
+
+            def synchronize(self) -> None:
+                self.synced += 1
+
+        # Build a real GdsVramLookaheadCache with a quarantined entry whose consumer sync fails.
+        lookahead_arena = _FakeArena()
+        lookahead_stream = _Stream()
+        lookahead = GdsVramLookaheadCache(
+            slots=1,
+            arena=lookahead_arena,
+            stream=lookahead_stream,
+        )
+        failing_consumer = _Stream(fail_sync=True, msg="lookahead consumer sync failed")
+        q_entry = _LookaheadEntry(
+            generation=1,
+            resources=ExitStack(),
+            cancelled=threading.Event(),
+            arena_lease=None,
+            state="quarantined",
+            pending_consumer=failing_consumer,
+        )
+        lookahead._entries[("w", (0,))] = q_entry
+
+        main_arena = _FakeArena()
+        unfinished_event = _Event(done=False)
+        main_stream = _Stream(fail_sync=False)
+        reader = KvikioGdsReader.__new__(KvikioGdsReader)
+        reader._closed = False
+        reader._drain_failed = False
+        reader._slot_device = None
+        reader._slot_condition = threading.Condition()
+        reader._arena_lock = threading.Lock()
+        reader._arena = main_arena
+        reader._lookahead_slots = 1
+        reader._lookahead_lock = threading.Lock()
+        reader._lookahead = lookahead
+        reader._batch_backend = None
+        reader._files = {}
+        reader._file_sizes = {}
+        reader._slots = [_GdsSlot(stream=main_stream, released_event=unfinished_event)]
+
+        with self.assertRaisesRegex(RuntimeError, "lookahead consumer sync failed"):
+            reader.close()
+
+        # 1) Lookahead consumer sync was attempted, lookahead arena was NOT dropped and WAS quarantined.
+        self.assertEqual(failing_consumer.synced, 1)
+        self.assertIs(lookahead._arena, lookahead_arena)
+        self.assertTrue(
+            any(
+                isinstance(item, tuple) and lookahead_arena in item
+                for item in _GDS_DMA_QUARANTINE
+            )
+        )
+        # 2) Main slot synchronization STILL ran despite lookahead.close() failing.
+        self.assertEqual(unfinished_event.synced, 1)
+        self.assertEqual(main_stream.synced, 1)
+        # 3) Main slots & main arena were quarantined and NOT freed/cleared.
+        self.assertEqual(len(reader._slots), 1)
+        self.assertTrue(reader._slots[0].quarantined)
+        self.assertIs(reader._arena, main_arena)
 
 
 if __name__ == "__main__":

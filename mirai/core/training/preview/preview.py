@@ -273,6 +273,7 @@ def _run_native_denoise_loop(
     encoded_context: tuple[torch.Tensor, torch.Tensor] | None = None,
     rhymeflow_keyframe_density: float = 1.0,
     rhymeflow_similarity_threshold: float | None = None,
+    rhymeflow_cache_budget_bytes: int | None = None,
     conditioning_scope: Callable[[], ContextManager[None]] | None = None,
     compute_device: torch.device | None = None,
 ) -> tuple[torch.Tensor, list[dict[str, float]]]:
@@ -463,6 +464,8 @@ def _run_native_denoise_loop(
             rhymeflow_keyframe_density=float(rhymeflow_keyframe_density), cfg_mode=cfg_mode_key,
             **({"rhymeflow_similarity_threshold": float(rhymeflow_similarity_threshold)}
                if rhymeflow_similarity_threshold is not None else {}),
+            **({"rhymeflow_cache_budget_bytes": int(rhymeflow_cache_budget_bytes)}
+               if rhymeflow_cache_budget_bytes is not None else {}),
         )
         return sampled, []
 

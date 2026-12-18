@@ -215,7 +215,7 @@ def routed_prefix_mlp(owner: Any, tokens: torch.Tensor, scores: torch.Tensor, ex
 
                 if native is not bitplane_cuda_triton:
                     payload = PrefixSlice(payload.geometry, payload.depth, tuple(p.clone() for p in payload.planes),
-                                          payload.codebook)
+                                          payload.codebook, validated=payload.validated)
                 value = native.linear(inputs, payload)
                 if (not isinstance(value, torch.Tensor) or value.device != inputs.device or not value.is_floating_point()
                         or value.shape != (*inputs.shape[:-1], payload.geometry.rows)):

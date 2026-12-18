@@ -476,6 +476,15 @@ def _configure_pipeline_runtime(
         ).strip().lower()
         if transfer_strategy != "per_tensor":
             residency_options["block_swap_transfer_strategy"] = transfer_strategy
+        if bool(getattr(config.memory, "block_swap_adaptive_budget", False)):
+            residency_options["block_swap_adaptive_budget"] = True
+            target_free_gib = float(
+                getattr(config.memory, "block_swap_adaptive_target_free_gib", 0.0)
+            )
+            if target_free_gib > 0.0:
+                residency_options["block_swap_adaptive_target_free_gib"] = target_free_gib
+        if bool(getattr(config.memory, "residency_exclusive_vram_ram", False)):
+            residency_options["residency_exclusive_vram_ram"] = True
         if direct_shards:
             if weight_residency_strategy != "stream_disk":
                 raise ValueError(

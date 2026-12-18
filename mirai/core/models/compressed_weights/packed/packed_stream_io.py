@@ -25,6 +25,58 @@ if TYPE_CHECKING:
     from .packed_stream_layout import ReplicaIOPlan
 
 
+IO_URING_OPT_IOPOLL = 1 << 0
+IO_URING_OPT_SINGLE_ISSUER = 1 << 1
+IO_URING_OPT_COOP_TASKRUN = 1 << 2
+IO_URING_OPT_FLAG_BITS: dict[str, int] = {
+    "iopoll": IO_URING_OPT_IOPOLL,
+    "single_issuer": IO_URING_OPT_SINGLE_ISSUER,
+    "coop_taskrun": IO_URING_OPT_COOP_TASKRUN,
+}
+_IO_URING_OPT_ALL_MASK = IO_URING_OPT_IOPOLL | IO_URING_OPT_SINGLE_ISSUER | IO_URING_OPT_COOP_TASKRUN
+_IO_URING_FLAG_FALLBACK_ERRNOS = frozenset(
+    code for name in ("EINVAL", "EOPNOTSUPP", "EPERM", "ENOSYS") if (code := getattr(errno, name, None)) is not None
+)
+
+
+def parse_io_uring_opt_flags(spec: int | str | Sequence[str] | None) -> int:
+    """Parse opt-in io_uring setup flags into the C bridge bitmask."""
+    if spec is None or spec == "" or spec == 0:
+        return 0
+    if isinstance(spec, bool):
+        raise ValueError("io_uring opt_flags must be a bitmask, comma-separated string, or flag sequence.")
+    if isinstance(spec, int):
+        if spec < 0 or (spec & ~_IO_URING_OPT_ALL_MASK):
+            raise ValueError(f"Unsupported io_uring opt_flags bitmask: {spec!r}.")
+        return int(spec)
+    items = [part.strip().lower() for part in spec.split(",")] if isinstance(spec, str) else [
+        str(part).strip().lower() for part in spec
+    ]
+    mask = 0
+    for item in items:
+        if not item:
+            continue
+        bit = IO_URING_OPT_FLAG_BITS.get(item)
+        if bit is None:
+            allowed = ", ".join(sorted(IO_URING_OPT_FLAG_BITS))
+            raise ValueError(f"Unsupported io_uring opt flag {item!r}; expected one of: {allowed}.")
+        mask |= bit
+    return mask
+
+
+def supports_sm120_dual_register(device: Any = None) -> bool:
+    """Return True when the target CUDA device is SM120+ and supports dual-registered pinned rings."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        major, _minor = torch.cuda.get_device_capability(device)
+        return int(major) >= 12
+    except Exception:
+        return False
+
+
 def allocate_aligned_uint8_tensor(nbytes: int, alignment: int = 4096) -> torch.Tensor:
     import torch
 
@@ -370,6 +422,7 @@ class RollingIoUringMissRing:
         dual_register_cuda: bool = False,
         device_id: int = 0,
         dispatch: str = "python",
+        opt_flags: int | str | Sequence[str] | None = 0,
     ) -> None:
         if dispatch not in {"python", "native"}:
             raise ValueError("Rolling io_uring dispatch must be python or native.")
@@ -395,6 +448,10 @@ class RollingIoUringMissRing:
         self.alignment = int(alignment)
         self.ring_bytes = int(total_bytes)
         self._sqpoll = bool(sqpoll)
+        self._requested_opt_flags = parse_io_uring_opt_flags(opt_flags)
+        self._active_opt_flags = 0
+        self._opt_flags_fallback = False
+        self._dual_register_requested = bool(dual_register_cuda)
         self._dual_registered_cuda = False
         self._pinned_tensor: Any = None
         self._slab: mmap.mmap | None = None
@@ -523,31 +580,111 @@ class RollingIoUringMissRing:
                 ctypes.c_int,
             ]
             reap_cqes.restype = ctypes.c_int
+            open_rolling_ex = getattr(self._bridge, "mirai_uring_open_rolling_ex", None)
+            if open_rolling_ex is not None:
+                open_rolling_ex.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.c_uint32,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_size_t,
+                    ctypes.c_uint32,
+                ]
+                open_rolling_ex.restype = ctypes.c_int
+            if hasattr(self._bridge, "mirai_uring_enable_rings"):
+                self._bridge.mirai_uring_enable_rings.argtypes = [ctypes.c_void_p]
+                self._bridge.mirai_uring_enable_rings.restype = ctypes.c_int
+            if hasattr(self._bridge, "mirai_uring_active_opt_flags"):
+                self._bridge.mirai_uring_active_opt_flags.argtypes = [ctypes.c_void_p]
+                self._bridge.mirai_uring_active_opt_flags.restype = ctypes.c_uint32
             close_fn = self._bridge.mirai_uring_close
             close_fn.argtypes = [ctypes.c_void_p]
             close_fn.restype = None
             handle = ctypes.c_void_p()
-            rc = open_rolling(
-                ctypes.byref(handle),
-                self.slot_count,
-                int(self._sqpoll),
-                ctypes.c_void_p(self._base_address),
-                self.slot_count,
-                self.slot_bytes,
-            )
+            if self._requested_opt_flags and open_rolling_ex is not None:
+                rc = open_rolling_ex(
+                    ctypes.byref(handle),
+                    self.slot_count,
+                    int(self._sqpoll),
+                    ctypes.c_void_p(self._base_address),
+                    self.slot_count,
+                    self.slot_bytes,
+                    self._requested_opt_flags,
+                )
+                if rc < 0 and (-rc) in _IO_URING_FLAG_FALLBACK_ERRNOS:
+                    self._opt_flags_fallback = True
+                    rc = open_rolling(
+                        ctypes.byref(handle),
+                        self.slot_count,
+                        int(self._sqpoll),
+                        ctypes.c_void_p(self._base_address),
+                        self.slot_count,
+                        self.slot_bytes,
+                    )
+            else:
+                if self._requested_opt_flags:
+                    self._opt_flags_fallback = True
+                rc = open_rolling(
+                    ctypes.byref(handle),
+                    self.slot_count,
+                    int(self._sqpoll),
+                    ctypes.c_void_p(self._base_address),
+                    self.slot_count,
+                    self.slot_bytes,
+                )
             if rc < 0:
                 self._release_backing()
                 raise OSError(-rc, f"io_uring rolling initialization failed: {os.strerror(-rc)}")
             self._handle = handle
+            if hasattr(self._bridge, "mirai_uring_active_opt_flags"):
+                self._active_opt_flags = int(self._bridge.mirai_uring_active_opt_flags(handle))
+                if self._active_opt_flags != self._requested_opt_flags:
+                    self._opt_flags_fallback = True
+            elif not self._opt_flags_fallback:
+                self._active_opt_flags = self._requested_opt_flags
         else:
-            handle = self._bridge.open_rolling(
-                queue_depth=self.slot_count,
-                sqpoll=self._sqpoll,
-                external_base=self._base_address,
-                slot_count=self.slot_count,
-                slot_stride=self.slot_bytes,
-            )
+            open_rolling_ex = getattr(self._bridge, "open_rolling_ex", None)
+            if self._requested_opt_flags and callable(open_rolling_ex):
+                try:
+                    handle = open_rolling_ex(
+                        queue_depth=self.slot_count,
+                        sqpoll=self._sqpoll,
+                        external_base=self._base_address,
+                        slot_count=self.slot_count,
+                        slot_stride=self.slot_bytes,
+                        opt_flags=self._requested_opt_flags,
+                    )
+                except OSError as exc:
+                    if exc.errno not in _IO_URING_FLAG_FALLBACK_ERRNOS:
+                        self._release_backing()
+                        raise
+                    self._opt_flags_fallback = True
+                    handle = self._bridge.open_rolling(
+                        queue_depth=self.slot_count,
+                        sqpoll=self._sqpoll,
+                        external_base=self._base_address,
+                        slot_count=self.slot_count,
+                        slot_stride=self.slot_bytes,
+                    )
+            else:
+                if self._requested_opt_flags:
+                    self._opt_flags_fallback = True
+                handle = self._bridge.open_rolling(
+                    queue_depth=self.slot_count,
+                    sqpoll=self._sqpoll,
+                    external_base=self._base_address,
+                    slot_count=self.slot_count,
+                    slot_stride=self.slot_bytes,
+                )
             self._handle = handle
+            query_flags = getattr(self._bridge, "active_opt_flags", None)
+            if callable(query_flags):
+                self._active_opt_flags = int(query_flags(handle))
+                if self._active_opt_flags != self._requested_opt_flags:
+                    self._opt_flags_fallback = True
+            elif not self._opt_flags_fallback:
+                self._active_opt_flags = self._requested_opt_flags
 
     def _build_slots(self) -> list[_RollingSlot]:
         assert self._slab_view is not None
@@ -946,6 +1083,12 @@ class RollingIoUringMissRing:
         try:
             if self._io_affinity is not None:
                 self._io_affinity()
+            if isinstance(self._bridge, ctypes.CDLL) and hasattr(self._bridge, "mirai_uring_enable_rings"):
+                rc = int(self._bridge.mirai_uring_enable_rings(self._handle))
+                if rc < 0:
+                    raise OSError(-rc, f"io_uring enable_rings failed: {os.strerror(-rc)}")
+            elif hasattr(self._bridge, "enable_rings"):
+                self._bridge.enable_rings(self._handle)
             while True:
                 self._poll_fenced_slots()
                 # Drain newly submitted work until a register_files barrier or shutdown sentinel.
@@ -1075,6 +1218,10 @@ class RollingIoUringMissRing:
                 "rolling_slot_bytes": self.slot_bytes,
                 "rolling_ring_bytes": self.ring_bytes,
                 "rolling_dual_registered_cuda": self._dual_registered_cuda,
+                "rolling_dual_register_requested": self._dual_register_requested,
+                "rolling_requested_opt_flags": self._requested_opt_flags,
+                "rolling_active_opt_flags": self._active_opt_flags,
+                "rolling_opt_flags_fallback": self._opt_flags_fallback,
                 "rolling_registered_fds": len(self._fixed_fds),
                 "rolling_submitted_ops": self._submitted_ops,
                 "rolling_native_dispatch": self._dispatch is not None,
@@ -1533,6 +1680,8 @@ class IoUringPackedShardReader(DirectPackedShardReader):
     def __init__(
         self, path: Path, *, shared: IoUringPackedShardReader | None = None,
         persistent_wave_arena: bool = False, zero_copy_reads: bool = False,
+        opt_flags: int | str | Sequence[str] | None = None,
+        dual_register_cuda: bool | None = None,
     ) -> None:
         super().__init__(
             path, persistent_wave_arena=persistent_wave_arena and shared is None,
@@ -1545,6 +1694,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     "_bridge", "_handle", "_ring_lock", "_fixed", "mode", "_queue_depth",
                     "_fixed_slots", "_fixed_slot_bytes", "_registered_buffer_bytes", "_batch_available",
                     "_persistent_wave_arena", "_zero_copy_reads", "_wave_arena", "_rolling_ring",
+                    "_requested_opt_flags", "_active_opt_flags", "_opt_flags_fallback",
                 ):
                     setattr(self, name, getattr(shared, name, None))
                 self._batch_ops = 0
@@ -1577,6 +1727,19 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             self._batch_ops = 0
             self._batch_waves = 0
             self._rolling_ring: RollingIoUringMissRing | None = None
+            raw_opt = os.environ.get("MIRAI_PACKED_IO_URING_OPT_FLAGS", "") if opt_flags is None else opt_flags
+            self._requested_opt_flags = parse_io_uring_opt_flags(raw_opt)
+            self._active_opt_flags = 0
+            self._opt_flags_fallback = False
+            if dual_register_cuda is None:
+                raw_dual = os.environ.get("MIRAI_PACKED_IO_URING_DUAL_REGISTER_CUDA", "1").strip().lower()
+                if raw_dual not in {"0", "1", "true", "false", "auto", "sm120"}:
+                    raise ValueError("MIRAI_PACKED_IO_URING_DUAL_REGISTER_CUDA must be 0, 1, auto, or sm120.")
+                use_dual_register = (
+                    supports_sm120_dual_register() if raw_dual == "sm120" else raw_dual in {"1", "true", "auto"}
+                )
+            else:
+                use_dual_register = bool(dual_register_cuda)
             self._batch_available = all(
                 hasattr(self._bridge, name)
                 for name in (
@@ -1594,23 +1757,66 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             if self.mode == "legacy":
                 result = self._bridge.mirai_uring_open(ctypes.byref(self._handle))
                 self._queue_depth = 2
+                if self._requested_opt_flags:
+                    self._opt_flags_fallback = True
             elif self.mode in self._FIXED_MODES:
                 result = self._open_legacy_fixed()
                 self._queue_depth = 2
+                if self._requested_opt_flags:
+                    self._opt_flags_fallback = True
             elif self.mode in self._ROLLING_MODES:
                 if self._rolling_available:
                     dev_id = int(os.stat(path.resolve()).st_dev)
-                    self._rolling_ring = RollingIoUringMissRing(
-                        bridge=self._bridge,
-                        slot_count=depth,
-                        slot_bytes=self._FIXED_BYTES,
-                        alignment=self.alignment.alignment_bytes,
-                        sqpoll=(self.mode == "rolling_sqpoll"),
-                        dispatch=os.environ.get("MIRAI_PACKED_IO_URING_DISPATCH", "python"),
-                        dual_register_cuda=True,
-                        device_id=dev_id,
-                    )
-                    self._rolling_ring.register_files([self.fd])
+
+                    def _open_rolling(req_flags: int) -> RollingIoUringMissRing:
+                        ring = RollingIoUringMissRing(
+                            bridge=self._bridge,
+                            slot_count=depth,
+                            slot_bytes=self._FIXED_BYTES,
+                            alignment=self.alignment.alignment_bytes,
+                            sqpoll=(self.mode == "rolling_sqpoll"),
+                            dispatch=os.environ.get("MIRAI_PACKED_IO_URING_DISPATCH", "python"),
+                            dual_register_cuda=use_dual_register,
+                            device_id=dev_id,
+                            opt_flags=req_flags,
+                        )
+                        ring.register_files([self.fd])
+                        return ring
+
+                    self._rolling_ring = _open_rolling(self._requested_opt_flags)
+                    if (
+                        (self._rolling_ring._active_opt_flags & IO_URING_OPT_IOPOLL)
+                        and self.fd >= 0
+                        and self.alignment.file_size >= self.alignment.alignment_bytes
+                    ):
+                        # Probe one aligned block on the rolling ring's own issuer thread
+                        # so deferred read-time -EOPNOTSUPP (e.g. nvme.poll_queues=0)
+                        # cleanly downgrades by dropping IOPOLL.
+                        probe_buf = allocate_aligned_uint8_tensor(
+                            self.alignment.alignment_bytes, self.alignment.alignment_bytes
+                        )
+                        try:
+                            ticket = self._rolling_ring.submit(
+                                fd=self.fd,
+                                offset=0,
+                                read_bytes=self.alignment.alignment_bytes,
+                                payload_offset=0,
+                                payload_bytes=self.alignment.alignment_bytes,
+                                priority="high",
+                                target=memoryview(probe_buf.numpy()),
+                            )
+                            ticket.wait()
+                        except OSError as exc:
+                            if exc.errno in _IO_URING_FLAG_FALLBACK_ERRNOS:
+                                self._rolling_ring.close()
+                                self._rolling_ring = _open_rolling(
+                                    self._requested_opt_flags & ~IO_URING_OPT_IOPOLL
+                                )
+                                self._rolling_ring._opt_flags_fallback = True
+                            else:
+                                raise
+                    self._active_opt_flags = self._rolling_ring._active_opt_flags
+                    self._opt_flags_fallback = self._rolling_ring._opt_flags_fallback
                     self._queue_depth = depth
                     self._fixed_slots = depth
                     self._fixed_slot_bytes = self._FIXED_BYTES
@@ -1621,6 +1827,43 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     result = self._open_batched(depth)
             else:
                 result = self._open_batched(depth)
+            if (
+                result == 0
+                and self._handle
+                and (self._active_opt_flags & IO_URING_OPT_IOPOLL)
+                and self.fd >= 0
+                and self.alignment.file_size >= self.alignment.alignment_bytes
+            ):
+                # Linux accepts IORING_SETUP_IOPOLL at queue init even when NVMe
+                # poll queues are disabled (nvme.poll_queues=0), then rejects the
+                # first read with -EOPNOTSUPP. Probe one aligned block upfront and
+                # cleanly downgrade by dropping IOPOLL while preserving other flags.
+                probe_buf = allocate_aligned_uint8_tensor(
+                    self.alignment.alignment_bytes, self.alignment.alignment_bytes
+                )
+                probe_addr = ctypes.addressof(
+                    ctypes.c_char.from_buffer(memoryview(probe_buf.numpy()))
+                )
+                probe_rc = int(
+                    self._bridge.mirai_uring_read(
+                        self._handle,
+                        self.fd,
+                        probe_addr,
+                        self.alignment.alignment_bytes,
+                        0,
+                    )
+                )
+                if probe_rc < 0 and (-probe_rc) in _IO_URING_FLAG_FALLBACK_ERRNOS:
+                    self._bridge.mirai_uring_close(self._handle)
+                    self._handle = ctypes.c_void_p()
+                    orig_requested = self._requested_opt_flags
+                    self._opt_flags_fallback = True
+                    self._requested_opt_flags = orig_requested & ~IO_URING_OPT_IOPOLL
+                    try:
+                        result = self._open_batched(depth)
+                    finally:
+                        self._requested_opt_flags = orig_requested
+                    self._opt_flags_fallback = True
             if result < 0:
                 raise OSError(-result, f"io_uring {self.mode} initialization failed: {os.strerror(-result)}")
         except BaseException:
@@ -1687,10 +1930,55 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         read_batch.restype = ctypes.c_int
         sqpoll = self.mode in {"batch_sqpoll", "batch_sqpoll_hugepages"}
         hugepages = self.mode == "batch_sqpoll_hugepages"
-        result = open_batched(
-            ctypes.byref(self._handle), depth, sqpoll, hugepages, depth, self._FIXED_BYTES,
-        )
+        open_batched_ex = getattr(self._bridge, "mirai_uring_open_batched_ex", None)
+        if open_batched_ex is not None:
+            open_batched_ex.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_int,
+                ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ]
+            open_batched_ex.restype = ctypes.c_int
+
+        requested_opt_flags = int(getattr(self, "_requested_opt_flags", 0))
+        # Batched rings can be submitted from worker/prefetch threads and shared
+        # readers; Linux IORING_SETUP_SINGLE_ISSUER rejects submissions from any
+        # thread other than the creator (-EEXIST) even when serialized by a lock.
+        # Reserve SINGLE_ISSUER for dedicated-issuer rolling rings.
+        effective_opt_flags = requested_opt_flags & ~IO_URING_OPT_SINGLE_ISSUER
+        if effective_opt_flags != requested_opt_flags:
+            self._opt_flags_fallback = True
+
+        def _invoke_open(fixed_slots: int, slot_bytes: int) -> int:
+            if effective_opt_flags and open_batched_ex is not None:
+                rc = open_batched_ex(
+                    ctypes.byref(self._handle), depth, sqpoll, hugepages,
+                    fixed_slots, slot_bytes, effective_opt_flags,
+                )
+                if rc < 0 and (-rc) in _IO_URING_FLAG_FALLBACK_ERRNOS:
+                    self._opt_flags_fallback = True
+                    return open_batched(
+                        ctypes.byref(self._handle), depth, sqpoll, hugepages, fixed_slots, slot_bytes,
+                    )
+                return rc
+            if requested_opt_flags:
+                self._opt_flags_fallback = True
+            return open_batched(
+                ctypes.byref(self._handle), depth, sqpoll, hugepages, fixed_slots, slot_bytes,
+            )
+
+        def _record_active_flags() -> None:
+            query = getattr(self._bridge, "mirai_uring_active_opt_flags", None)
+            if query is not None:
+                query.argtypes = [ctypes.c_void_p]
+                query.restype = ctypes.c_uint32
+                self._active_opt_flags = int(query(self._handle))
+                if self._active_opt_flags != requested_opt_flags:
+                    self._opt_flags_fallback = True
+            elif not getattr(self, "_opt_flags_fallback", False):
+                self._active_opt_flags = effective_opt_flags
+
+        result = _invoke_open(depth, self._FIXED_BYTES)
         if result == 0:
+            _record_active_flags()
             self._queue_depth = int(queue_depth(self._handle))
             self._fixed_slots = self._queue_depth
             self._fixed_slot_bytes = self._FIXED_BYTES
@@ -1699,10 +1987,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         if result == -errno.ENOMEM and not hugepages:
             # Default Linux RLIMIT_MEMLOCK (often 8 MiB) cannot register depth * 2 MiB
             # fixed buffers; fall back to unregistered batched reads at full queue depth.
-            result = open_batched(
-                ctypes.byref(self._handle), depth, sqpoll, 0, 0, 0,
-            )
+            result = _invoke_open(0, 0)
             if result == 0:
+                _record_active_flags()
                 self._queue_depth = int(queue_depth(self._handle))
                 self._fixed_slots = 0
                 self._fixed_slot_bytes = 0

@@ -453,13 +453,32 @@ class GdsVramLookaheadCache:
                 self._drained.wait_for(
                     lambda: all(e.state in {"ready", "quarantined"} for e in self._entries.values())
                 )
+                first_exc: BaseException | None = None
+                quarantined_entries: list[Any] = []
                 for key in tuple(self._entries):
-                    consumer = self._entries[key].pending_consumer
+                    entry = self._entries[key]
+                    consumer = entry.pending_consumer
                     if consumer is not None:
-                        consumer.synchronize()
+                        try:
+                            consumer.synchronize()
+                        except BaseException as exc:
+                            if first_exc is None:
+                                first_exc = exc
+                            quarantined_entries.append(entry)
+                            continue
                     self._remove(key)
                 if self._arena is not None:
-                    self._arena.synchronize()
+                    try:
+                        self._arena.synchronize()
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+                        quarantined_entries.extend(self._entries.values())
+                if first_exc is not None:
+                    _GDS_DMA_QUARANTINE.append(
+                        (self, self._arena, self._stream, tuple(quarantined_entries), dict(self._entries))
+                    )
+                    raise first_exc
             finally:
                 self._clearing = False
                 self._drained.notify_all()
@@ -467,7 +486,11 @@ class GdsVramLookaheadCache:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self.clear()
+            try:
+                self.clear()
+            except BaseException:
+                _GDS_DMA_QUARANTINE.append((self, self._arena, self._stream, dict(self._entries)))
+                raise
             self._arena = None
             self._stream = None
 
@@ -490,6 +513,7 @@ class _GdsSlot:
     buffer: Any | None = None
     busy: bool = False
     released_event: Any | None = None
+    quarantined: bool = False
 
 
 class KvikioGdsReader:
@@ -749,9 +773,16 @@ class KvikioGdsReader:
             with torch.cuda.stream(stream):
                 if slot.buffer is None:
                     slot.buffer = self._allocate_slot(index, target)
+                compat = getattr(self, "_compat_mode_active", False)
+                if slot.released_event is not None:
+                    if compat:
+                        if not slot.released_event.query():
+                            slot.released_event.synchronize()
+                    else:
+                        stream.wait_event(slot.released_event)
+                    slot.released_event = None
                 buffer = slot.buffer[:window.read_bytes]
                 try:
-                    compat = getattr(self, "_compat_mode_active", False)
                     if compat:
                         stream.synchronize()
                         count = int(handle.raw_read(buffer, size=window.read_bytes, file_offset=window.file_offset))
@@ -800,6 +831,135 @@ class KvikioGdsReader:
             self._read_seconds += float(elapsed)
             self._trimmed_ops += int(window.overread_bytes > 0)
         return PackedCudaTransfer(payload, ready)
+
+    @contextmanager
+    def borrow_device(
+        self,
+        shard: str,
+        *,
+        offset: int,
+        nbytes: int,
+        device: Any,
+        speculative: bool = False,
+        wait: bool = True,
+    ):
+        """Yield a zero-D2D view directly into a leased GDS slot with explicit event ordering."""
+        if getattr(self, "batch_depth", 0):
+            request = GdsBatchReadRequest(shard, offset, nbytes, None)
+            with self.borrow_batch_device([request], device=device, wait=wait) as transfers:
+                yield None if transfers is None else transfers[0]
+            return
+        if self._closed:
+            raise RuntimeError("GPUDirect Storage reader is closed.")
+        if int(nbytes) <= 0:
+            raise ValueError("GPUDirect Storage read size must be positive.")
+        import torch
+
+        target = torch.device(device)
+        cpu = target.type == "cpu" and self._allow_mock_device
+        if not cpu and target.type != "cuda":
+            raise ValueError("GPUDirect Storage requires a CUDA target device.")
+        device_index = (
+            -1
+            if cpu
+            else (
+                int(target.index)
+                if target.index is not None
+                else int(torch.cuda.current_device())
+            )
+        )
+        try:
+            handle = self._files[str(shard)]
+            file_size = self._file_sizes[str(shard)]
+        except KeyError as exc:
+            raise KeyError(str(shard)) from exc
+        window = plan_aligned_read(
+            offset=int(offset),
+            nbytes=int(nbytes),
+            file_size=file_size,
+        )
+        if window.read_bytes > self._slot_bytes:
+            if not wait:
+                yield None
+                return
+            raise ValueError("GPUDirect Storage range exceeds its aligned slot capacity.")
+        started = time.perf_counter()
+        with nullcontext() if cpu else torch.cuda.device(target):
+            consumer = None if cpu else torch.cuda.current_stream(target)
+            with self._acquire_slot(device_index, speculative=speculative, wait=wait) as acquired:
+                if acquired is None:
+                    yield None
+                    return
+                index, slot = acquired
+                if not cpu and slot.stream is None:
+                    slot.stream = torch.cuda.Stream(device=device_index)
+                stream = slot.stream
+                compat = getattr(self, "_compat_mode_active", False)
+                with nullcontext() if stream is None else torch.cuda.stream(stream):
+                    if slot.buffer is None:
+                        slot.buffer = self._allocate_slot(index, target)
+                    if slot.released_event is not None:
+                        if cpu or compat:
+                            if not slot.released_event.query():
+                                slot.released_event.synchronize()
+                        else:
+                            stream.wait_event(slot.released_event)
+                        slot.released_event = None
+                    buffer = slot.buffer[:window.read_bytes]
+                    try:
+                        if cpu or compat:
+                            if stream is not None:
+                                stream.synchronize()
+                            count = int(
+                                handle.raw_read(
+                                    buffer,
+                                    size=window.read_bytes,
+                                    file_offset=window.file_offset,
+                                )
+                            )
+                        else:
+                            pending = handle.raw_read_async(
+                                buffer,
+                                raw_stream=int(stream.cuda_stream),
+                                size=window.read_bytes,
+                                file_offset=window.file_offset,
+                            )
+                            count = int(pending.check_bytes_done())
+                        with self._stats_lock:
+                            self._read_bytes += max(count, 0)
+                    except BaseException:
+                        if stream is not None:
+                            stream.synchronize()
+                        raise
+                    if count != window.read_bytes:
+                        if count > 0 and (trace := _request.get()) is not None:
+                            useful = min(window.payload_bytes, max(0, count - window.payload_offset))
+                            trace.read(shard, window.file_offset, useful, count, started)
+                        raise EOFError(
+                            f"GPUDirect Storage read returned {count} of {window.read_bytes} aligned bytes."
+                        )
+                    if (trace := _request.get()) is not None:
+                        trace.read(shard, window.file_offset, window.payload_bytes, count, started)
+                    view = buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
+                    ready = None
+                    if stream is not None:
+                        ready = torch.cuda.Event()
+                        ready.record(stream)
+                        if consumer is not None:
+                            consumer.wait_event(ready)
+                elapsed = time.perf_counter() - started
+                with self._stats_lock:
+                    self._read_ops += 1
+                    self._async_ops += int(not (cpu or compat))
+                    self._requested_bytes += window.payload_bytes
+                    self._overread_bytes += window.overread_bytes
+                    self._read_seconds += float(elapsed)
+                    self._trimmed_ops += int(window.overread_bytes > 0)
+                    self._batch_stats["borrowed_zero_d2d_ops"] += 1
+                try:
+                    yield PackedCudaTransfer(view, ready)
+                finally:
+                    self._record_consumer_release_fence(consumer, (slot,))
 
     def read_batch_device(
         self, requests: Sequence[GdsBatchReadRequest], *, device: Any,
@@ -966,13 +1126,9 @@ class KvikioGdsReader:
                             self._borrowed_slots_by_thread[tid] = remaining
                         else:
                             self._borrowed_slots_by_thread.pop(tid, None)
-                    if consumer is not None:
-                        consumed = torch.cuda.Event()
-                        consumed.record(consumer)
-                        for _, slot in slots:
-                            slot.released_event = consumed
-                            if slot.stream is not None:
-                                slot.stream.wait_event(consumed)
+                    self._record_consumer_release_fence(
+                        consumer, tuple(slot for _, slot in slots)
+                    )
 
     def _read_batch_wave(
         self, wave, slots, target, consumer, cancelled, *, borrow_views: bool = False
@@ -1143,6 +1299,56 @@ class KvikioGdsReader:
                 with self._stats_lock:
                     self._batch_stats["partial_polls"] += 1
 
+    def _quarantine_slots(self, slots_seq: Sequence[_GdsSlot]) -> None:
+        bufs = []
+        for slot in slots_seq:
+            slot.quarantined = True
+            slot.busy = True
+            if slot.buffer is not None:
+                bufs.append(slot.buffer)
+        _GDS_DMA_QUARANTINE.append(
+            (tuple(slots_seq), getattr(self, "_arena", None), tuple(bufs))
+        )
+
+    def _record_consumer_release_fence(
+        self, consumer: Any, slots_seq: Sequence[_GdsSlot]
+    ) -> None:
+        if consumer is None:
+            return
+        import torch
+
+        try:
+            consumed = torch.cuda.Event()
+            consumed.record(consumer)
+            for slot in slots_seq:
+                slot.released_event = consumed
+                if slot.stream is not None:
+                    slot.stream.wait_event(consumed)
+        except BaseException:
+            # Event creation/recording or stream wait failed: synchronize the
+            # consumer stream to guarantee DMA safety; if synchronization also
+            # fails, quarantine affected slots so they are never reused or freed.
+            try:
+                consumer.synchronize()
+            except BaseException:
+                self._quarantine_slots(slots_seq)
+            else:
+                for slot in slots_seq:
+                    slot.released_event = None
+            raise
+
+    @staticmethod
+    def _slot_available_for_acquire(slot: _GdsSlot, *, nonblocking: bool) -> bool:
+        if slot.busy or getattr(slot, "quarantined", False):
+            return False
+        if nonblocking and slot.released_event is not None:
+            try:
+                if not slot.released_event.query():
+                    return False
+            except BaseException:
+                return False
+        return True
+
     @contextmanager
     def _acquire_slots(self, device_index: int, count: int, *, wait: bool = True):
         if count <= 0:
@@ -1159,13 +1365,19 @@ class KvikioGdsReader:
                 self._slot_condition.wait_for(
                     lambda: self._closed
                     or getattr(self, "_drain_failed", False)
-                    or sum(not self._slots[i].busy for i in indices) >= count
+                    or sum(not getattr(self._slots[i], "quarantined", False) for i in indices) < count
+                    or sum(self._slot_available_for_acquire(self._slots[i], nonblocking=False) for i in indices) >= count
                 )
             if self._closed:
                 raise RuntimeError("GPUDirect Storage reader is closed.")
             if getattr(self, "_drain_failed", False):
                 raise GdsUnavailableError("The cuFile batch queue could not be drained.")
-            free = [i for i in indices if not self._slots[i].busy]
+            if wait and sum(not getattr(self._slots[i], "quarantined", False) for i in indices) < count:
+                raise GdsUnavailableError("GPUDirect Storage ring slots are quarantined.")
+            free = [
+                i for i in indices
+                if self._slot_available_for_acquire(self._slots[i], nonblocking=not wait)
+            ]
             chosen = [(i, self._slots[i]) for i in free[:count]] if len(free) >= count else []
             if chosen:
                 self._slot_device = device_index
@@ -1179,11 +1391,12 @@ class KvikioGdsReader:
         finally:
             with self._slot_condition:
                 for _, slot in chosen:
-                    slot.busy = False
+                    if not getattr(slot, "quarantined", False):
+                        slot.busy = False
                 self._slot_condition.notify_all()
 
     @contextmanager
-    def _acquire_slot(self, device_index: int, *, speculative: bool = False):
+    def _acquire_slot(self, device_index: int, *, speculative: bool = False, wait: bool = True):
         with self._slot_condition:
             if self._slot_device is not None and self._slot_device != device_index:
                 raise ValueError("GPUDirect Storage slots are bound to one CUDA device.")
@@ -1191,20 +1404,40 @@ class KvikioGdsReader:
             if speculative and reserved is None:
                 raise ValueError("GPUDirect Storage has no speculative read slot.")
             indices = (reserved,) if speculative else range(len(self._slots) if reserved is None else reserved)
-            self._slot_condition.wait_for(lambda: self._closed or any(not self._slots[i].busy for i in indices))
+            if wait:
+                self._slot_condition.wait_for(
+                    lambda: self._closed
+                    or getattr(self, "_drain_failed", False)
+                    or all(getattr(self._slots[i], "quarantined", False) for i in indices)
+                    or any(self._slot_available_for_acquire(self._slots[i], nonblocking=False) for i in indices)
+                )
             if self._closed:
                 raise RuntimeError("GPUDirect Storage reader is closed.")
             if getattr(self, "_drain_failed", False):
                 raise GdsUnavailableError("The cuFile batch queue could not be drained.")
-            self._slot_device = device_index
-            index = next(i for i in indices if not self._slots[i].busy)
-            slot = self._slots[index]
-            slot.busy = True
+            if wait and all(getattr(self._slots[i], "quarantined", False) for i in indices):
+                raise GdsUnavailableError("GPUDirect Storage ring slots are quarantined.")
+            free = [
+                i for i in indices
+                if self._slot_available_for_acquire(self._slots[i], nonblocking=not wait)
+            ]
+            if not free:
+                chosen = None
+            else:
+                self._slot_device = device_index
+                index = free[0]
+                slot = self._slots[index]
+                slot.busy = True
+                chosen = (index, slot)
+        if chosen is None:
+            yield None
+            return
         try:
-            yield index, slot
+            yield chosen
         finally:
             with self._slot_condition:
-                slot.busy = False
+                if not getattr(chosen[1], "quarantined", False):
+                    chosen[1].busy = False
                 self._slot_condition.notify_all()
 
     def _allocate_slot(self, index: int, target: Any):
@@ -1264,15 +1497,52 @@ class KvikioGdsReader:
                 return
             self._closed = True
             self._slot_condition.notify_all()
-            self._slot_condition.wait_for(lambda: not any(slot.busy for slot in self._slots))
+            self._slot_condition.wait_for(
+                lambda: not any(
+                    slot.busy and not getattr(slot, "quarantined", False)
+                    for slot in self._slots
+                )
+            )
+        sync_failed = False
+        first_exc: BaseException | None = None
         try:
-            if getattr(self, "_lookahead_slots", 0):
-                with self._lookahead_lock:
+            if getattr(self, "_lookahead_slots", 0) or getattr(self, "_lookahead", None) is not None:
+                lookahead_lock = getattr(self, "_lookahead_lock", None)
+                with lookahead_lock if lookahead_lock is not None else nullcontext():
                     if self._lookahead is not None:
-                        self._lookahead.close()
+                        try:
+                            self._lookahead.close()
+                        except BaseException as exc:
+                            sync_failed = True
+                            if first_exc is None:
+                                first_exc = exc
+                            _GDS_DMA_QUARANTINE.append(
+                                (
+                                    self._lookahead,
+                                    getattr(self._lookahead, "_arena", None),
+                                    getattr(self._lookahead, "_entries", None),
+                                )
+                            )
+                        else:
+                            self._lookahead = None
             for slot in self._slots:
-                if slot.stream is not None:
-                    slot.stream.synchronize()
+                if getattr(slot, "quarantined", False):
+                    sync_failed = True
+                    continue
+                try:
+                    if slot.released_event is not None:
+                        if not slot.released_event.query():
+                            slot.released_event.synchronize()
+                        slot.released_event = None
+                    if slot.stream is not None:
+                        slot.stream.synchronize()
+                except BaseException as exc:
+                    sync_failed = True
+                    if first_exc is None:
+                        first_exc = exc
+                    self._quarantine_slots((slot,))
+            if first_exc is not None:
+                raise first_exc
         finally:
             try:
                 if not getattr(self, "_drain_failed", False) and getattr(self, "_batch_backend", None) is not None:
@@ -1283,7 +1553,12 @@ class KvikioGdsReader:
                             self._quarantine_batch()
                             raise
             finally:
-                if not getattr(self, "_drain_failed", False):
+                any_quarantined = sync_failed or any(
+                    getattr(slot, "quarantined", False) for slot in self._slots
+                )
+                if any_quarantined and not getattr(self, "_drain_failed", False):
+                    self._quarantine_slots(self._slots)
+                if not getattr(self, "_drain_failed", False) and not any_quarantined:
                     for fd in getattr(self, "_batch_fds", {}).values():
                         os.close(fd)
                     if getattr(self, "_batch_backend", None) is not None:

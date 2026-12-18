@@ -1066,8 +1066,10 @@ def _reduced_moe() -> torch.nn.Module:
             route_scale=4.9,
         )
     )
-    for parameter in module.parameters():
-        parameter.requires_grad_(False)
+    with torch.no_grad():
+        for parameter in module.parameters():
+            parameter.normal_(std=0.1)
+            parameter.requires_grad_(False)
     return module
 
 
@@ -3203,3 +3205,283 @@ def test_single_layer_promotion_counts_only_queued_requests():
         assert ring.take("active") == ring.take("queued") == (True, 1)
     finally:
         ring.close()
+
+
+def test_io_uring_opt_flags_parsing_fallback_and_sm120_probe(monkeypatch):
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import (
+        IO_URING_OPT_FLAG_BITS,
+        IoUringPackedShardReader,
+        parse_io_uring_opt_flags,
+        supports_sm120_dual_register,
+    )
+
+    assert parse_io_uring_opt_flags(()) == 0
+    assert parse_io_uring_opt_flags("") == 0
+    expected = IO_URING_OPT_FLAG_BITS["single_issuer"] | IO_URING_OPT_FLAG_BITS["coop_taskrun"]
+    assert parse_io_uring_opt_flags(("single_issuer", "coop_taskrun")) == expected
+    assert parse_io_uring_opt_flags("SINGLE_ISSUER, coop_taskrun") == expected
+    with pytest.raises(ValueError, match="Unsupported io_uring opt flag"):
+        parse_io_uring_opt_flags(("bogus_flag",))
+
+    calls = []
+
+    def open_batched_ex(handle_ptr, depth, sqpoll, hugepages, fixed_slots, slot_bytes, opt_flags):
+        calls.append(("ex", int(fixed_slots), int(opt_flags)))
+        return -errno.EINVAL
+
+    def open_batched(handle_ptr, depth, sqpoll, hugepages, fixed_slots, slot_bytes):
+        calls.append(("base", int(fixed_slots), 0))
+        return 0
+
+    reader = IoUringPackedShardReader.__new__(IoUringPackedShardReader)
+    reader._bridge = SimpleNamespace(
+        mirai_uring_open_batched_ex=open_batched_ex,
+        mirai_uring_open_batched=open_batched,
+        mirai_uring_fixed_slot=lambda _h, _s: 0,
+        mirai_uring_queue_depth=lambda _h: 8,
+        mirai_uring_read_batch=lambda _h, _o, _c, _f: 0,
+    )
+    reader._handle = ctypes.c_void_p()
+    reader._batch_available = True
+    reader._requested_opt_flags = expected
+    reader._active_opt_flags = 0
+    reader._opt_flags_fallback = False
+    reader.mode = "batch"
+    assert reader._open_batched(8) == 0
+    assert reader._opt_flags_fallback is True
+    assert reader._active_opt_flags == 0
+    assert calls[0] == ("ex", 8, IO_URING_OPT_FLAG_BITS["coop_taskrun"])
+    assert calls[1] == ("base", 8, 0)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    assert supports_sm120_dual_register() is True
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 0))
+    assert supports_sm120_dual_register() is False
+
+
+def test_io_uring_deferred_iopoll_eopnotsupp_probe_downgrades_preserving_other_flags(
+    monkeypatch, tmp_path
+):
+    from mirai.core.models.compressed_weights.packed import packed_stream_io as io_mod
+
+    path = tmp_path / "aligned.safetensors"
+    path.write_bytes(b"\x00" * 8192)
+    open_calls = []
+    close_calls = []
+    active_by_handle = {}
+    next_handle = [100]
+
+    def open_batched_ex(handle_ptr, depth, sqpoll, hugepages, fixed_slots, slot_bytes, opt_flags):
+        next_handle[0] += 1
+        h = next_handle[0]
+        handle_ptr._obj.value = h
+        active_by_handle[h] = int(opt_flags)
+        open_calls.append(("ex", int(opt_flags)))
+        return 0
+
+    def open_batched(handle_ptr, depth, sqpoll, hugepages, fixed_slots, slot_bytes):
+        next_handle[0] += 1
+        h = next_handle[0]
+        handle_ptr._obj.value = h
+        active_by_handle[h] = 0
+        open_calls.append(("base", 0))
+        return 0
+
+    def query_flags(handle):
+        return active_by_handle.get(int(handle.value if hasattr(handle, "value") else handle), 0)
+
+    def read_op(handle, fd, addr, nbytes, offset):
+        h = int(handle.value if hasattr(handle, "value") else handle)
+        if active_by_handle.get(h, 0) & io_mod.IO_URING_OPT_IOPOLL:
+            return -getattr(errno, "EOPNOTSUPP", 95)
+        return int(nbytes)
+
+    def close_op(handle):
+        h = int(handle.value if hasattr(handle, "value") else handle)
+        close_calls.append(h)
+
+    bridge = SimpleNamespace(
+        mirai_uring_open=lambda _hp: 0,
+        mirai_uring_close=close_op,
+        mirai_uring_read=read_op,
+        mirai_uring_open_batched_ex=open_batched_ex,
+        mirai_uring_open_batched=open_batched,
+        mirai_uring_active_opt_flags=query_flags,
+        mirai_uring_fixed_slot=lambda _h, _s: 0,
+        mirai_uring_queue_depth=lambda _h: 4,
+        mirai_uring_read_batch=lambda _h, _o, _c, _f: 0,
+    )
+
+    def fake_direct_init(self, shard_path, *, persistent_wave_arena=False, zero_copy_reads=False):
+        self.path = shard_path
+        self.fd = 42
+        self.alignment = SimpleNamespace(alignment_bytes=4096, file_size=8192)
+        self._lock = threading.Lock()
+        self.noatime = False
+        self.random_advice = False
+        self._persistent_wave_arena = bool(persistent_wave_arena)
+        self._zero_copy_reads = bool(zero_copy_reads)
+        self._wave_arena = None
+
+    monkeypatch.setattr(io_mod.DirectPackedShardReader, "__init__", fake_direct_init)
+    monkeypatch.setattr(io_mod.DirectPackedShardReader, "close", lambda self: None)
+    monkeypatch.setattr(io_mod.ctypes, "CDLL", lambda _lib: bridge)
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_LIBRARY", "mock_liburing.so")
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_MODE", "batch")
+    monkeypatch.setenv("MIRAI_PACKED_IO_URING_DEPTH", "4")
+
+    reader = io_mod.IoUringPackedShardReader(
+        path, opt_flags=("iopoll", "coop_taskrun"), dual_register_cuda=False
+    )
+    try:
+        expected_req = io_mod.IO_URING_OPT_IOPOLL | io_mod.IO_URING_OPT_COOP_TASKRUN
+        assert reader._requested_opt_flags == expected_req
+        assert reader._active_opt_flags == io_mod.IO_URING_OPT_COOP_TASKRUN
+        assert reader._opt_flags_fallback is True
+        assert open_calls == [
+            ("ex", expected_req),
+            ("ex", io_mod.IO_URING_OPT_COOP_TASKRUN),
+        ]
+        assert len(close_calls) == 1
+    finally:
+        reader.close()
+
+
+def test_gds_borrow_device_zero_copy_and_wait_false_contention(tmp_path):
+    from mirai.core.models.compressed_weights.packed.packed_stream_gds import KvikioGdsReader
+
+    data = (torch.arange(16384, dtype=torch.int64) % 251).to(torch.uint8)
+
+    class _FakeGdsHandle:
+        def raw_read(self, buffer, *, size, file_offset):
+            buffer[:size].copy_(data[file_offset:file_offset + size])
+            return size
+
+        def close(self):
+            pass
+
+    gds = KvikioGdsReader.__new__(KvikioGdsReader)
+    gds._closed = False
+    gds._allow_mock_device = True
+    gds._compat_mode_active = True
+    gds.batch_depth = 0
+    gds._batch_backend = None
+    gds._batch_fds = {}
+    gds._batch_file_slots = {}
+    gds._batch_lock = threading.Lock()
+    gds._batch_stats = {"borrowed_zero_d2d_ops": 0}
+    gds._drain_failed = False
+    gds._quarantined_buffers = ()
+    gds._lookahead_slots = 0
+    gds._lookahead_lock = threading.Lock()
+    gds._lookahead = None
+    gds._speculative_slot = None
+    gds._slot_bytes = 16384
+    gds._raw_arena = False
+    gds._arena = None
+    gds._arena_lock = threading.Lock()
+    gds._slot_device = None
+    gds._slot_condition = threading.Condition()
+    gds._borrowed_slots_by_thread = {}
+    gds._files = {"shard": _FakeGdsHandle()}
+    gds._file_sizes = {"shard": len(data)}
+    gds._slots = [packed_stream_gds._GdsSlot()]
+    gds._stats_lock = threading.Lock()
+    gds._read_bytes = gds._read_ops = gds._async_ops = gds._requested_bytes = 0
+    gds._overread_bytes = gds._trimmed_ops = gds._metadata_read_bytes = 0
+    gds._read_seconds = 0.0
+    gds._allocate_slot = lambda _index, _target: torch.empty(16384, dtype=torch.uint8)
+
+    try:
+        with gds.borrow_device("shard", offset=17, nbytes=4100, device="cpu", wait=True) as transfer:
+            assert transfer is not None
+            slot = gds._slots[0]
+            assert slot.busy is True
+            assert slot.buffer is not None
+            base_ptr = slot.buffer.data_ptr()
+            end_ptr = base_ptr + slot.buffer.numel()
+            assert base_ptr <= transfer.tensor.data_ptr() < end_ptr
+            torch.testing.assert_close(transfer.tensor, data[17:17 + 4100], rtol=0, atol=0)
+            with gds.borrow_device("shard", offset=4096, nbytes=4100, device="cpu", wait=False) as contended:
+                assert contended is None
+        assert gds._slots[0].busy is False
+    finally:
+        gds.close()
+
+
+def test_prefetch_expert_tensors_all_formats_and_staging_pool_opt_in(monkeypatch):
+    from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import prefetch_expert_tensors
+    from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+    calls = []
+
+    class _Source:
+        def prefetch_slices_to_device(self, name, indices, *, device, dtype=None):
+            calls.append((name, tuple(indices), str(device), dtype))
+            return True
+
+    format_samples = [
+        ("fp8", {"w1_fp8": "t.fp8", "w1_fp8_scale": "t.fp8_scale"}),
+        ("fp8_blockwise", {"w1_codes": "t.codes", "w1_scales": "t.scales"}),
+        ("mxfp8_e4m3", {"w1_codes": "t.codes", "w1_scales": "t.scales", "w1_global_scales": "t.g"}),
+        ("nvfp4", {"w1_mx": "t.mx", "w1_mx_scale": "t.mxs", "w1_mx_global": "t.mxg"}),
+        ("mxfp4", {"w1_codes": "t.codes", "w1_scales": "t.scales"}),
+        ("int4", {"w1_codes": "t.codes", "w1_scales": "t.scales"}),
+        ("gguf_q4_k", {"w1_gguf": "t.gguf"}),
+        ("w4a8", {"w1_w4a8_packed": "t.p", "w1_w4a8_scale": "t.s"}),
+        ("nf4", {"w1_nf4": "t.nf4", "w1_nf4_absmax": "t.a"}),
+        ("int8", {"w1_int8": "t.i8", "w1_scale": "t.sc"}),
+    ]
+    for fmt, names in format_samples:
+        calls.clear()
+        count = prefetch_expert_tensors(
+            _Source(),
+            names,
+            quant_format=fmt,
+            keys=("w1",),
+            expert_indices=[0, 2],
+            device="cpu",
+        )
+        assert count == len(names), f"Format {fmt} expected {len(names)} prefetches, got {count}"
+
+    # Verify PinnedHostStagingPool respects explicit opt-in kwargs without touching env.
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *args, **kwargs: torch.zeros(args[0], dtype=kwargs.get("dtype", torch.uint8)),
+    )
+    pool = PinnedHostStagingPool(4096, slots=2, write_combined=False, batch_copy=False)
+    try:
+        assert pool.write_combined is False
+        assert pool.batch_copy_requested is False
+    finally:
+        pool.close()
+
+
+def test_schema_io_optimization_flags_default_off_and_fail_closed():
+    from mirai.config.schema import ConfigError, TrainingConfig
+
+    cfg = TrainingConfig.from_dict({})
+    assert cfg.memory.packed_stream_io_uring_flags == []
+    assert cfg.memory.packed_stream_write_combined_staging is False
+    assert cfg.memory.packed_stream_cuda_batch_copy is False
+    assert cfg.memory.packed_stream_prefetch_depth == 0
+
+    enabled = TrainingConfig.from_dict({
+        "memory": {
+            "packed_stream_io_uring_flags": ["single_issuer", "coop_taskrun"],
+            "packed_stream_write_combined_staging": True,
+            "packed_stream_cuda_batch_copy": True,
+        },
+    })
+    assert enabled.memory.packed_stream_io_uring_flags == ["single_issuer", "coop_taskrun"]
+    assert enabled.memory.packed_stream_write_combined_staging is True
+    assert enabled.memory.packed_stream_cuda_batch_copy is True
+
+    with pytest.raises(ConfigError, match="packed_stream_io_uring_flags"):
+        TrainingConfig.from_dict({"memory": {"packed_stream_io_uring_flags": ["invalid_flag"]}})
+    with pytest.raises(ConfigError, match="packed_stream_write_combined_staging"):
+        TrainingConfig.from_dict({"memory": {"packed_stream_write_combined_staging": "yes"}})
+    with pytest.raises(ConfigError, match="packed_stream_cuda_batch_copy"):
+        TrainingConfig.from_dict({"memory": {"packed_stream_cuda_batch_copy": 1}})

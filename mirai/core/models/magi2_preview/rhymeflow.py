@@ -29,7 +29,12 @@ class Magi2RhymeFlowEvaluator:
     """One request's packed, document-isolated conditional K/V histories."""
 
     def __init__(self, pipeline, *, context, unconditional_context, cfg, sigmas, timesteps,
-                 ref_image_feat=None, ref_image_feat_len=None, ref_image_special_token_embedding=None):
+                 ref_image_feat=None, ref_image_feat_len=None, ref_image_special_token_embedding=None,
+                 cache_budget_bytes: int | None = None):
+        if cache_budget_bytes is not None and (
+            type(cache_budget_bytes) is not int or cache_budget_bytes <= 0
+        ):
+            raise ValueError("MAGI-2 RhymeFlow cache budget must be a positive integer byte count.")
         if (len(sigmas) != len(timesteps) or not sigmas or len(set(sigmas)) != len(sigmas)
                 or any(a <= b for a, b in zip(sigmas, sigmas[1:]))
                 or any(not math.isfinite(float(x)) or not 0 < float(x) <= 1 for x in sigmas)):
@@ -57,6 +62,7 @@ class Magi2RhymeFlowEvaluator:
         self.timesteps = tuple(int(x) for x in timesteps)
         self.sampler = Magi2PreviewSampler(self.model, self.proxy, str(context.device), torch.bfloat16)
         self.cache: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        self.cache_budget_bytes = cache_budget_bytes
         self.cache_bound_bytes = None
         self.layout = None
         self.coordinates = None
@@ -110,7 +116,12 @@ class Magi2RhymeFlowEvaluator:
                               * layer.attention.head_dim for layer in self.model.block.layers)
         # Include retained histories plus transient replacement and Q/K/V workspace.
         bound = 2 * tokens * sum(widths[1:]) * 4 + 4 * tokens * workspace_width * 4
-        if bound > MAGI2_RHYMEFLOW_CACHE_BUDGET_BYTES:
+        budget = (
+            MAGI2_RHYMEFLOW_CACHE_BUDGET_BYTES
+            if self.cache_budget_bytes is None
+            else self.cache_budget_bytes
+        )
+        if bound > budget:
             raise ValueError(f"MAGI-2 RhymeFlow K/V budget exceeded: {bound} bytes required.")
         self.cache_bound_bytes = bound
         self.cache = [None] * (len(widths) - 1)
@@ -282,7 +293,8 @@ class Magi2RhymeFlowEvaluator:
 @torch.inference_mode()
 def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, context_null,
                            denoise_steps, guidance_scale, generator, solver_name,
-                           rhymeflow_keyframe_density, cfg_mode="batched", rhymeflow_similarity_threshold=None):
+                           rhymeflow_keyframe_density, cfg_mode="batched", rhymeflow_similarity_threshold=None,
+                           rhymeflow_cache_budget_bytes: int | None = None):
     from mirai.core.inference.rhymeflow_scheduler import (
         RhymeFlowSchedule, run_rhymeflow_joint_euler, uniform_keyframes, validate_similarity_threshold,
     )
@@ -318,7 +330,8 @@ def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, conte
                                   warmup_steps=min(2, len(timesteps)),
                                   similarity_threshold=rhymeflow_similarity_threshold)
     evaluator = Magi2RhymeFlowEvaluator(pipeline, context=context, unconditional_context=context_null,
-                                         cfg=cfg, sigmas=sigmas[:-1], timesteps=timesteps)
+                                         cfg=cfg, sigmas=sigmas[:-1], timesteps=timesteps,
+                                         cache_budget_bytes=rhymeflow_cache_budget_bytes)
     try:
         video, _audio = run_rhymeflow_joint_euler(video=video, audio=audio, sigmas=sigmas,
                                                    evaluator=evaluator, schedule=schedule)

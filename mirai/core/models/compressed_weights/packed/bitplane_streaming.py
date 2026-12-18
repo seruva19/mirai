@@ -12,7 +12,7 @@ import hashlib
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping
 
 import torch
@@ -204,12 +204,41 @@ def validate_prefix_spec(spec: Mapping[str, Any], source: Mapping[str, Any]) -> 
     return geometry
 
 
+_PREFIX_VALIDATION_SEAL = object()
+
+
+def _tensor_versions(planes: tuple[torch.Tensor, ...], codebook: torch.Tensor) -> tuple[int, ...]:
+    return tuple(int(getattr(t, "_version", 0)) for t in (*planes, codebook))
+
+
 @dataclass(frozen=True)
 class PrefixSlice:
     geometry: PrefixGeometry
     depth: int
     planes: tuple[torch.Tensor, ...]
     codebook: torch.Tensor
+    _validation_seal: object = field(default=None, init=False, repr=False, compare=False)
+    _validated_versions: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def validated(self) -> bool:
+        return (
+            self._validation_seal is _PREFIX_VALIDATION_SEAL
+            and self._validated_versions is not None
+            and _tensor_versions(self.planes, self.codebook) == self._validated_versions
+        )
+
+
+def _make_validated_prefix_slice(
+    geometry: PrefixGeometry,
+    depth: int,
+    planes: tuple[torch.Tensor, ...],
+    codebook: torch.Tensor,
+) -> PrefixSlice:
+    payload = PrefixSlice(geometry, depth, planes, codebook)
+    object.__setattr__(payload, "_validation_seal", _PREFIX_VALIDATION_SEAL)
+    object.__setattr__(payload, "_validated_versions", _tensor_versions(planes, codebook))
+    return payload
 
 
 class _ExpertPrefixReader:
@@ -277,8 +306,6 @@ class _ExpertPrefixReader:
                         raise ValueError("CUDA SHA-256 verifier must return 32 contiguous digest bytes on the target device.")
                     if bytes(digest.cpu().tolist()).hex() != fields[kind][index][1]:
                         raise ValueError(f"Prefix {kind} field is corrupt or mismatched.")
-                    if kind == "planes" and geometry.elements % 8 and int(value[-1]) >> (geometry.elements % 8):
-                        raise ValueError("Prefix plane has nonzero padding bits.")
                 else:
                     name = fields[kind][index][0]
                     value = get_slice(name, expert) if callable(get_slice) else source[name][expert]
@@ -287,6 +314,8 @@ class _ExpertPrefixReader:
                             or _sha(value) != fields[kind][index][1]):
                         raise ValueError(f"Prefix {kind} field is short, corrupt, or mismatched.")
                     value = value.clone()
+                if kind == "planes" and geometry.elements % 8 and int(value[-1]) >> (geometry.elements % 8):
+                    raise ValueError("Prefix plane has nonzero padding bits.")
                 if kind == "books" and not bool(torch.isfinite(value).all()):
                     raise ValueError("Prefix codebook must be finite.")
                 return value
@@ -310,14 +339,14 @@ class _ExpertPrefixReader:
         cached.extend(new_planes)
         if direct:
             self._device_planes[target] = (sha256_device, cached)
-            return PrefixSlice(geometry, depth, tuple(cached[:depth]), codebook)
+            return _make_validated_prefix_slice(geometry, depth, tuple(cached[:depth]), codebook)
         if target is None or target.type == "cpu":
-            return PrefixSlice(geometry, depth, tuple(cached[:depth]), codebook)
+            return _make_validated_prefix_slice(geometry, depth, tuple(cached[:depth]), codebook)
         entry = self._device_planes.get(target)
         device_planes = [] if entry is None else entry[1]
         device_planes.extend(plane.to(device=target) for plane in cached[len(device_planes):depth])
         self._device_planes[target] = (None, device_planes)
-        return PrefixSlice(geometry, depth, tuple(device_planes[:depth]), codebook.to(device=target))
+        return _make_validated_prefix_slice(geometry, depth, tuple(device_planes[:depth]), codebook.to(device=target))
 
 
 def read_prefix(source: Mapping[str, Any], spec: Mapping[str, Any], expert: int, depth: int) -> PrefixSlice:

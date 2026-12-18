@@ -100,7 +100,8 @@ def linear(inputs: torch.Tensor, payload: PrefixSlice) -> torch.Tensor:
     rows = math.prod(inputs.shape[:-1])
     if rows * geometry.columns > _MAX_INDEX or rows * geometry.rows > _MAX_INDEX:
         raise ValueError("Bitplane CUDA input or output exceeds the supported index range.")
-    _validate_payload_values(payload)
+    if not payload.validated:
+        _validate_payload_values(payload)
     output = torch.empty((*inputs.shape[:-1], geometry.rows), device=inputs.device, dtype=inputs.dtype)
     if rows == 0:
         return output

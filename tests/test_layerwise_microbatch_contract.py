@@ -2102,3 +2102,74 @@ def test_boundary_spill_handles_partial_raw_io_and_rejects_short_eof(tmp_path) -
     spill.file = _PartialRawFile(chunk_limit=19, fail_write_zero=True)
     with pytest.raises(OSError, match="Short boundary spill write"):
         spill.save((1, 0), src)
+
+
+def test_layerwise_phase_separated_packed_traffic_accounting(tmp_path) -> None:
+    """Layerwise execution accounts packed storage bytes separately for F, reconstruct, replay, and B."""
+    from safetensors.torch import save_file
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+    from mirai.core.models.compressed_weights.packed.packed_trace import PackedStorageCounter, packed_phase
+
+    shard = tmp_path / "weights.safetensors"
+    save_file({"w": torch.arange(64, dtype=torch.uint8).reshape(8, 8)}, shard)
+
+    # Unit check on PackedStorageCounter phase attribution without capture_packed_traffic.
+    parent = PackedStorageCounter()
+    child = PackedStorageCounter(parent=parent)
+    with StreamingPackedTensorMapping(shard) as reader:
+        with parent.measure():
+            with child.measure(), packed_phase("forward", 0, 0):
+                with reader.borrow_packed_fields(["w"], [0, 1], device="cpu"):
+                    pass
+            with packed_phase("replay", 0, 0):
+                with reader.borrow_packed_fields(["w"], [2], device="cpu"):
+                    pass
+            with packed_phase("backward", 0, 0):
+                with reader.borrow_packed_fields(["w"], [3, 4, 5], device="cpu"):
+                    pass
+    assert child.phase_bytes("forward") == 16
+    assert parent.phase_bytes("forward") == 16
+    assert parent.phase_bytes("replay") == 8
+    assert parent.phase_bytes("backward") == 24
+    assert parent.snapshot_by_phase()["backward"]["storage_bytes"] == 24
+
+    # End-to-end check inside execute_layerwise_microbatches across F / reconstruct / replay / B.
+    model = SyntheticLayerwiseModel()
+    adapter = SyntheticLayerwiseAdapter(model)
+    batches = make_batches(2)
+    orig_forward = adapter.forward_layer
+
+    with StreamingPackedTensorMapping(shard) as reader:
+        def traced_forward(layer_idx, hidden, cond, *, record_routing=False, replay_routing=None):
+            row = layer_idx % 8
+            with reader.borrow_packed_fields(["w"], [row], device="cpu"):
+                pass
+            out, rec = orig_forward(
+                layer_idx, hidden, cond, record_routing=record_routing, replay_routing=replay_routing
+            )
+            if out.requires_grad:
+                def _on_grad(grad):
+                    with reader.borrow_packed_fields(["w"], [(row + 1) % 8], device="cpu"):
+                        pass
+                    return grad
+                out.register_hook(_on_grad)
+            return out, rec
+
+        adapter.forward_layer = traced_forward
+        result, aborted, metrics = execute_layerwise_microbatches(
+            adapter=adapter,
+            grad_accum=2,
+            build_batch=batches.__getitem__,
+            params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(window=2, checkpoint_interval=2),
+        )
+    assert not aborted
+    assert metrics.packed_storage_bytes_forward > 0
+    assert metrics.packed_storage_bytes_reconstruct > 0
+    assert metrics.packed_storage_bytes_replay > 0
+    assert metrics.packed_storage_bytes_backward > 0
+    phase_diag = result["diagnostics"]["layerwise_packed_phase_bytes"]
+    assert phase_diag["forward"]["storage_bytes"] == metrics.packed_storage_bytes_forward
+    assert phase_diag["reconstruct"]["storage_bytes"] == metrics.packed_storage_bytes_reconstruct
+    assert phase_diag["replay"]["storage_bytes"] == metrics.packed_storage_bytes_replay
+    assert phase_diag["backward"]["storage_bytes"] == metrics.packed_storage_bytes_backward

@@ -172,6 +172,14 @@ def test_fail_closed_on_unsupported_state_and_cache_budget(monkeypatch):
     with pytest.raises(ValueError, match="budget exceeded"):
         evaluator(video, audio, .9, tuple(range(5)))
     evaluator.close()
+    monkeypatch.undo()
+    evaluator = Magi2RhymeFlowEvaluator(pipeline, **kwargs, cache_budget_bytes=1)
+    with pytest.raises(ValueError, match="budget exceeded"):
+        evaluator(video, audio, .9, tuple(range(5)))
+    evaluator.close()
+    for bad in (0, -1024, True, 1.5):
+        with pytest.raises(ValueError, match="cache budget"):
+            Magi2RhymeFlowEvaluator(pipeline, **kwargs, cache_budget_bytes=bad)
     pipeline._block_swap_manager = object()
     with pytest.raises(ValueError, match="resident"):
         Magi2RhymeFlowEvaluator(pipeline, **kwargs)

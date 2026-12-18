@@ -450,17 +450,17 @@ class _LayerField:
         self.stream = None
         self.attempted = False
 
-    def select(self, requested):
+    def _materialize(self):
         import torch
 
-        if self.generation != self.ring._generation or not requested or not all(i in self.positions for i in requested):
-            return None
+        if self.generation != self.ring._generation:
+            return None, False
         reuse = self.attempted
         if not self.attempted:
             self.attempted = True
             found, value = self.ring.take(self.identity)
             if not found or value is None:
-                return None
+                return None, reuse
             if isinstance(value, PackedCudaSlotTransfer):
                 self.tensor = self.leases.enter_context(value.borrow())
             elif isinstance(value, PackedCudaTransfer):
@@ -475,19 +475,94 @@ class _LayerField:
         if self.tensor is None or (
             self.stream is not None and torch.cuda.current_stream(self.tensor.device) != self.stream
         ):
+            return None, reuse
+        return self.tensor, reuse
+
+    def select(self, requested):
+        import torch
+
+        if self.generation != self.ring._generation or not requested or not all(i in self.positions for i in requested):
+            return None
+        tensor, reuse = self._materialize()
+        if tensor is None:
             return None
         if requested == self.identity[1]:
             self.ring.record_layer_read(reuse=reuse, gather=False)
-            return self.tensor, True
+            return tensor, True
         offsets = [self.positions[i] for i in requested]
         start = offsets[0]
         if all(offset == start + i for i, offset in enumerate(offsets)):
             self.ring.record_layer_read(reuse=reuse, gather=False)
-            return self.tensor.narrow(0, start, len(offsets)), True
-        index = torch.tensor(offsets, dtype=torch.long, device="cpu", pin_memory=self.tensor.is_cuda)
-        gathered = self.tensor.index_select(0, index.to(self.tensor.device, non_blocking=True))
+            return tensor.narrow(0, start, len(offsets)), True
+        index = torch.tensor(offsets, dtype=torch.long, device="cpu", pin_memory=tensor.is_cuda)
+        gathered = tensor.index_select(0, index.to(tensor.device, non_blocking=True))
         self.ring.record_layer_read(reuse=reuse, gather=True)
         return gathered, False
+
+
+def _select_from_layer_fields(chunk_fields, requested):
+    import torch
+
+    if not chunk_fields or not requested:
+        return None
+    for field in chunk_fields:
+        selected = field.select(requested)
+        if selected is not None:
+            return selected
+    if len(chunk_fields) == 1:
+        return None
+    owners = []
+    for idx in requested:
+        owner = next(
+            (
+                field
+                for field in chunk_fields
+                if field.generation == field.ring._generation and idx in field.positions
+            ),
+            None,
+        )
+        if owner is None:
+            return None
+        owners.append((owner, idx))
+    materialized = {}
+    any_reuse = False
+    for owner, _ in owners:
+        key = id(owner)
+        if key not in materialized:
+            tensor, reuse = owner._materialize()
+            if tensor is None:
+                return None
+            materialized[key] = tensor
+            any_reuse = any_reuse or reuse
+    parts = []
+    run_owner = None
+    run_offsets = []
+
+    def _flush() -> None:
+        if run_owner is None or not run_offsets:
+            return
+        tensor = materialized[id(run_owner)]
+        start = run_offsets[0]
+        if all(offset == start + i for i, offset in enumerate(run_offsets)):
+            parts.append(tensor.narrow(0, start, len(run_offsets)))
+        else:
+            index = torch.tensor(run_offsets, dtype=torch.long, device="cpu", pin_memory=tensor.is_cuda)
+            parts.append(tensor.index_select(0, index.to(tensor.device, non_blocking=True)))
+
+    for owner, idx in owners:
+        offset = owner.positions[idx]
+        if owner is not run_owner:
+            _flush()
+            run_owner = owner
+            run_offsets = [offset]
+        else:
+            run_offsets.append(offset)
+    _flush()
+    if not parts:
+        return None
+    combined = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+    chunk_fields[0].ring.record_layer_read(reuse=any_reuse, gather=True)
+    return combined, False
 
 
 class _ReuseBinding:
@@ -583,7 +658,7 @@ def reuse_layer_prefetches(requests):
         fields = {}
         for ring, identity in requests:
             key, _, device, dtype = identity
-            fields[ring, key, device, dtype] = _LayerField(ring, identity, leases)
+            fields.setdefault((ring, key, device, dtype), []).append(_LayerField(ring, identity, leases))
         try:
             with bind_packed_reuse(_layer_fields, fields):
                 yield
@@ -631,13 +706,19 @@ class PackedStreamPrefetchHost:
             return False
         import torch
 
-        field = fields.get((self._prefetch, key, str(device), str(None)))
-        return (
-            field is not None and field.generation == field.ring._generation
+        chunk_fields = fields.get((self._prefetch, key, str(device), str(None)))
+        if not chunk_fields:
+            return False
+        valid = [
+            field
+            for field in chunk_fields
+            if field.generation == field.ring._generation
             and (not field.attempted or field.tensor is not None)
             and (field.stream is None or torch.cuda.current_stream(field.tensor.device) == field.stream)
-            and all(i in field.positions for i in indices)
-        )
+        ]
+        if not valid:
+            return False
+        return all(any(i in field.positions for field in valid) for i in indices)
 
     def get_slices_to_device(
         self,
@@ -663,9 +744,9 @@ class PackedStreamPrefetchHost:
             )
             fields = _layer_fields.get() if claim is None else None
             if fields:
-                field = fields.get((self._prefetch, identity[0], identity[2], identity[3]))
-                if field is not None:
-                    selected = field.select(requested)
+                chunk_fields = fields.get((self._prefetch, identity[0], identity[2], identity[3]))
+                if chunk_fields:
+                    selected = _select_from_layer_fields(chunk_fields, requested)
                     if selected is not None:
                         if self._scale_cache is not None:
                             self._scale_cache.consume_prefetch(str(key), requested)
@@ -776,13 +857,35 @@ def prefetch_expert_tensors(
     submit = getattr(source, "prefetch_slices_to_device", None)
     if not callable(submit):
         return 0
-    if str(quant_format) == "nf4":
+    fmt = str(quant_format).strip().lower()
+    if fmt == "nf4":
         fields: tuple[tuple[str, Any | None], ...] = (
             ("nf4", None),
             ("nf4_absmax", None),
             ("nf4_nabsmax", None),
             ("nf4_offset", None),
         )
+    elif fmt in {"fp8", "fp8_blockwise", "fp8_e4m3", "mxfp8_e4m3"}:
+        fields = (
+            ("fp8", None),
+            ("fp8_scale", None),
+            ("codes", None),
+            ("scales", None),
+            ("global_scales", None),
+        )
+    elif fmt in {"nvfp4", "mxfp4", "mxfp8", "int4"}:
+        fields = (
+            ("mx", None),
+            ("mx_scale", None),
+            ("mx_global", None),
+            ("codes", None),
+            ("scales", None),
+            ("global_scales", None),
+        )
+    elif fmt.startswith("gguf"):
+        fields = (("gguf", None), ("codes", None), ("scales", None))
+    elif fmt == "w4a8":
+        fields = (("w4a8_packed", None), ("w4a8_scale", None), ("codes", None), ("scales", None))
     else:
         try:
             import torch

@@ -90,19 +90,23 @@ def _capture_scope(variable, callback, *, include_prefetch=False):
 
 
 def save_packed_trace(ctx):
-    traffic, observer = _traffic.get(), _row_observer.get()
-    if traffic is not None or observer is not None:
-        ctx.packed_trace = traffic, observer, _phase.get()[1:]
+    traffic, observer, storage = _traffic.get(), _row_observer.get(), _storage.get()
+    if traffic is not None or observer is not None or storage is not None:
+        ctx.packed_trace = traffic, observer, _phase.get()[1:], storage
 
 
 @contextmanager
-def backward_trace(traffic, observer, origin):
+def backward_trace(traffic, observer, origin, storage=None):
     tokens = []
     try:
         for variable, scope in ((_traffic, traffic), (_row_observer, observer)):
             if scope is not None and scope.callback is not None and variable.get() is None:
                 tokens.append((variable, variable.set(scope)))
-        if traffic is not None and _traffic.get() is traffic:
+        if storage is not None and _storage.get() is None:
+            tokens.append((_storage, _storage.set(storage)))
+        if (traffic is not None and _traffic.get() is traffic) or (
+            storage is not None and _storage.get() is storage
+        ):
             tokens.append((_phase, _phase.set(("backward", *origin))))
         yield
     finally:
@@ -112,7 +116,7 @@ def backward_trace(traffic, observer, origin):
 
 def packed_phase(name: str, layer: int, microbatch: int):
     """Label demand without retaining model inputs or field names."""
-    if _traffic.get() is None and _route_counts.get() is None:
+    if _traffic.get() is None and _route_counts.get() is None and _storage.get() is None:
         return nullcontext()
     return _set_phase(name, layer, microbatch)
 
@@ -218,10 +222,12 @@ class _Capture:
     shards: dict
     budget: Any
     storage_counter: PackedStorageCounter | None = None
+    phase: str | None = None
 
     def read(self, shard, offset, payload, storage, started, *, page=False, replica_lane=None):
         if self.storage_counter is not None:
-            self.storage_counter.add(storage)
+            phase = self.record.phase if self.record is not None else self.phase
+            self.storage_counter.add(storage, phase=phase)
         if self.record is None:
             return
         self.budget(self.record, PackedRead(
@@ -231,11 +237,14 @@ class _Capture:
 
 
 class PackedStorageCounter:
-    """Aggregate completed storage bytes without retaining requests or CUDA events."""
+    """Aggregate completed storage and H2D bytes per phase without retaining requests or CUDA events."""
 
-    def __init__(self):
+    def __init__(self, *, parent: PackedStorageCounter | None = None):
         self._lock = threading.Lock()
+        self._parent = parent
         self._bytes = 0
+        self._bytes_by_phase: dict[str, int] = defaultdict(int)
+        self._h2d_by_phase: dict[str, int] = defaultdict(int)
         self.passes = 0
 
     @contextmanager
@@ -251,18 +260,51 @@ class PackedStorageCounter:
         with self._lock:
             return self._bytes // self.passes if self.passes else 0
 
-    def add(self, size):
+    def add(self, size: int, *, phase: str | None = None):
+        resolved_phase = phase if phase is not None else _phase.get()[0]
         with self._lock:
             self._bytes += size
+            self._bytes_by_phase[resolved_phase] += size
+        if self._parent is not None:
+            self._parent.add(size, phase=resolved_phase)
+
+    def add_h2d(self, size: int, *, phase: str | None = None):
+        resolved_phase = phase if phase is not None else _phase.get()[0]
+        with self._lock:
+            self._h2d_by_phase[resolved_phase] += size
+        if self._parent is not None:
+            self._parent.add_h2d(size, phase=resolved_phase)
+
+    def phase_bytes(self, phase: str) -> int:
+        with self._lock:
+            return int(self._bytes_by_phase.get(phase, 0))
+
+    def phase_h2d_bytes(self, phase: str) -> int:
+        with self._lock:
+            return int(self._h2d_by_phase.get(phase, 0))
+
+    def snapshot_by_phase(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            phases = sorted(set(self._bytes_by_phase) | set(self._h2d_by_phase))
+            return {
+                phase: {
+                    "storage_bytes": int(self._bytes_by_phase.get(phase, 0)),
+                    "h2d_bytes": int(self._h2d_by_phase.get(phase, 0)),
+                }
+                for phase in phases
+            }
 
     @contextmanager
     def acquire(self, reader, keys, indices, device, trace, *, origin=None):
         # Preserve the enclosing diagnostic's row/read limits and phase.
         context = trace(reader, keys, indices, device, origin=origin) if trace is not None else nullcontext()
+        resolved_phase = origin[0] if origin is not None else _phase.get()[0]
         with context as record:
             parent = _request.get() if trace is not None else None
             shards = parent.shards if parent else {reader._region(key).shard: 0 for key in keys}
-            token = _request.set(_Capture(record, shards, parent.budget if parent else None, self))
+            token = _request.set(
+                _Capture(record, shards, parent.budget if parent else None, self, phase=resolved_phase)
+            )
             try:
                 yield record
             finally:
@@ -271,9 +313,13 @@ class PackedStorageCounter:
 
 def _upload(size, ops):
     request = _request.get()
-    if request is not None and request.record is not None:
-        request.record.h2d_bytes += size
-        request.record.h2d_ops += ops
+    if request is not None:
+        if request.storage_counter is not None:
+            phase = request.record.phase if request.record is not None else request.phase
+            request.storage_counter.add_h2d(size, phase=phase)
+        if request.record is not None:
+            request.record.h2d_bytes += size
+            request.record.h2d_ops += ops
 
 
 def _run_read(request, read, *args):

@@ -305,6 +305,11 @@ class PackedStreamHostCache:
         self._hit_bytes = 0
         self._evictions = 0
         self._evicted_bytes = 0
+        self._admissions = 0
+        self._churn_readmissions = 0
+        self._churn_readmitted_bytes = 0
+        self._churn_history: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._churn_history_capacity = max(64, int(ghost_capacity))
         self._oversize_rejections = 0
         self._reservation_skips = 0
         self._active_fields: Counter[str] = Counter()
@@ -642,6 +647,18 @@ class PackedStreamHostCache:
                 return
             self._cursor = self._clock = int(rank)
             self._expire_deadlines()
+
+    def set_exclusive_vram(self, enabled: bool) -> None:
+        """Enable or disable exclusive VRAM/RAM cache residency."""
+        with self._lock:
+            self._exclusive_vram = bool(enabled)
+            if self._exclusive_vram and self._vram_resident_keys:
+                if self._slabs:
+                    self._compact_slabs(
+                        [key for key in self._vram_resident_keys if not self._reserved_counts.get(key)]
+                    )
+                for key in tuple(self._vram_resident_keys):
+                    self._evict_for_vram_exclusivity_locked(key)
 
     def mark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> int:
         """Mark keys as VRAM-resident and evict duplicate host copies when exclusive."""
@@ -1340,7 +1357,7 @@ class PackedStreamHostCache:
             ):
                 admitted = self._put_with_policy(key, value, nbytes, speculative=speculative)
                 if admitted:
-                    self._track_admission(key, speculative)
+                    self._track_admission(key, speculative, nbytes)
                 return admitted
             if speculative and self._active_fields and self._resident_bytes + nbytes > self._capacity_bytes:
                 # Stop at an active victim instead of scanning the whole layer on every offer.
@@ -1395,15 +1412,29 @@ class PackedStreamHostCache:
                 self._resident_bytes -= evicted_bytes
                 self._evictions += 1
                 self._evicted_bytes += evicted_bytes
+                self._record_churn_eviction(victim)
                 if self._scan_resistant:
                     self._record_ghost(victim)
             self._entries[key] = (value, nbytes)
-            self._track_admission(key, speculative)
+            self._track_admission(key, speculative, nbytes)
             self._resident_bytes += nbytes
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
         return True
 
-    def _track_admission(self, key, speculative):
+    def _record_churn_eviction(self, key: PackedStreamCacheKey) -> None:
+        if key in self._churn_history:
+            self._churn_history.move_to_end(key)
+        else:
+            self._churn_history[key] = None
+            while len(self._churn_history) > self._churn_history_capacity:
+                self._churn_history.popitem(last=False)
+
+    def _track_admission(self, key, speculative, nbytes: int = 0):
+        self._admissions += 1
+        if key in self._churn_history:
+            del self._churn_history[key]
+            self._churn_readmissions += 1
+            self._churn_readmitted_bytes += int(nbytes)
         if self._feedback is not None and speculative:
             size = self._feedback.pending.pop(key, 0)
             if size:
@@ -1453,6 +1484,7 @@ class PackedStreamHostCache:
             self._resident_bytes -= evicted_bytes
             self._evictions += 1
             self._evicted_bytes += evicted_bytes
+            self._record_churn_eviction(victim)
             if self._scan_resistant:
                 self._record_ghost(victim)
         if self._hot is not None and key in self._hot:
@@ -1588,6 +1620,14 @@ class PackedStreamHostCache:
                 "cache_hit_bytes": int(self._hit_bytes),
                 "cache_evictions": int(self._evictions),
                 "cache_evicted_bytes": int(self._evicted_bytes),
+                "cache_admissions": int(self._admissions),
+                "cache_churn_readmissions": int(self._churn_readmissions),
+                "cache_churn_readmitted_bytes": int(self._churn_readmitted_bytes),
+                "cache_churn_rate": (
+                    float(self._churn_readmissions) / float(self._admissions)
+                    if self._admissions
+                    else 0.0
+                ),
                 "cache_oversize_rejections": int(self._oversize_rejections),
                 "cache_reserved_keys": len(self._reserved_counts),
                 "cache_active_reservations": len(self._reservations),

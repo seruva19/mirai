@@ -1125,6 +1125,7 @@ class InferenceSession:
         schedule_kwargs = {"cfg_schedule": cfg_schedule} if cfg_schedule.enabled else {}
         rhymeflow_density = float(getattr(self.cfg.inference, "rhymeflow_keyframe_density", 1.0))
         rhymeflow_threshold = getattr(self.cfg.inference, "rhymeflow_similarity_threshold", None)
+        rhymeflow_budget_gib = float(getattr(self.cfg.inference, "rhymeflow_cache_budget_gib", 24.0))
         if rhymeflow_threshold is not None:
             from mirai.core.inference.rhymeflow_scheduler import validate_similarity_threshold
             validate_similarity_threshold(rhymeflow_threshold, density=rhymeflow_density)
@@ -1134,6 +1135,8 @@ class InferenceSession:
             schedule_kwargs["rhymeflow_keyframe_density"] = rhymeflow_density
             if rhymeflow_threshold is not None:
                 schedule_kwargs["rhymeflow_similarity_threshold"] = float(rhymeflow_threshold)
+            if rhymeflow_budget_gib != 24.0:
+                schedule_kwargs["rhymeflow_cache_budget_bytes"] = max(1, int(round(rhymeflow_budget_gib * (1024**3))))
         decode_latent_path = str(decode_latent or "").strip()
         diffusion_cache = None
         cache_threshold = getattr(self.cfg.inference, "diffusion_cache_threshold", 0.0)

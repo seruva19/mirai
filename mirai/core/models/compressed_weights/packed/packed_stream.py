@@ -117,26 +117,59 @@ class _OverlapBlock:
     wait_ms: float = 0.0
     compute_ms: float = 0.0
     untimed_wait_ms: float = 0.0
+    untimed_compute_ms: float = 0.0
     waits: list[tuple[float, float]] = field(default_factory=list)
     computes: list[tuple[float, float]] = field(default_factory=list)
+    extra_timelines: dict[Any, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = field(
+        default_factory=dict
+    )
 
-    def exposed_wait(self) -> float:
-        edges = [(point, delta, 0) for start, end in self.waits
+    @staticmethod
+    def _merge_intervals(intervals: Sequence[tuple[float, float]]) -> float:
+        if not intervals:
+            return 0.0
+        edges = [(point, delta) for start, end in intervals
                  for point, delta in ((start, 1), (end, -1))]
-        edges.extend((point, 0, delta) for start, end in self.computes
+        active = 0
+        previous = merged = 0.0
+        for point, delta in sorted(edges):
+            if active:
+                merged += point - previous
+            previous = point
+            active += delta
+        return merged * 1000.0
+
+    @staticmethod
+    def _exposed_intervals(
+        waits: Sequence[tuple[float, float]], computes: Sequence[tuple[float, float]]
+    ) -> float:
+        if not waits:
+            return 0.0
+        edges = [(point, delta, 0) for start, end in waits
+                 for point, delta in ((start, 1), (end, -1))]
+        edges.extend((point, 0, delta) for start, end in computes
                      for point, delta in ((start, 1), (end, -1)))
         waiting = computing = 0
-        previous = exposed = overlap = 0.0
+        previous = exposed = 0.0
         for point, wait_delta, compute_delta in sorted(edges):
-            if waiting:
-                if computing:
-                    overlap += point - previous
-                else:
-                    exposed += point - previous
+            if waiting and not computing:
+                exposed += point - previous
             previous = point
             waiting += wait_delta
             computing += compute_delta
-        return self.untimed_wait_ms + exposed * 1000.0
+        return exposed * 1000.0
+
+    def effective_compute_ms(self) -> float:
+        total = self.untimed_compute_ms + self._merge_intervals(self.computes)
+        for _w, comps in self.extra_timelines.values():
+            total += self._merge_intervals(comps)
+        return total
+
+    def exposed_wait(self) -> float:
+        total = self.untimed_wait_ms + self._exposed_intervals(self.waits, self.computes)
+        for waits, comps in self.extra_timelines.values():
+            total += self._exposed_intervals(waits, comps)
+        return total
 
 
 class PackedStreamOverlapTelemetry:
@@ -147,6 +180,7 @@ class PackedStreamOverlapTelemetry:
         self._blocks: dict[str, _OverlapBlock] = {}
         self._pending: list[tuple[str, bool, Any, Any, Any, float | None, float | None]] = []
         self._cuda_anchors: dict[Any, Any] = {}
+        self._cuda_anchor_origins: dict[Any, float | None] = {}
         self._io_active = ContextVar("packed_io_scope_active", default=False)
         self._active_compute_block: ContextVar[str | None] = ContextVar(
             "packed_compute_block_active", default=None
@@ -155,7 +189,7 @@ class PackedStreamOverlapTelemetry:
     def _record(
         self, block_id: str | int, compute: bool, *, elapsed_ms: float | None = None,
         start_event: Any = None, end_event: Any = None, start_s: float | None = None,
-        end_s: float | None = None, stream: Any = None,
+        end_s: float | None = None, stream: Any = None, timeline: Any = None,
     ) -> None:
         with self._lock:
             interval = (start_s, end_s) if start_s is not None and end_s is not None else None
@@ -172,14 +206,20 @@ class PackedStreamOverlapTelemetry:
             block = self._blocks.setdefault(str(block_id), _OverlapBlock())
             if compute:
                 block.compute_ms += elapsed_ms
-                if interval is not None:
+                if interval is None:
+                    block.untimed_compute_ms += elapsed_ms
+                elif timeline is None:
                     block.computes.append(interval)
+                else:
+                    block.extra_timelines.setdefault(timeline, ([], []))[1].append(interval)
             else:
                 block.wait_ms += elapsed_ms
                 if interval is None:
                     block.untimed_wait_ms += elapsed_ms
-                else:
+                elif timeline is None:
                     block.waits.append(interval)
+                else:
+                    block.extra_timelines.setdefault(timeline, ([], []))[0].append(interval)
 
     def record_io_wait(
         self, block_id: str | int, *, elapsed_ms: float | None = None,
@@ -215,6 +255,7 @@ class PackedStreamOverlapTelemetry:
                         anchor = torch.cuda.Event(enable_timing=True)
                         anchor.record(stream)
                         self._cuda_anchors[device_key] = anchor
+                        self._cuda_anchor_origins[device_key] = None
                 start = torch.cuda.Event(enable_timing=True)
                 end = torch.cuda.Event(enable_timing=True)
                 start.record(stream)
@@ -250,33 +291,66 @@ class PackedStreamOverlapTelemetry:
                 else:
                     stream_last[stream] = end
             for event in (*stream_last.values(), *unknown_stream_events):
-                if not hasattr(event, "query") or not event.query():
+                was_pending = not hasattr(event, "query") or not event.query()
+                if was_pending:
                     event.synchronize()
+                    wall_after_sync = time.perf_counter()
+                    # Calibrate the device anchor strictly at an observed GPU completion
+                    # boundary so prior stream backlog cannot shift intervals earlier.
+                    for stream_obj, last_ev in stream_last.items():
+                        if last_ev is event:
+                            dev_key = getattr(stream_obj, "device", None)
+                            origin = self._cuda_anchors.get(dev_key)
+                            if origin is not None and self._cuda_anchor_origins.get(dev_key) is None:
+                                try:
+                                    elapsed_ms = float(origin.elapsed_time(event))
+                                    if elapsed_ms >= 0.0:
+                                        self._cuda_anchor_origins[dev_key] = wall_after_sync - elapsed_ms / 1000.0
+                                except (AttributeError, RuntimeError, TypeError):
+                                    pass
             origins: dict[Any, Any] = dict(self._cuda_anchors)
             for _, _, start, _, stream, start_s, end_s in self._pending:
                 if start_s is None or end_s is None:
                     device_key = getattr(stream, "device", None)
                     origins.setdefault(device_key, start)
-            timings: list[tuple[str, bool, float, float | None, float | None]] = []
+            timings: list[tuple[str, bool, float, float | None, float | None, Any]] = []
             for block, compute, start, end, stream, start_s, end_s in self._pending:
                 duration = float(start.elapsed_time(end))
                 resolved_start = start_s
                 resolved_end = end_s
+                timeline: Any = None
                 if resolved_start is None or resolved_end is None:
-                    origin = origins.get(getattr(stream, "device", None))
+                    device_key = getattr(stream, "device", None)
+                    origin = origins.get(device_key)
+                    origin_s = self._cuda_anchor_origins.get(device_key)
                     if origin is not None:
                         try:
                             s_ms = 0.0 if origin is start else float(origin.elapsed_time(start))
                             e_ms = float(origin.elapsed_time(end))
                             if e_ms >= s_ms:
-                                resolved_start = s_ms / 1000.0
-                                resolved_end = e_ms / 1000.0
+                                if origin_s is not None:
+                                    # Calibrated against an observed GPU completion boundary:
+                                    # safe to correlate with host wall-clock intervals.
+                                    resolved_start = origin_s + s_ms / 1000.0
+                                    resolved_end = origin_s + e_ms / 1000.0
+                                else:
+                                    # Keep uncalibrated GPU events on their own relative GPU
+                                    # timeline so GPU-vs-GPU overlap is exact without falsely
+                                    # intersecting CPU wall-clock intervals.
+                                    resolved_start = s_ms / 1000.0
+                                    resolved_end = e_ms / 1000.0
+                                    timeline = ("cuda", device_key)
                         except (AttributeError, RuntimeError, TypeError):
                             resolved_start = None
                             resolved_end = None
-                timings.append((block, compute, duration, resolved_start, resolved_end))
-            for block, compute, duration, start_s, end_s in timings:
-                self._record(block, compute, elapsed_ms=duration, start_s=start_s, end_s=end_s)
+                    else:
+                        resolved_start = None
+                        resolved_end = None
+                timings.append((block, compute, duration, resolved_start, resolved_end, timeline))
+            for block, compute, duration, start_s, end_s, timeline in timings:
+                self._record(
+                    block, compute, elapsed_ms=duration, start_s=start_s, end_s=end_s, timeline=timeline
+                )
             self._pending.clear()
 
     def reset(self) -> None:
@@ -284,6 +358,7 @@ class PackedStreamOverlapTelemetry:
             self._pending.clear()
             self._blocks.clear()
             self._cuda_anchors.clear()
+            self._cuda_anchor_origins.clear()
 
     def snapshot(self) -> dict[str, Any]:
         def summarize(wait: float, compute: float, exposed: float) -> dict[str, float]:
@@ -297,7 +372,7 @@ class PackedStreamOverlapTelemetry:
         with self._lock:
             self.flush()
             blocks = {
-                key: summarize(block.wait_ms, block.compute_ms, block.exposed_wait())
+                key: summarize(block.wait_ms, block.effective_compute_ms(), block.exposed_wait())
                 for key, block in self._blocks.items()
             }
             return {
@@ -522,7 +597,7 @@ def layer_shared_tensor(source, *, device, dtype=None, reader=None):
         cache.hits += 1
         cache.saved_bytes += retained.numel() * retained.element_size()
         return retained
-    value = source.to(device=target, dtype=dtype)
+    value = source.detach().to(device=target, dtype=dtype)
     size = value.untyped_storage().nbytes()
     if 0 < size <= cache.remaining:
         cache.shared[key] = value
@@ -574,6 +649,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         gds_vram_lookahead_slots: int = 0,
         gds_allow_compat: bool = False,
         gds_batch_backend: Any | None = None,
+        io_uring_opt_flags: int | str | Sequence[str] | None = None,
+        write_combined_staging: bool | None = None,
+        cuda_batch_copy: bool | None = None,
     ):
         if torch is None:  # pragma: no cover
             raise RuntimeError("torch is required for packed tensor streaming.")
@@ -630,6 +708,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if staging_capacity_bytes is not None and (staging_capacity_bytes < 0 or self._backend == "gds"):
             raise ValueError("Packed staging capacity requires a nonnegative host-backed buffer budget.")
         self._staging_capacity_bytes = staging_capacity_bytes
+        self._io_uring_opt_flags = io_uring_opt_flags
+        self._write_combined_staging = write_combined_staging
+        self._cuda_batch_copy = cuda_batch_copy
         depth = int(prefetch_depth)
         if depth < 0 or depth > 16:
             raise ValueError("Packed stream prefetch depth must be between 0 and 16.")
@@ -662,7 +743,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 shared_for_dev = fixed_readers_by_dev.get(dev_id)
                 reader = IoUringPackedShardReader(
                     target_path, shared=shared_for_dev, persistent_wave_arena=persistent_wave_arena,
-                    zero_copy_reads=zero_copy_reads,
+                    zero_copy_reads=zero_copy_reads, opt_flags=self._io_uring_opt_flags,
                 )
                 if reader.mode != "legacy" and shared_for_dev is None:
                     fixed_readers_by_dev[dev_id] = reader
@@ -1570,6 +1651,32 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 if transfers is None:
                     return None
                 transfer = transfers[0]
+                if transfer.ready is not None:
+                    consumer.wait_event(transfer.ready)
+                with self._stats_lock:
+                    self._read_ops += 1
+                    self._read_bytes += nbytes
+                return transfer.tensor.view(torch_dtype(region.dtype_name)).reshape(
+                    count, *region.shape[1:]
+                )
+        if not getattr(self, "_gds_batch_depth", 0) and hasattr(self._gds, "borrow_device"):
+            runs = self._bounded_runs(key, unique_indices)
+            if len(runs) == 1:
+                region = self._region(key)
+                slice_bytes = region.nbytes // region.shape[0]
+                start, count = runs[0]
+                nbytes = count * slice_bytes
+                transfer = leases.enter_context(
+                    self._gds.borrow_device(
+                        region.shard,
+                        offset=region.offset + start * slice_bytes,
+                        nbytes=nbytes,
+                        device=target,
+                        wait=False,
+                    )
+                )
+                if transfer is None:
+                    return None
                 if transfer.ready is not None:
                     consumer.wait_event(transfer.ready)
                 with self._stats_lock:
@@ -2568,6 +2675,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             return self._cache
         return None
 
+    def set_exclusive_vram(self, enabled: bool) -> None:
+        self._cache.set_exclusive_vram(enabled)
+
     def mark_vram_resident(self, keys: Sequence[PackedStreamCacheKey]) -> int:
         return self._cache.mark_vram_resident(keys)
 
@@ -2582,6 +2692,27 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def clear_tail_protected_keys(self) -> None:
         self._cache.clear_tail_protected_keys()
+
+    def residency_budget_snapshot(self, *, device_bytes: int = 0) -> dict[str, int | float | bool]:
+        """Return unified host + device + staging residency accounting and eviction churn."""
+        cache_snap = self._cache.snapshot()
+        host_bytes = int(cache_snap.get("cache_resident_bytes", 0))
+        staging_bytes = int(self.reserved_host_io_bytes())
+        dev_bytes = max(0, int(device_bytes))
+        return {
+            "host_bytes": host_bytes,
+            "device_bytes": dev_bytes,
+            "staging_bytes": staging_bytes,
+            "total_residency_bytes": host_bytes + dev_bytes + staging_bytes,
+            "host_capacity_bytes": int(cache_snap.get("cache_capacity_bytes", 0)),
+            "exclusive_vram": bool(getattr(self._cache, "_exclusive_vram", False)),
+            "scan_resistant": bool(getattr(self._cache, "_scan_resistant", False)),
+            "evictions": int(cache_snap.get("cache_evictions", 0)),
+            "evicted_bytes": int(cache_snap.get("cache_evicted_bytes", 0)),
+            "churn_readmissions": int(cache_snap.get("cache_churn_readmissions", 0)),
+            "churn_readmitted_bytes": int(cache_snap.get("cache_churn_readmitted_bytes", 0)),
+            "churn_rate": float(cache_snap.get("cache_churn_rate", 0.0)),
+        }
 
     def snapshot(self) -> dict[str, int | float | str]:
         with self._stats_lock:
@@ -3130,7 +3261,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         budget, slots = self._host_staging_plan()
         if budget:
             try:
-                self._staging_pool = PinnedHostStagingPool(budget, slots=slots)
+                pool_kwargs: dict[str, Any] = {"slots": slots}
+                if self._write_combined_staging is not None:
+                    pool_kwargs["write_combined"] = self._write_combined_staging
+                if self._cuda_batch_copy is not None:
+                    pool_kwargs["batch_copy"] = self._cuda_batch_copy
+                self._staging_pool = PinnedHostStagingPool(budget, **pool_kwargs)
             except (RuntimeError, MemoryError, OSError):
                 self._staging_unavailable = True
             else:

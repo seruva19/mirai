@@ -216,6 +216,15 @@ def test_similarity_config_defaults_bounds_and_density_one_rejection():
         TrainingConfig.from_dict({"inference": {"rhymeflow_similarity_threshold": 0.}})
 
 
+def test_rhymeflow_cache_budget_gib_defaults_and_validation():
+    assert TrainingConfig.from_dict({}).inference.rhymeflow_cache_budget_gib == 24.0
+    cfg = TrainingConfig.from_dict({"inference": {"rhymeflow_cache_budget_gib": 12.5}})
+    assert cfg.inference.rhymeflow_cache_budget_gib == 12.5
+    for bad in (0, -4.0, float("nan"), float("inf"), True, "12"):
+        with pytest.raises(ValueError, match="rhymeflow_cache_budget_gib"):
+            TrainingConfig.from_dict({"inference": {"rhymeflow_cache_budget_gib": bad}})
+
+
 class _Pipeline:
     def __init__(self):
         self.model = torch.nn.Linear(1, 1)

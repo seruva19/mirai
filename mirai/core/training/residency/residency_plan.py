@@ -16,6 +16,7 @@ they cross PCIe changes.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -103,6 +104,12 @@ class ResidencyPlan:
     prefetch_depth: int
     forward_to_backward_pins: tuple[int, ...]
     backward_to_forward_pins: tuple[int, ...]
+    host_budget_bytes: int = 0
+    device_budget_bytes: int = 0
+    staging_budget_bytes: int = 0
+    joint_host_budget_bytes: int = 0
+    exclusive_vram_ram: bool = False
+    scan_resistant: bool = False
 
     @property
     def resident_set(self) -> frozenset[int]:
@@ -119,6 +126,133 @@ class ResidencyPlan:
     @property
     def backward_pin_set(self) -> frozenset[int]:
         return frozenset(self.backward_to_forward_pins)
+
+    @property
+    def total_budget_bytes(self) -> int:
+        return int(self.host_budget_bytes) + int(self.device_budget_bytes) + int(self.staging_budget_bytes)
+
+    @property
+    def effective_host_cache_bytes(self) -> int:
+        if self.joint_host_budget_bytes > 0:
+            return max(0, int(self.joint_host_budget_bytes) - int(self.staging_budget_bytes))
+        return max(0, int(self.host_budget_bytes))
+
+    def block_in_ram_cache(self, block_idx: int) -> bool:
+        """Return whether a block may also occupy host RAM cache under exclusivity rules."""
+        if self.exclusive_vram_ram and int(block_idx) in self.resident_set:
+            return False
+        return True
+
+
+class EvictionChurnTracker:
+    """Pure-Python unified host/device/staging occupancy and eviction-churn tracker."""
+
+    def __init__(self, *, history_capacity: int = 4096) -> None:
+        self._history_capacity = max(16, int(history_capacity))
+        self._recently_evicted: OrderedDict[object, int] = OrderedDict()
+        self.admissions: int = 0
+        self.evictions: int = 0
+        self.evicted_bytes: int = 0
+        self.re_admissions: int = 0
+        self.re_admitted_bytes: int = 0
+        self.exclusive_evictions: int = 0
+        self.exclusive_evicted_bytes: int = 0
+        self.host_bytes: int = 0
+        self.device_bytes: int = 0
+        self.staging_bytes: int = 0
+
+    def record_eviction(self, key: object, nbytes: int, *, exclusive: bool = False) -> None:
+        size = max(0, int(nbytes))
+        if exclusive:
+            self.exclusive_evictions += 1
+            self.exclusive_evicted_bytes += size
+            return
+        self.evictions += 1
+        self.evicted_bytes += size
+        if key in self._recently_evicted:
+            self._recently_evicted.move_to_end(key)
+        self._recently_evicted[key] = size
+        while len(self._recently_evicted) > self._history_capacity:
+            self._recently_evicted.popitem(last=False)
+
+    def record_admission(self, key: object, nbytes: int) -> bool:
+        size = max(0, int(nbytes))
+        self.admissions += 1
+        if key in self._recently_evicted:
+            del self._recently_evicted[key]
+            self.re_admissions += 1
+            self.re_admitted_bytes += size
+            return True
+        return False
+
+    def update_occupancy(
+        self, *, host_bytes: int | None = None, device_bytes: int | None = None, staging_bytes: int | None = None
+    ) -> None:
+        if host_bytes is not None:
+            self.host_bytes = max(0, int(host_bytes))
+        if device_bytes is not None:
+            self.device_bytes = max(0, int(device_bytes))
+        if staging_bytes is not None:
+            self.staging_bytes = max(0, int(staging_bytes))
+
+    @property
+    def churn_rate(self) -> float:
+        return float(self.re_admissions) / float(max(1, self.admissions))
+
+    @property
+    def eviction_ratio(self) -> float:
+        return float(self.evictions) / float(max(1, self.admissions))
+
+    def snapshot(self) -> dict[str, int | float]:
+        return {
+            "host_bytes": int(self.host_bytes),
+            "device_bytes": int(self.device_bytes),
+            "staging_bytes": int(self.staging_bytes),
+            "total_residency_bytes": int(self.host_bytes + self.device_bytes + self.staging_bytes),
+            "admissions": int(self.admissions),
+            "evictions": int(self.evictions),
+            "evicted_bytes": int(self.evicted_bytes),
+            "re_admissions": int(self.re_admissions),
+            "re_admitted_bytes": int(self.re_admitted_bytes),
+            "exclusive_evictions": int(self.exclusive_evictions),
+            "exclusive_evicted_bytes": int(self.exclusive_evicted_bytes),
+            "churn_rate": float(self.churn_rate),
+            "eviction_ratio": float(self.eviction_ratio),
+        }
+
+
+def compute_adaptive_blocks_to_swap(
+    *,
+    total_blocks: int,
+    current_blocks_to_swap: int,
+    vram_free_bytes: int,
+    vram_target_free_bytes: int,
+    avg_block_bytes: int,
+    min_blocks_to_swap: int = 0,
+    max_blocks_to_swap: int | None = None,
+    churn_rate: float = 0.0,
+    max_step_delta: int = 1,
+) -> int:
+    """Compute hysteresis-damped adaptive blocks_to_swap from VRAM headroom and churn."""
+    total = max(0, int(total_blocks))
+    lower = max(0, min(int(min_blocks_to_swap), total))
+    upper = total if max_blocks_to_swap is None else max(lower, min(int(max_blocks_to_swap), total))
+    current = max(lower, min(int(current_blocks_to_swap), upper))
+    step = max(1, int(max_step_delta))
+    block_size = max(1, int(avg_block_bytes))
+    target = max(0, int(vram_target_free_bytes))
+    free = max(0, int(vram_free_bytes))
+    if free < target:
+        deficit = target - free
+        delta = min(step, max(1, (deficit + block_size - 1) // block_size))
+        return min(upper, current + delta)
+    # Require a hysteresis band before pulling blocks back onto GPU to avoid oscillation.
+    reclaim_margin = block_size if float(churn_rate) >= 0.15 else (2 * block_size)
+    if free >= target + reclaim_margin and current > lower:
+        surplus = free - target - reclaim_margin
+        delta = min(step, max(1, 1 + surplus // block_size))
+        return max(lower, current - delta)
+    return current
 
 
 def _select_resident(
@@ -175,6 +309,12 @@ def build_residency_plan(
     prefetch_depth: int = 1,
     priority: str = "index",
     block_scores: Mapping[int, float] | Sequence[float] | None = None,
+    host_budget_bytes: int = 0,
+    device_budget_bytes: int = 0,
+    staging_budget_bytes: int = 0,
+    joint_host_budget_bytes: int = 0,
+    exclusive_vram_ram: bool = False,
+    scan_resistant: bool = False,
 ) -> ResidencyPlan:
     total = max(0, int(total_blocks))
     swap_count = max(0, min(int(blocks_to_swap), total))
@@ -216,4 +356,10 @@ def build_residency_plan(
         prefetch_depth=depth,
         forward_to_backward_pins=forward_pins,
         backward_to_forward_pins=backward_pins,
+        host_budget_bytes=max(0, int(host_budget_bytes)),
+        device_budget_bytes=max(0, int(device_budget_bytes)),
+        staging_budget_bytes=max(0, int(staging_budget_bytes)),
+        joint_host_budget_bytes=max(0, int(joint_host_budget_bytes)),
+        exclusive_vram_ram=bool(exclusive_vram_ram),
+        scan_resistant=bool(scan_resistant),
     )

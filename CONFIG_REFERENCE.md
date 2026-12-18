@@ -2443,6 +2443,14 @@ rhymeflow_keyframe_density = 0.6
 rhymeflow_similarity_threshold = 0.85
 ```
 
+### `rhymeflow_cache_budget_gib`
+
+- **Type:** float
+- **Default:** `24.0`
+- **Allowed / range:** positive finite float (GiB)
+
+Upper bound on the MAGI-2 Preview RhymeFlow attention K/V cache in GiB ([`rhymeflow.py`](mirai/core/models/magi2_preview/rhymeflow.py), [`session.py`](mirai/core/inference/session.py)). The default `24.0` GiB matches the established 24 GiB ceiling. Lowering this value tightens cache admission for smaller VRAM budgets; non-positive or non-finite values fail closed at config load.
+
 ### `cfg_mode`
 
 - **Type:** str
@@ -3742,6 +3750,22 @@ partial coverage, busy streams and changed cache generations retain normal
 storage reads. Monitor `cache_d2h_return_ops` and `cache_d2h_return_bytes`
 when present. The displaced reload counter includes returns from either
 source. No copy is scheduled solely because a layer is ending.
+
+### `layerwise_device_reuse_calibrate`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** requires positive `layerwise_packed_reuse_mib`
+
+Opt-in online calibration for layerwise packed-weight device reuse in MAGI-2 Preview ([`layerwise_adapter.py`](mirai/core/models/magi2_preview/layerwise_adapter.py)). When enabled alongside `layerwise_packed_reuse_mib > 0`, the runtime uses observed layerwise reuse demand to size device retention conservatively within the configured MiB cap without altering tensor values or default behavior when `false`.
+
+### `layerwise_chunked_layer_union_experts`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** non-negative integer; positive values require `grad_accum_schedule="layerwise"`
+
+Caps the number of experts prefetched per union chunk in layerwise MAGI-2 Preview execution ([`layerwise_adapter.py`](mirai/core/models/magi2_preview/layerwise_adapter.py)). `0` preserves unchunked union prefetching. Positive values partition large per-layer expert unions into bounded chunks to limit peak staging and VRAM spikes while preserving exact forward/backward math.
 
 ### `layerwise_packed_reuse_mib`
 
@@ -7666,6 +7690,28 @@ Experimental direct-transport read mode that submits aligned destination buffers
 
 With `direct_io` and no active host cache, contiguous aligned CUDA requests can read directly into the bounded pinned staging ring. The reader fences each slot before reuse and reports these bytes as `direct_pinned_bytes`. Requests that cannot use a pinned slot retain the ordinary direct transport path.
 
+### `packed_stream_io_uring_flags`
+
+- **Type:** list[str]
+- **Default:** `[]`
+- **Allowed / range:** subset of `iopoll`, `single_issuer`, `coop_taskrun` (also accepts a comma-separated string normalized to lowercase)
+
+Opt-in Linux `io_uring` setup optimization flags forwarded to [`packed_stream_io.py`](mirai/core/models/compressed_weights/packed/packed_stream_io.py) and [`packed_io_uring.c`](mirai/core/models/compressed_weights/packed/packed_io_uring.c). When empty (`[]`), the ring initializes with default flags. Unsupported kernel flags fall back cleanly during ring setup without altering read semantics; unrecognized flag names fail closed at config load.
+
+### `packed_stream_write_combined_staging`
+
+- **Type:** bool
+- **Default:** `false`
+
+Opt-in CUDA write-combined host memory allocation for the bounded H2D pinned staging pool used by packed expert streaming ([`packed_stream.py`](mirai/core/models/compressed_weights/packed/packed_stream.py), [`tensor_residency.py`](mirai/core/training/residency/tensor_residency.py)). Applies only to write-only upload staging buffers; CPU-readable caches and D2H buffers retain standard host allocations. `false` preserves standard pinned staging.
+
+### `packed_stream_cuda_batch_copy`
+
+- **Type:** bool
+- **Default:** `false`
+
+Opt-in batched H2D submission via CUDA `cuMemcpyBatchAsync` when available on the driver for independent non-overlapping chunks in packed-stream pinned staging ([`packed_stream.py`](mirai/core/models/compressed_weights/packed/packed_stream.py), [`tensor_residency.py`](mirai/core/training/residency/tensor_residency.py)). Falls back to ordinary per-chunk asynchronous copies when driver support is absent, on captured streams, or for single-chunk/overlapping transfers. `false` preserves standard copy dispatch.
+
 ### `packed_stream_cache_eviction`
 
 - **Type:** str
@@ -8705,6 +8751,28 @@ An allocation failure is reported to the staging pool caller.
 `routed_experts` transfers the current block's provider-defined expert region while attention runs. Attention, shared experts, and dense blocks stay resident. It requires provider support and async CUDA block swapping with RAM backing.
 
 `split_block` extends intra-block splitting to two phases so swapped blocks offload both attention/prelude and routed experts: each swapped block stages its lightweight attention/prelude sub-unit first, starts asynchronous H2D transfer of its routed experts while attention executes, prefetches the next block's prelude while experts compute, and offloads both sub-units after completion. It requires provider support and async CUDA block swapping with RAM backing.
+
+### `block_swap_adaptive_budget`
+
+- **Type:** bool
+- **Default:** `false`
+
+Opt-in runtime replanning for block swapping ([`block_swap.py`](mirai/core/training/residency/block_swap.py), [`residency_plan.py`](mirai/core/training/residency/residency_plan.py)). When `true`, `BlockSwapManager` adjusts the swapped block count at step boundaries based on observed free VRAM headroom while preserving deterministic ownership transitions and model math. `false` preserves the fixed initial `blocks_to_swap` plan.
+
+### `block_swap_adaptive_target_free_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** non-negative finite float (GiB); positive values require `block_swap_adaptive_budget=true`
+
+Target free VRAM headroom in GiB used by adaptive block-swap replanning when `block_swap_adaptive_budget=true` ([`block_swap.py`](mirai/core/training/residency/block_swap.py)). Setting a positive value without enabling `block_swap_adaptive_budget` fails closed at config load.
+
+### `residency_exclusive_vram_ram`
+
+- **Type:** bool
+- **Default:** `false`
+
+Opt-in exclusive VRAM/RAM residency invariant for block residency planning and layerwise execution ([`residency_plan.py`](mirai/core/training/residency/residency_plan.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py), [`layerwise_adapter.py`](mirai/core/models/magi2_preview/layerwise_adapter.py)). When `true`, blocks resident in VRAM are excluded from duplicate host RAM cache residency so VRAM and RAM hold disjoint block sets, reducing host memory footprint without changing model outputs or gradients. `false` preserves the existing residency behavior.
 
 ---
 

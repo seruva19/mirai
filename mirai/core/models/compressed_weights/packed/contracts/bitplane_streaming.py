@@ -592,4 +592,113 @@ def test_bitplane_storage_and_cold_read_include_fp32_codebooks(size):
         cold = spec["cold_read_bytes_per_weight"][str(depth)]
         assert cold == depth / 8 + 4 * (1 << depth) / size
         payload = read_prefix(fields, spec, 0, depth)
+        assert payload.validated is True
         assert cold * size == sum(p.numel() for p in payload.planes) + 4 * payload.codebook.numel()
+
+
+def test_load_time_validation_marks_slice_and_skips_redundant_triton_sync(monkeypatch):
+    import hashlib
+
+    def _sha256_tensor(t: torch.Tensor) -> str:
+        return hashlib.sha256(t.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+
+    # 3 rows * 5 columns = 15 bits -> 2 packed bytes with 1 unused MSB padding bit (0x80).
+    spec, tensors = pack_prefix_weights(torch.randn(1, 3, 5), group_size=5, prefix="w", iterations=2)
+    geometry = PrefixGeometry(experts=1, rows=3, columns=5, group_size=5)
+
+    # Corrupt unused padding bit AND re-sign SHA-256 to prove load-time padding check rejects it.
+    bad_tensors = copy.deepcopy(tensors)
+    plane_name = spec["names"]["planes"][2]
+    bad_tensors[plane_name][0, -1] |= 0x80
+    bad_spec = copy.deepcopy(spec)
+    bad_spec["sha256"]["planes"][2][0] = _sha256_tensor(bad_tensors[plane_name][0])
+    with pytest.raises(ValueError, match="padding"):
+        read_prefix(bad_tensors, bad_spec, 0, 3)
+
+    # Corrupt codebook with NaN AND re-sign SHA-256 to prove load-time finite check rejects it.
+    nan_tensors = copy.deepcopy(tensors)
+    book_name = spec["names"]["books"][2]
+    nan_tensors[book_name][0, 0, 0] = float("nan")
+    nan_spec = copy.deepcopy(spec)
+    nan_spec["sha256"]["books"][2][0] = _sha256_tensor(nan_tensors[book_name][0])
+    with pytest.raises(ValueError, match="finite"):
+        read_prefix(nan_tensors, nan_spec, 0, 3)
+
+    # Valid read marks PrefixSlice.validated = True.
+    validated_slice = read_prefix(tensors, spec, 0, 3)
+    assert validated_slice.validated is True
+
+    # Verify bitplane_cuda_triton.linear skips _validate_payload_values for validated=True slices,
+    # and enforces it for validated=False slices.
+    calls = {"validate": 0}
+    orig_validate = bitplane_cuda_triton._validate_payload_values
+
+    def spy_validate(payload):
+        calls["validate"] += 1
+        return orig_validate(payload)
+
+    monkeypatch.setattr(bitplane_cuda_triton, "_validate_payload_values", spy_validate)
+    monkeypatch.setattr(bitplane_cuda_triton, "_validate_payload_layout", lambda payload, device: None)
+    monkeypatch.setattr(bitplane_cuda_triton, "supports", lambda **kwargs: True)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda:0")
+
+    fake_cuda_input = torch.ones(1, 5, dtype=torch.float32).as_subclass(_FakeCudaTensor)
+    bad_plane = bad_tensors[plane_name][0]
+    unvalidated_corrupt = PrefixSlice(
+        geometry, 3, (*validated_slice.planes[:2], bad_plane), validated_slice.codebook
+    )
+    assert unvalidated_corrupt.validated is False
+    with torch.no_grad():
+        with pytest.raises(ValueError, match="padding"):
+            bitplane_cuda_triton.linear(fake_cuda_input, unvalidated_corrupt)
+        assert calls["validate"] == 1
+        try:
+            bitplane_cuda_triton.linear(fake_cuda_input, validated_slice)
+        except Exception:
+            pass
+    assert calls["validate"] == 1
+    # In-place mutation of a validated slice's tensor must invalidate the fast path.
+    mutated_slice = read_prefix(tensors, spec, 0, 3)
+    assert mutated_slice.validated is True
+    mutated_slice.codebook.fill_(float("nan"))
+    assert mutated_slice.validated is False
+    with torch.no_grad(), pytest.raises(ValueError, match="finite"):
+        bitplane_cuda_triton.linear(fake_cuda_input, mutated_slice)
+    assert calls["validate"] == 2
+
+
+def test_grouped_fp4_validate_group_ends_rejects_invalid_descriptors():
+    pytest.importorskip("triton")
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import _validate_group_ends
+
+    _validate_group_ends(torch.tensor([2, 5, 5], dtype=torch.int32), rows=5, max_group_rows=3)
+    with pytest.raises(ValueError, match="max_group_rows"):
+        _validate_group_ends(torch.tensor([4, 5], dtype=torch.int32), rows=5, max_group_rows=3)
+    with pytest.raises(ValueError, match="ordered"):
+        _validate_group_ends(torch.tensor([4, 2, 5], dtype=torch.int32), rows=5, max_group_rows=5)
+    with pytest.raises(ValueError, match="cover all rows"):
+        _validate_group_ends(torch.tensor([2, 4], dtype=torch.int32), rows=5, max_group_rows=5)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_paged_bitplane_schema_rejects_nonzero_prefetch_depth(depth):
+    from mirai.config.schema import ConfigError
+
+    with pytest.raises(ConfigError):
+        TrainingConfig.from_dict({
+            "model": {"params": {"expert_weight_compression": "paged_bitplane"}},
+            "memory": {
+                "packed_bitplane_streaming": True,
+                "packed_state_preload": "off",
+                "packed_stream_backend": "staged",
+                "packed_stream_prefetch_depth": depth,
+                "frozen_weight_packed_state_path": "experts.safetensors",
+                "frozen_weight_quantization": "int8",
+                "frozen_weight_quantization_strategy": "compressed_weights",
+                "expert_weight_access": "active_dequant",
+            },
+        })
