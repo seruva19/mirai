@@ -227,6 +227,9 @@ class LowRankWeight(nn.Module):
         self.lora_b = nn.Parameter(torch.zeros(self.rows, self.rank))
         nn.init.kaiming_uniform_(self.lora_a, a=5**0.5)
 
+    def resolve_lora_scale(self) -> tuple[float, float]:
+        return float(self.scale), float(self.runtime_scale)
+
     def forward(self, base: torch.Tensor) -> torch.Tensor:
         if base.numel() == 0:
             raise RuntimeError("Packed MAGI-2 adapters use activation-space execution.")
@@ -837,6 +840,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._last_vae_decode_chunk_size = 0
         self._inference_device = "cpu"
         self._audio_noise_generator = self._build_audio_noise_generator(seed)
+        self._maskdit_mask_ratio: float = 0.0
+        self._maskdit_unmasked_tail_fraction: float = 0.15
+        self._maskdit_progress: float | None = None
+        self._maskdit_generator: torch.Generator = torch.Generator()
+        self._maskdit_generator.manual_seed(int(0 if seed is None else seed) + 7919)
+        self._last_token_mask_plan: Any | None = None
         self._refiner_generator_state: torch.Tensor | None = None
         self._refiner_context_pair: tuple[torch.Tensor, torch.Tensor] | None = None
         # Refiner state stays absent until a refinement request is validated.
@@ -3024,10 +3033,187 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError(f"Layer-wise MAGI-2 does not support training policy {policy.name!r}.")
         return Magi2LayerwiseAdapter(self, trainer)
 
+    def configure_maskdit(
+        self,
+        *,
+        mask_ratio: float,
+        unmasked_tail_fraction: float = 0.15,
+        seed: int | None = None,
+    ) -> None:
+        from mirai.core.training.masking import validate_maskdit_params
+
+        ratio, tail = validate_maskdit_params(
+            mask_ratio=mask_ratio,
+            unmasked_tail_fraction=unmasked_tail_fraction,
+        )
+        self._maskdit_mask_ratio = ratio
+        self._maskdit_unmasked_tail_fraction = tail
+        if seed is not None:
+            self._maskdit_generator = torch.Generator()
+            self._maskdit_generator.manual_seed(int(seed) + 7919)
+
+    def set_maskdit_progress(self, progress: float | None) -> None:
+        self._maskdit_progress = None if progress is None else max(0.0, min(1.0, float(progress)))
+
+    def get_maskdit_rng_state(self) -> torch.Tensor | None:
+        gen = getattr(self, "_maskdit_generator", None)
+        return gen.get_state() if gen is not None else None
+
+    def set_maskdit_rng_state(self, state: torch.Tensor | None) -> None:
+        gen = getattr(self, "_maskdit_generator", None)
+        if gen is not None and state is not None:
+            gen.set_state(state)
+
+    def compute_token_masked_per_sample_loss(
+        self,
+        *,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        inputs: Any,
+        loss_fn: Any,
+    ) -> torch.Tensor | None:
+        plan = getattr(self, "_last_token_mask_plan", None)
+        if plan is None or not plan.active:
+            return None
+        return plan.compute_masked_per_sample_loss(
+            prediction=prediction,
+            target=target,
+            loss_fn=loss_fn,
+            base_loss_mask=getattr(inputs, "loss_mask", None),
+        )
+
+    @staticmethod
+    def _apply_token_masking_to_packed(
+        *,
+        packed: tuple[Any, ...],
+        simple_packed: Any,
+        pad_size: int,
+        plan: Any,
+        data_proxy: Any,
+    ) -> tuple[tuple[Any, ...], list[int], int]:
+        import torch.nn.functional as F
+
+        token_sequence, coords_mapping, modality_mapping, varlen_handler, time_token_sequence = packed
+        if pad_size > 0:
+            token_sequence = token_sequence[:-pad_size]
+            coords_mapping = coords_mapping[:-pad_size]
+            modality_mapping = modality_mapping[:-pad_size]
+            time_token_sequence = time_token_sequence[:-pad_size]
+
+        device = token_sequence.device
+        keep_parts: list[torch.Tensor] = []
+        new_lens: list[int] = []
+        offset = 0
+        for idx, item in enumerate(simple_packed.items):
+            n_video = int(item.video_token_num)
+            total_len = int(item.total_token_num)
+            keep_video = plan.keep_indices[idx].to(device=device, dtype=torch.long) + offset
+            cond_start = offset + n_video
+            cond_end = offset + total_len
+            if cond_end > cond_start:
+                cond_idx = torch.arange(cond_start, cond_end, device=device, dtype=torch.long)
+                item_keep = torch.cat((keep_video, cond_idx), dim=0)
+            else:
+                item_keep = keep_video
+            keep_parts.append(item_keep)
+            new_lens.append(int(item_keep.numel()))
+            offset = cond_end
+
+        all_keep = torch.cat(keep_parts, dim=0)
+        masked_tokens = token_sequence.index_select(0, all_keep)
+        masked_coords = coords_mapping.index_select(0, all_keep)
+        masked_modality = modality_mapping.index_select(0, all_keep)
+        masked_time = time_token_sequence.index_select(0, all_keep)
+
+        lens_tensor = torch.tensor(new_lens, dtype=torch.int32, device=device)
+        cu_seqlens = F.pad(torch.cumsum(lens_tensor, dim=0, dtype=torch.int32), (1, 0))
+        max_seqlen = max(new_lens)
+        varlen_cls = type(varlen_handler)
+        masked_varlen = varlen_cls(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+        )
+        pad_helper = getattr(data_proxy, "_pad_for_ep_cp", None)
+        if callable(pad_helper):
+            (
+                masked_tokens,
+                masked_coords,
+                masked_modality,
+                masked_time,
+                masked_varlen,
+                new_pad_size,
+            ) = pad_helper(
+                masked_tokens,
+                masked_coords,
+                masked_modality,
+                masked_time,
+                masked_varlen,
+            )
+        else:
+            new_pad_size = 0
+        return (
+            (masked_tokens, masked_coords, masked_modality, masked_varlen, masked_time),
+            new_lens,
+            int(new_pad_size),
+        )
+
+    @staticmethod
+    def _depack_masked_output(
+        *,
+        prediction: torch.Tensor,
+        simple_packed: Any,
+        new_lens: list[int],
+        pad_size: int,
+        plan: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if pad_size > 0:
+            prediction = prediction[:-pad_size]
+        kept_videos: list[torch.Tensor] = []
+        audios: list[torch.Tensor] = []
+        kept_count = int(plan.num_kept_tokens)
+        for item, token_slice in zip(simple_packed.items, torch.split(prediction, new_lens, dim=0)):
+            kept_videos.append(token_slice[:kept_count, : int(item.video_channel)])
+            audio = torch.zeros(
+                int(item.origin_audio_feat_len),
+                int(item.audio_channel),
+                device=prediction.device,
+                dtype=prediction.dtype,
+            )
+            audio_len = int(item.audio_feat_len)
+            if audio_len > 0:
+                audio[:audio_len] = token_slice[
+                    kept_count : kept_count + audio_len,
+                    : int(item.audio_channel),
+                ]
+            audios.append(audio)
+        scattered = plan.scatter_tokens(torch.stack(kept_videos, dim=0), fill_value=0.0)
+        videos: list[torch.Tensor] = []
+        for idx, item in enumerate(simple_packed.items):
+            pt = int(item.t_patch_size)
+            ph = int(item.patch_size)
+            pw = int(item.patch_size)
+            gt = int(item.t) // pt
+            gh = int(item.h) // ph
+            gw = int(item.w) // pw
+            c_out = int(item.video_channel) // (pt * ph * pw)
+            video = (
+                scattered[idx]
+                .reshape(gt, gh, gw, pt, ph, pw, c_out)
+                .permute(6, 0, 3, 1, 4, 2, 5)
+                .reshape(c_out, gt * pt, gh * ph, gw * pw)
+                .contiguous()
+            )
+            videos.append(video)
+        return torch.stack(videos, dim=0), torch.stack(audios, dim=0)
+
     def forward(self, noisy_latents: Any, timesteps: Any, text_embeds: Any, **kwargs: Any) -> Any:
         if getattr(self, "_sampler_graph_mode", "off") != "off":
             raise ValueError("MAGI sampler graph requires the native batched preview sampler.")
+        loss_mask_input = kwargs.pop("loss_mask", None)
         _ = kwargs
+        self._last_token_mask_plan = None
         from mirai.vendors.magi2_preview.pipeline.preview_data_proxy import ModelInput
         latents = torch.as_tensor(noisy_latents).float()
         if latents.ndim != 5 or latents.shape[1] != 48:
@@ -3067,6 +3253,69 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             ),
         )
         packed = self.data_proxy.process_input(model_input)
+        active_mask_plan = None
+        masked_new_lens: list[int] | None = None
+        masked_pad_size = 0
+        mask_ratio_cfg = float(getattr(self, "_maskdit_mask_ratio", 0.0))
+        if mask_ratio_cfg > 0.0 and bool(self.transformer.training):
+            from mirai.core.training.masking import (
+                build_token_mask_plan,
+                derive_patch_masks_from_latent_loss_mask,
+                effective_maskdit_mask_ratio,
+            )
+
+            eff_ratio = effective_maskdit_mask_ratio(
+                mask_ratio_cfg,
+                progress=getattr(self, "_maskdit_progress", None),
+                unmasked_tail_fraction=float(getattr(self, "_maskdit_unmasked_tail_fraction", 0.15)),
+            )
+            if eff_ratio > 0.0:
+                simple_packed = self.data_proxy.get_saved_data("simple_packed_data")
+                orig_pad_size = int(self.data_proxy.get_saved_data("pad_size"))
+                first_item = simple_packed.items[0]
+                pt = int(first_item.t_patch_size)
+                ph = int(first_item.patch_size)
+                pw = int(first_item.patch_size)
+                grid_shape = (
+                    int(first_item.t) // pt,
+                    int(first_item.h) // ph,
+                    int(first_item.w) // pw,
+                )
+                protected_mask = None
+                supervised_mask = None
+                if isinstance(loss_mask_input, torch.Tensor) and loss_mask_input.ndim == 5:
+                    protected_mask, supervised_mask = derive_patch_masks_from_latent_loss_mask(
+                        loss_mask_input,
+                        grid_shape=grid_shape,
+                        patch_size=(pt, ph, pw),
+                    )
+                cond_counts = {
+                    "audio": sum(int(it.audio_feat_len) for it in simple_packed.items),
+                    "text": sum(int(it.txt_feat_len) for it in simple_packed.items),
+                }
+                gen = getattr(self, "_maskdit_generator", None)
+                active_mask_plan = build_token_mask_plan(
+                    batch_size=batch,
+                    grid_shape=grid_shape,
+                    patch_size=(pt, ph, pw),
+                    mask_ratio=eff_ratio,
+                    protected_token_mask=protected_mask,
+                    supervised_token_mask=supervised_mask,
+                    conditioning_token_counts=cond_counts,
+                    generator=gen,
+                    device=latents.device,
+                )
+                if active_mask_plan.active:
+                    packed, masked_new_lens, masked_pad_size = self._apply_token_masking_to_packed(
+                        packed=packed,
+                        simple_packed=simple_packed,
+                        pad_size=orig_pad_size,
+                        plan=active_mask_plan,
+                        data_proxy=self.data_proxy,
+                    )
+                    self._last_token_mask_plan = active_mask_plan
+                else:
+                    active_mask_plan = None
         runtime = getattr(self, "_training_prefetch_runtime", None)
         timestep_bin = None
         prefetch_active = (
@@ -3087,7 +3336,17 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         finally:
             if step_started:
                 runtime.finish_step(timestep_bin)
-        video, audio_prediction = self.data_proxy.process_output(prediction)
+        if active_mask_plan is not None and masked_new_lens is not None:
+            simple_packed = self.data_proxy.get_saved_data("simple_packed_data")
+            video, audio_prediction = self._depack_masked_output(
+                prediction=prediction,
+                simple_packed=simple_packed,
+                new_lens=masked_new_lens,
+                pad_size=masked_pad_size,
+                plan=active_mask_plan,
+            )
+        else:
+            video, audio_prediction = self.data_proxy.process_output(prediction)
         self._last_audio_prediction = audio_prediction
         self._collect_routing_diagnostics()
         return video
@@ -3956,6 +4215,10 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             str(cfg.adapter.type).strip().lower() == "lora"
             and str(cfg.adapter.target_preset).strip().lower() == "attn_router_routed_experts"
         )
+
+    def supports_token_masking(self, cfg: Any = None) -> bool:
+        _ = cfg
+        return True
 
     def build_esft_calibration_targets(self, pipeline: Any) -> dict[str, Any]:
         from mirai.core.moe.calibration.esft import ESFTCalibrationTarget

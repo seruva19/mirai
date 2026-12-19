@@ -2173,3 +2173,413 @@ def test_layerwise_phase_separated_packed_traffic_accounting(tmp_path) -> None:
     assert phase_diag["reconstruct"]["storage_bytes"] == metrics.packed_storage_bytes_reconstruct
     assert phase_diag["replay"]["storage_bytes"] == metrics.packed_storage_bytes_replay
     assert phase_diag["backward"]["storage_bytes"] == metrics.packed_storage_bytes_backward
+
+
+@pytest.mark.parametrize("codec", ["int4_block128", "int4_block128_outlier"])
+def test_int4_block128_boundary_codec_exact_bytes_sqnr_shapes_and_fail_closed(codec: str) -> None:
+    from mirai.config.schema import ConfigError, TrainingConfig
+    from mirai.core.training.residency.activation_compression import (
+        decode_int4_block128,
+        encode_int4_block128,
+        fwht_block128,
+    )
+    from mirai.core.training.runtime.layerwise_microbatch import estimate_boundary_codec_bytes
+
+    outlier = codec.endswith("_outlier")
+    # 1. Orthonormal FWHT-128 self-inverse check.
+    torch.manual_seed(2026)
+    probe = torch.randn(17, 128, dtype=torch.float32)
+    roundtrip_fwht = fwht_block128(fwht_block128(probe))
+    torch.testing.assert_close(roundtrip_fwht, probe, rtol=1e-4, atol=1e-5)
+
+    # 2. Realistic multi-dimensional hidden states (mHC=4, non-contiguous, odd sizes, zero blocks).
+    mhc4 = torch.randn(2, 4, 17, 32, dtype=torch.bfloat16)
+    if outlier:
+        mhc4[0, 1, 3, 5] = 42.0
+        mhc4[1, 3, 11, 29] = -37.5
+    mhc4_noncontig = mhc4.transpose(1, 2)
+    assert not mhc4_noncontig.is_contiguous()
+
+    expected_bytes = ((mhc4_noncontig.numel() + 127) // 128) * (76 if outlier else 68)
+    assert estimate_boundary_codec_bytes(mhc4_noncontig.numel(), codec) == expected_bytes
+
+    store = LayerwiseBoundaryStore(num_layers=2, window=1, codec=codec, budget_gib=1.0)
+    assert store.estimate_host_bytes_per_boundary(mhc4_noncontig) == expected_bytes
+    store.save(0, 0, mhc4_noncontig)
+    assert store.current_host_bytes == expected_bytes
+    restored = store.pop(0, 0)
+    assert store.current_host_bytes == 0
+    assert restored.shape == mhc4_noncontig.shape
+    assert restored.dtype == mhc4_noncontig.dtype
+    assert restored.device == mhc4_noncontig.device
+    assert torch.isfinite(restored).all()
+
+    # SQNR >= 18 dB on Gaussian + outlier activations.
+    ref = mhc4_noncontig.float()
+    err = ref - restored.float()
+    sqnr_db = 10.0 * math.log10(float(ref.square().sum()) / max(float(err.square().sum()), 1e-12))
+    assert sqnr_db >= 18.0, f"{codec} SQNR too low: {sqnr_db:.2f} dB"
+
+    # Zero blocks, odd length, empty tensor.
+    for sample in (
+        torch.zeros(513, dtype=torch.bfloat16),
+        torch.randn(1, dtype=torch.bfloat16),
+        torch.empty((0, 4, 8), dtype=torch.bfloat16),
+    ):
+        packed, meta = encode_int4_block128(sample, outlier=outlier)
+        rec = decode_int4_block128(packed, meta, tuple(sample.shape), sample.dtype, sample.device, outlier=outlier)
+        assert rec.shape == sample.shape and rec.dtype == sample.dtype
+        assert packed.numel() * packed.element_size() + meta.numel() * meta.element_size() == estimate_boundary_codec_bytes(sample.numel(), codec)
+        if sample.numel() > 0 and bool((sample == 0).all()):
+            assert torch.equal(rec, sample)
+
+    # 3. Fail-closed on NaN and +/-Inf.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad = torch.zeros(130, dtype=torch.float32)
+        bad[17] = bad_val
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            encode_int4_block128(bad, outlier=outlier)
+
+    # 4. End-to-end layerwise replay parity, new autograd leaf, and byte savings vs int8/bf16.
+    first, second = make_model_pair()
+    bf16_model, int8_model = make_model_pair()
+    batches = make_batches(4)
+    _, (_, nonfinite1, metrics1) = run_layerwise(first, batches, window=4, codec=codec)
+    _, (_, nonfinite2, metrics2) = run_layerwise(second, batches, window=4, codec=codec)
+    _, (_, _, bf16_metrics) = run_layerwise(bf16_model, batches, window=4, codec="bf16")
+    _, (_, _, int8_metrics) = run_layerwise(int8_model, batches, window=4, codec="int8_block256")
+    assert not nonfinite1 and not nonfinite2
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in first.trainable_parameters())
+    assert_parameter_gradients_equal(first, second)
+    assert 0 < metrics1.peak_boundary_host_bytes < int8_metrics.peak_boundary_host_bytes < bf16_metrics.peak_boundary_host_bytes
+
+    # 5. Config acceptance + disabled default + fail-closed sparse-checkpoint barriers.
+    cfg_default = TrainingConfig.from_dict({})
+    assert cfg_default.training.layerwise_boundary_codec == "bf16"
+    cfg_enabled = TrainingConfig.from_dict({
+        "training": {"grad_accum_schedule": "layerwise", "layerwise_boundary_codec": codec.upper()},
+    })
+    assert cfg_enabled.training.layerwise_boundary_codec == codec
+    with pytest.raises(ConfigError, match="layerwise_checkpoint_interval"):
+        TrainingConfig.from_dict({
+            "training": {
+                "grad_accum_schedule": "layerwise",
+                "layerwise_boundary_codec": codec,
+                "layerwise_checkpoint_interval": 2,
+            },
+        })
+    with pytest.raises(ValueError, match="Sparse checkpoints require the bf16 boundary codec"):
+        LayerwiseMicrobatchConfig(boundary_codec=codec, checkpoint_interval=2).resolve_window(4)
+
+
+def test_dp_max_segment_length_counterexample_enforced_in_both_planners() -> None:
+    from mirai.core.training.runtime.layerwise_microbatch import (
+        plan_replay_anchors,
+        plan_tiered_checkpoints,
+    )
+
+    # Counterexample: 8 layers, 2 anchors (interval=4), expensive layer 0.
+    costs = [100.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    unconstrained = plan_replay_anchors(costs, count=2)
+    # Without cap, DP puts anchor 0 on [0..1) and anchor 1 on [1..8) (length 7 > 4).
+    assert unconstrained == (0, 1, 1, 1, 1, 1, 1, 1)
+
+    constrained = plan_replay_anchors(costs, count=2, max_segment_length=4)
+    assert constrained == (0, 0, 0, 0, 4, 4, 4, 4)
+    for anchor in set(constrained):
+        assert constrained.count(anchor) <= 4
+
+    tiered_uncapped, _ = plan_tiered_checkpoints(costs, host_slots=2, device_slots=0, offload_ms=1.0, reload_ms=0.5)
+    assert max(tiered_uncapped.count(a) for a in set(tiered_uncapped)) > 4
+
+    tiered_capped, resident = plan_tiered_checkpoints(
+        costs, host_slots=2, device_slots=0, offload_ms=1.0, reload_ms=0.5, max_segment_length=4
+    )
+    assert tiered_capped == (0, 0, 0, 0, 4, 4, 4, 4)
+    assert resident == frozenset()
+
+    # With device slots + host slots, still respects max_segment_length=4.
+    tiered_mixed, resident_mixed = plan_tiered_checkpoints(
+        costs, host_slots=1, device_slots=1, offload_ms=1.0, reload_ms=0.5, max_segment_length=4
+    )
+    assert max(tiered_mixed.count(a) for a in set(tiered_mixed)) <= 4
+    assert len(resident_mixed) == 1
+
+    # Infeasible max_segment_length fails closed.
+    with pytest.raises(ValueError, match="max_segment_length"):
+        plan_replay_anchors(costs, count=1, max_segment_length=4)
+    with pytest.raises(ValueError, match="max_segment_length"):
+        plan_tiered_checkpoints(costs, host_slots=1, device_slots=0, offload_ms=1.0, reload_ms=0.5, max_segment_length=4)
+
+
+def test_async_compressed_boundary_reload_pageable_exception_and_post_restore_release() -> None:
+    from mirai.config.schema import ConfigError, TrainingConfig
+
+    sample = torch.randn(2, 4, 16, 16, dtype=torch.bfloat16)
+    store = LayerwiseBoundaryStore(
+        num_layers=2,
+        window=1,
+        codec="int4_block128",
+        budget_gib=1.0,
+        pinned_boundary_layers=0,  # pageable path
+        async_compress=True,
+        unified_boundary_budget=True,
+    )
+    store.save(0, 0, sample)
+    assert store.async_compress_saves == 1
+    saved_bytes = store.current_host_bytes
+    assert saved_bytes > 0
+
+    # Repeated anchor reload keeps slot and bytes intact.
+    r1 = store.reload_anchor(0, 0)
+    r2 = store.reload_anchor(0, 0)
+    torch.testing.assert_close(r1, r2, rtol=0, atol=0)
+    assert store.current_host_bytes == saved_bytes
+
+    # Budget accounting must NOT drop before restore completes, and exception preserves slot/accounting.
+    observed_during_restore: list[int] = []
+    orig_take = store._take_return
+
+    def failing_take(key, entry):
+        observed_during_restore.append(store.current_host_bytes)
+        raise RuntimeError("simulated restore failure")
+
+    store._take_return = failing_take
+    with pytest.raises(RuntimeError, match="simulated restore failure"):
+        store.pop(0, 0)
+    assert observed_during_restore == [saved_bytes]
+    assert store.current_host_bytes == saved_bytes
+    assert (0, 0) in store._slots
+
+    # Successful pop releases accounting strictly after restore returns.
+    observed_during_restore.clear()
+
+    def tracking_take(key, entry):
+        observed_during_restore.append(store.current_host_bytes)
+        return orig_take(key, entry)
+
+    store._take_return = tracking_take
+    restored = store.pop(0, 0)
+    assert observed_during_restore == [saved_bytes]
+    assert store.current_host_bytes == 0
+    assert restored.shape == sample.shape
+
+    # Exception cleanup via clear().
+    store.save(0, 0, sample)
+    store.clear()
+    assert store.current_host_bytes == 0
+
+    # End-to-end async_compress + route_local_replay parity.
+    first, second = make_model_pair()
+    batches = make_batches(4)
+    res1, (_, nf1, _) = run_layerwise(first, batches, window=4, codec="int4_block128")
+    res2, nf2, _ = execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(second),
+        grad_accum=4,
+        build_batch=batches.__getitem__,
+        params=second.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(
+            window=4,
+            boundary_codec="int4_block128",
+            boundary_async_compress=True,
+            route_local_replay=True,
+        ),
+    )
+    assert not nf1 and not nf2
+    assert res2["diagnostics"]["layerwise_async_compress_saves"] > 0
+    assert_parameter_gradients_equal(first, second)
+
+    # Default-off and config validation.
+    default_cfg = TrainingConfig.from_dict({})
+    assert default_cfg.training.layerwise_boundary_async_compress is False
+    assert default_cfg.training.layerwise_traffic_aware_checkpointing is False
+    assert default_cfg.memory.residency_unified_boundary_budget is False
+    with pytest.raises(ConfigError, match="layerwise_boundary_async_compress"):
+        TrainingConfig.from_dict({"training": {"layerwise_boundary_async_compress": True}})
+    with pytest.raises(ConfigError, match="layerwise_traffic_aware_checkpointing"):
+        TrainingConfig.from_dict({"training": {"layerwise_traffic_aware_checkpointing": True}})
+
+
+def test_unified_budget_counterexample_all_codecs_and_traffic_aware_checkpointing() -> None:
+    from mirai.core.training.residency.residency_plan import EvictionChurnTracker
+    from mirai.core.training.runtime.layerwise_microbatch import plan_joint_host_ram_budget
+
+    # Counterexample: 100 B budget cannot fit a 128 B boundary -> fail closed before allocation.
+    with pytest.raises(ValueError, match="mandatory first layer boundary anchor"):
+        plan_joint_host_ram_budget(
+            total_host_ram_budget_bytes=100,
+            num_layers=4,
+            window=1,
+            boundary_bytes_bf16=128,
+            weight_working_set_bytes=0,
+            require_first_anchor=True,
+        )
+
+    store = LayerwiseBoundaryStore(
+        num_layers=4,
+        window=1,
+        codec="bf16",
+        budget_gib=0.0,
+        joint_host_ram_budget_bytes=100,
+        unified_boundary_budget=True,
+    )
+    with pytest.raises(ValueError, match="mandatory first layer boundary anchor"):
+        store.check_budget(torch.zeros(64, dtype=torch.bfloat16))
+
+    # All-codec planner picks int4_block128 when RAM is tight for bf16/int8, enforcing retained >= 1 and DMA overhead.
+    gib = 1024 ** 3
+    plan = plan_joint_host_ram_budget(
+        total_host_ram_budget_bytes=20 * gib,
+        num_layers=16,
+        window=4,
+        boundary_bytes_bf16=256 * (1024 ** 2),
+        weight_working_set_bytes=16 * gib,
+        allowed_codecs=("bf16", "int8_block256", "fp8_block256", "int4_block128", "int4_block128_outlier"),
+        require_first_anchor=True,
+        include_dma_double_buffer=True,
+    )
+    assert plan.boundary_codec in {"int4_block128", "int4_block128_outlier"}
+    assert plan.retained_host_layers >= 1
+    assert plan.boundary_host_bytes + plan.weight_cache_bytes <= 20 * gib
+
+    # Traffic-aware checkpointing shifts anchors using per-layer eviction churn.
+    tracker = EvictionChurnTracker()
+    for i in range(3):
+        tracker.record_eviction((0, i), 16 << 20, layer_idx=0)
+        tracker.record_admission((0, i), 16 << 20, layer_idx=0)
+    model = SyntheticLayerwiseModel()
+    batches = make_batches(2)
+    result, nonfinite, _ = execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(model),
+        grad_accum=2,
+        build_batch=batches.__getitem__,
+        params=model.trainable_parameters(),
+        config=LayerwiseMicrobatchConfig(
+            window=2,
+            checkpoint_interval=2,
+            traffic_aware_checkpointing=True,
+            unified_boundary_budget=True,
+        ),
+        churn_tracker=tracker,
+    )
+    assert not nonfinite
+    assert result["diagnostics"]["layerwise_traffic_penalties"][0] > 0.0
+
+
+def test_int4_codec_unified_dma_and_churn_contracts(tmp_path) -> None:
+    from mirai.config.schema import ConfigError, TrainingConfig
+    from mirai.core.training.residency.activation_compression import (
+        decode_int4_block128,
+        encode_int4_block128,
+    )
+    from mirai.core.training.residency.residency_plan import EvictionChurnTracker
+    from mirai.core.training.runtime.layerwise_microbatch import plan_joint_host_ram_budget
+
+    # FWHT codec stays FP32 under bf16 autocast and fails closed on 1e38 overflow.
+    x = torch.randn(2, 128, dtype=torch.bfloat16)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        packed, meta = encode_int4_block128(x, outlier=True)
+        restored = decode_int4_block128(packed, meta, tuple(x.shape), x.dtype, x.device, outlier=True)
+    cos = torch.nn.functional.cosine_similarity(x.float().reshape(1, -1), restored.float().reshape(1, -1)).item()
+    assert cos > 0.99
+    huge = torch.full((1, 128), 1e38, dtype=torch.float32)
+    with pytest.raises(ValueError, match="overflowed during FWHT"):
+        encode_int4_block128(huge)
+
+    # Unified DMA reservation is deducted from weight cache budget and cleared on clear().
+    budget_updates: list[int] = []
+    store = LayerwiseBoundaryStore(
+        num_layers=2,
+        window=1,
+        codec="bf16",
+        budget_gib=0.0,
+        joint_host_ram_budget_bytes=1024,
+        async_compress=True,
+        unified_boundary_budget=True,
+        on_weight_cache_budget_change=budget_updates.append,
+    )
+    t = torch.zeros(64, dtype=torch.bfloat16)  # 128 B
+    store.check_budget(t)
+    assert store._active_dma_reservation_bytes == 256
+    assert store.available_weight_cache_bytes() == 1024 - 256
+    store.save(0, 0, t)
+    assert store.available_weight_cache_bytes() == 1024 - 256 - 128
+    assert budget_updates[-1] == 1024 - 256 - 128
+    store.clear()
+    assert store._active_dma_reservation_bytes == 0
+    assert store.available_weight_cache_bytes() == 1024
+
+    # traffic_aware_checkpointing + spill is rejected in both schema and config.
+    spill_dir = tmp_path / "spill"
+    spill_dir.mkdir()
+    with pytest.raises(ValueError, match="Boundary spill requires"):
+        LayerwiseMicrobatchConfig(
+            checkpoint_interval=1,
+            traffic_aware_checkpointing=True,
+            spill_dir=str(spill_dir),
+            spill_layers=1,
+            spill_window_mib=1,
+            spill_run_mib=1,
+        ).resolve_window(2)
+    with pytest.raises(ConfigError, match="fixed bf16 checkpoint placement"):
+        TrainingConfig.from_dict(
+            {
+                "training": {
+                    "grad_accum_schedule": "layerwise",
+                    "layerwise_checkpoint_interval": 1,
+                    "layerwise_traffic_aware_checkpointing": True,
+                    "layerwise_spill_dir": str(spill_dir),
+                    "layerwise_spill_layers": 1,
+                    "layerwise_spill_window_mib": 1,
+                    "layerwise_spill_run_mib": 1,
+                }
+            }
+        )
+
+    # Live churn tracking records real admissions/evictions during layerwise execution.
+    class _TrafficAdapter(SyntheticLayerwiseAdapter):
+        def layer_traffic_bytes(self, layer_idx: int) -> int:
+            return (layer_idx + 1) * (4 << 20)
+
+    live_tracker = EvictionChurnTracker()
+    model = SyntheticLayerwiseModel()
+    batches = make_batches(2)
+    for _ in range(2):
+        _, nf, _ = execute_layerwise_microbatches(
+            adapter=_TrafficAdapter(model),
+            grad_accum=2,
+            build_batch=batches.__getitem__,
+            params=model.trainable_parameters(),
+            config=LayerwiseMicrobatchConfig(
+                window=2,
+                checkpoint_interval=2,
+                traffic_aware_checkpointing=True,
+            ),
+            churn_tracker=live_tracker,
+        )
+        assert not nf
+    assert live_tracker.admissions > 0
+    assert live_tracker.evictions > 0
+    assert live_tracker.re_admissions > 0
+
+    # Invalid boundary_bytes_int8 override fails closed.
+    with pytest.raises(ValueError, match="boundary_bytes_int8"):
+        plan_joint_host_ram_budget(
+            total_host_ram_budget_bytes=1 << 20,
+            num_layers=4,
+            window=1,
+            boundary_bytes_bf16=1024,
+            boundary_bytes_int8=0,
+            weight_working_set_bytes=0,
+            allow_int8_codec=True,
+        )
+    with pytest.raises(ValueError, match="boundary_bytes_int8"):
+        plan_joint_host_ram_budget(
+            total_host_ram_budget_bytes=1 << 20,
+            num_layers=4,
+            window=1,
+            boundary_bytes_bf16=1024,
+            boundary_bytes_int8=-1,
+            weight_working_set_bytes=0,
+            allow_int8_codec=True,
+        )

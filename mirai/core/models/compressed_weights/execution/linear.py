@@ -69,6 +69,74 @@ if torch is not None:
             return grad_input, None
 
 
+    class _FrozenNVFP4W4A16DxLinear(torch.autograd.Function):
+        """Weight-only NVFP4 forward with fused Triton W4A16 dX backward."""
+
+        @staticmethod
+        def forward(ctx, x, owner):
+            weight = owner._materialize_weight(dtype=x.dtype, device=x.device)
+            output = F.linear(x, weight)
+            ctx.owner = owner
+            ctx.input_dtype = x.dtype
+            return output
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            owner = ctx.owner
+            features, columns = owner._microscaling_meta.shape
+            rows = grad_output.numel() // features if features else 0
+            if rows == 0:
+                return grad_output.new_empty((*grad_output.shape[:-1], columns), dtype=ctx.input_dtype), None
+            if not grad_output.is_cuda or grad_output.dtype not in {torch.float16, torch.bfloat16}:
+                raise RuntimeError("W4A16 Triton dX backward requires CUDA FP16 or BF16 grad_output.")
+            from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+            from ..quantization.grouped_fp4_triton import grouped_fp4_projection
+
+            grad_2d = grad_output.reshape(rows, features).contiguous()
+            ends = torch.tensor([rows], device=grad_output.device, dtype=torch.int32)
+            dx = grouped_fp4_projection(
+                grad_2d,
+                owner.weight_mx.unsqueeze(0).to(grad_output.device).contiguous(),
+                owner.weight_mx_scale.unsqueeze(0).to(grad_output.device).contiguous(),
+                owner.weight_mx_global.reshape(1).to(device=grad_output.device, dtype=torch.float32).contiguous(),
+                ends,
+                columns=columns,
+                max_group_rows=rows,
+                transposed_storage=False,
+                format="nvfp4",
+                persistent=True,
+            )
+            record_dx_kernel_call("w4a16_triton")
+            return dx.reshape(*grad_output.shape[:-1], columns).to(ctx.input_dtype), None
+
+
+    class _FrozenNVFP4Fp8DxLinear(torch.autograd.Function):
+        """Weight-only NVFP4 forward with SM120 FP8 dX backward (decode + N-axis requant)."""
+
+        @staticmethod
+        def forward(ctx, x, owner):
+            weight = owner._materialize_weight(dtype=x.dtype, device=x.device)
+            output = F.linear(x, weight)
+            ctx.owner = owner
+            ctx.input_dtype = x.dtype
+            return output
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            owner = ctx.owner
+            from ..quantization.sm120_fp8_dx import sm120_fp8_dx_nvfp4
+
+            dx = sm120_fp8_dx_nvfp4(
+                grad_output,
+                owner.weight_mx,
+                owner.weight_mx_scale,
+                owner.weight_mx_global,
+                owner._microscaling_meta,
+                native=True,
+            )
+            return dx.to(ctx.input_dtype), None
+
+
     class _FrozenDequantExpertLinear(torch.autograd.Function):
         """Per-expert frozen projection without retaining its dense weight."""
 
@@ -235,7 +303,7 @@ if torch is not None:
             return grad_input, None, None, None, None
 
     class _FrozenCachedFP8BatchedLinear(torch.autograd.Function):
-        """Preserve W8A8 forward and reuse frozen FP32 weights for Dgrad."""
+        """Preserve W8A8 forward and reuse frozen FP32 weights (or SM120 FP8 dX) for Dgrad."""
 
         @staticmethod
         def forward(ctx, x, owner, key, expert_indices):
@@ -253,6 +321,22 @@ if torch is not None:
             if cache is None:
                 raise RuntimeError("Microbatch cache scope ended before backward.")
             cache.validate_guard(ctx.owner, (ctx.key,), ctx.weight_guard)
+            from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
+
+            dx_backend = resolve_moe_gemm_backend("dx", device=grad_output.device)
+            if dx_backend == "sm120_fp8_dx":
+                from ..quantization.sm120_fp8_dx import sm120_fp8_dx_blockwise
+
+                codes, scales, meta = ctx.owner._blockwise_fp8_payload(
+                    ctx.key, ctx.expert_indices, device=grad_output.device
+                )
+                rows = [
+                    sm120_fp8_dx_blockwise(
+                        grad_output[index], codes[index], scales[index], meta, native=True
+                    ).to(dtype=ctx.input_dtype)
+                    for index in range(len(ctx.expert_indices))
+                ]
+                return torch.stack(rows, dim=0), None, None, None
             rows = []
             for index, expert in enumerate(ctx.expert_indices):
                 weight = ctx.owner._cached_fp8_expert(ctx.key, expert, device=grad_output.device)
@@ -839,16 +923,34 @@ class CompressedLinear(nn.Module):
         )
 
     def forward_with_lora_residual(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
         from ..quantization.blockwise_fp8 import blockwise_fp8_linear_with_residual
 
+        dx_backend = resolve_moe_gemm_backend("dx", device=x.device)
         return blockwise_fp8_linear_with_residual(
             x, self.weight_fp8, self.weight_fp8_scale, self._blockwise_fp8_meta, residual,
+            dx_backend=dx_backend,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._quant_format == "nf4":
-            from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
+        from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
 
+        dx_backend = resolve_moe_gemm_backend("dx", device=x.device)
+        if dx_backend == "w4a16_triton":
+            if self._quant_format != "nvfp4":
+                raise RuntimeError(
+                    "memory.moe_gemm_backend_dx='w4a16_triton' requires NVFP4 frozen weights."
+                )
+            if not x.is_cuda or x.dtype not in {torch.float16, torch.bfloat16}:
+                raise RuntimeError(
+                    "memory.moe_gemm_backend_dx='w4a16_triton' requires CUDA FP16 or BF16 activations."
+                )
+        elif dx_backend == "sm120_fp8_dx":
+            if self._quant_format not in {"fp8", "nvfp4"}:
+                raise RuntimeError(
+                    "memory.moe_gemm_backend_dx='sm120_fp8_dx' requires FP8 or NVFP4 frozen weights."
+                )
+        if self._quant_format == "nf4":
             if resolve_moe_gemm_backend("forward") == "triton_nf4_w4a16":
                 from ..quantization.nf4_w4a16 import fused_nf4_linear
 
@@ -861,8 +963,6 @@ class CompressedLinear(nn.Module):
                 bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
                 return output if bias is None else output + bias
         if self._quant_format in {"nvfp4", "mxfp4"}:
-            from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
-
             if resolve_moe_gemm_backend("forward") == "scaled_mm_fp4":
                 from ..quantization.native_fp4 import native_fp4_linear
 
@@ -870,18 +970,26 @@ class CompressedLinear(nn.Module):
                     x, self.weight_mx, self.weight_mx_scale, self.weight_mx_global,
                     self._microscaling_meta,
                     nvfp4_scale_rule=self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
+                    dx_backend=dx_backend,
                 )
                 bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
                 return output if bias is None else output + bias
+            if self._quant_format == "nvfp4" and dx_backend == "w4a16_triton":
+                output = _FrozenNVFP4W4A16DxLinear.apply(x, self)
+                bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+                return output if bias is None else output + bias
+            if self._quant_format == "nvfp4" and dx_backend == "sm120_fp8_dx":
+                output = _FrozenNVFP4Fp8DxLinear.apply(x, self)
+                bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+                return output if bias is None else output + bias
         if self._quant_format in BLOCKWISE_FP8_FORMATS:
-            from mirai.core.moe.runtime.gemm import resolve_moe_gemm_backend
-
             output = blockwise_fp8_linear(
                 x,
                 self.weight_fp8,
                 self.weight_fp8_scale,
                 self._blockwise_fp8_meta,
                 native=resolve_moe_gemm_backend("forward") == "scaled_mm_fp8",
+                dx_backend=dx_backend,
             )
             bias = (
                 self.bias.to(device=x.device, dtype=x.dtype)

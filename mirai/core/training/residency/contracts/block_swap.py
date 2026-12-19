@@ -1726,5 +1726,89 @@ class ResidencyPlanAdaptiveSwapTests(unittest.TestCase):
         self.assertTrue(restored["residency_exclusive_vram_ram"])
 
 
+class UnifiedResidencyAndChurnTests(unittest.TestCase):
+    def test_unified_host_budget_single_deduction_and_first_anchor_fail_closed(self) -> None:
+        from mirai.core.training.residency.residency_plan import (
+            build_residency_plan,
+            resolve_unified_host_budget,
+        )
+
+        # Single deduction across all reservations (no double counting of staging).
+        budget = resolve_unified_host_budget(
+            total_host_budget_bytes=1000,
+            staging_budget_bytes=100,
+            io_reserved_bytes=50,
+            warm_reserved_bytes=50,
+            dataset_resident_bytes=100,
+            pending_snapshot_bytes=50,
+            input_host_bytes=50,
+            replay_host_bytes=50,
+            dma_double_buffer_bytes=50,
+            mandatory_first_anchor_bytes=500,
+        )
+        self.assertEqual(budget.total_reserved_bytes, 500)
+        self.assertEqual(budget.available_bytes, 500)
+
+        # Counterexample: 100 B budget cannot fit a 128 B mandatory first anchor -> fail closed.
+        with self.assertRaisesRegex(ValueError, "mandatory first boundary anchor"):
+            resolve_unified_host_budget(
+                total_host_budget_bytes=100,
+                mandatory_first_anchor_bytes=128,
+            )
+
+        plan = build_residency_plan(
+            total_blocks=8,
+            blocks_to_swap=4,
+            joint_host_budget_bytes=1000,
+            staging_budget_bytes=100,
+            unified_boundary_budget=True,
+            boundary_reserved_bytes=200,
+        )
+        self.assertEqual(plan.effective_host_cache_bytes, 700)
+        avail = plan.available_host_budget_bytes(io_reserved_bytes=100, mandatory_first_anchor_bytes=800)
+        self.assertEqual(avail.available_bytes, 800)
+
+    def test_eviction_churn_tracker_per_layer_cold_start_hysteresis_and_persistence(self) -> None:
+        from mirai.core.training.residency.residency_plan import EvictionChurnTracker
+
+        tracker = EvictionChurnTracker()
+        # Cold start: fewer than min_admissions=2 -> 0.0 score & 0.0 penalty.
+        tracker.record_eviction((2, 0), 1 << 20)
+        self.assertTrue(tracker.record_admission((2, 0), 1 << 20))
+        self.assertEqual(tracker.layer_churn_score(2, min_admissions=2), 0.0)
+        self.assertEqual(tracker.layer_traffic_penalties(4, min_admissions=2), (0.0, 0.0, 0.0, 0.0))
+
+        # Second admission crosses cold-start threshold.
+        tracker.record_eviction((2, 1), 3 << 20, layer_idx=2)
+        self.assertTrue(tracker.record_admission((2, 1), 3 << 20, layer_idx=2))
+        self.assertAlmostEqual(tracker.layer_churn_score(2, min_admissions=2), 1.0)
+        p1 = tracker.layer_traffic_penalties(4, min_admissions=2, ms_per_mib=2.0)
+        self.assertEqual(p1, (0.0, 0.0, 8.0, 0.0))
+
+        # Hysteresis: small delta (<15%) keeps previous penalty.
+        tracker.record_eviction((2, 2), int(0.4 * (1 << 20)), layer_idx=2)
+        tracker.record_admission((2, 2), int(0.4 * (1 << 20)), layer_idx=2)
+        p2 = tracker.layer_traffic_penalties(4, previous_penalties=p1, hysteresis_ratio=0.15, ms_per_mib=2.0)
+        self.assertEqual(p2, p1)
+
+        # Large delta (>=15%) updates penalty.
+        tracker.record_eviction((2, 3), 2 << 20, layer_idx=2)
+        tracker.record_admission((2, 3), 2 << 20, layer_idx=2)
+        p3 = tracker.layer_traffic_penalties(4, previous_penalties=p1, hysteresis_ratio=0.15, ms_per_mib=2.0)
+        self.assertGreater(p3[2], p1[2])
+
+        # Persistence roundtrip (including recently_evicted history) and deterministic reset.
+        tracker.record_eviction((1, 99), 2 << 20, layer_idx=1)
+        snap = tracker.state_dict()
+        restored = EvictionChurnTracker()
+        restored.load_state_dict(snap)
+        self.assertEqual(restored.state_dict(), snap)
+        self.assertIn(2, restored.snapshot()["per_layer_churn"])
+        self.assertTrue(restored.record_admission((1, 99), 2 << 20, layer_idx=1))
+        restored.reset()
+        self.assertEqual(restored.admissions, 0)
+        self.assertEqual(restored.snapshot()["per_layer_churn"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

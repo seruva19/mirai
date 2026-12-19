@@ -277,7 +277,7 @@ if torch is not None:
 
     class _BlockwiseFP8Linear(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, inputs, codes, scales, meta, native):
+        def forward(ctx, inputs, codes, scales, meta, native, dx_backend):
             leading = tuple(int(dim) for dim in inputs.shape[:-1])
             output = _blockwise_fp8_matmul_2d(
                 inputs.reshape(-1, inputs.shape[-1]),
@@ -289,11 +289,19 @@ if torch is not None:
             ctx.save_for_backward(codes, scales)
             ctx.meta = meta
             ctx.input_dtype = inputs.dtype
+            ctx.dx_backend = dx_backend
             return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype)
 
         @staticmethod
         def backward(ctx, grad_output):
             codes, scales = ctx.saved_tensors
+            if ctx.dx_backend == "sm120_fp8_dx":
+                from .sm120_fp8_dx import sm120_fp8_dx_blockwise
+
+                grad_input = sm120_fp8_dx_blockwise(
+                    grad_output, codes, scales, ctx.meta, native=True
+                )
+                return grad_input.to(dtype=ctx.input_dtype), None, None, None, None, None
             weight = dequantize_blockwise_fp8_weight(
                 codes,
                 scales,
@@ -302,17 +310,18 @@ if torch is not None:
                 device=grad_output.device,
             )
             grad_input = grad_output.float() @ weight
-            return grad_input.to(dtype=ctx.input_dtype), None, None, None, None
+            return grad_input.to(dtype=ctx.input_dtype), None, None, None, None, None
 
 
     class _BlockwiseFP8LinearWithResidual(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, inputs, codes, scales, meta, residual):
+        def forward(ctx, inputs, codes, scales, meta, residual, dx_backend):
             leading = tuple(int(dim) for dim in inputs.shape[:-1])
             ctx.save_for_backward(codes, scales)
             ctx.meta = meta
             ctx.input_dtype = inputs.dtype
             ctx.residual_dtype = residual.dtype
+            ctx.dx_backend = dx_backend
             try:
                 output = _blockwise_fp8_matmul_2d(
                     inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta,
@@ -329,11 +338,18 @@ if torch is not None:
         @staticmethod
         def backward(ctx, grad_output):
             codes, scales = ctx.saved_tensors
+            if ctx.dx_backend == "sm120_fp8_dx":
+                from .sm120_fp8_dx import sm120_fp8_dx_blockwise
+
+                grad_input = sm120_fp8_dx_blockwise(
+                    grad_output, codes, scales, ctx.meta, native=True
+                )
+                return grad_input.to(ctx.input_dtype), None, None, None, grad_output.to(ctx.residual_dtype), None
             weight = dequantize_blockwise_fp8_weight(
                 codes, scales, ctx.meta, dtype=torch.float32, device=grad_output.device,
             )
             grad_input = grad_output.float() @ weight
-            return grad_input.to(ctx.input_dtype), None, None, None, grad_output.to(ctx.residual_dtype)
+            return grad_input.to(ctx.input_dtype), None, None, None, grad_output.to(ctx.residual_dtype), None
 
 
 def blockwise_fp8_linear(
@@ -343,23 +359,38 @@ def blockwise_fp8_linear(
     meta: BlockwiseFP8Meta,
     *,
     native: bool = False,
+    dx_backend: str = "auto",
 ) -> "torch.Tensor":
-    """W8A8 reference linear with a high-precision frozen-weight Dgrad."""
+    """W8A8 reference linear with a high-precision or opt-in SM120 FP8 Dgrad."""
     _require_torch()
-    if native:
-        from mirai.core.moe.runtime.gemm import probe_backend
+    from mirai.core.moe.runtime.gemm import probe_backend
 
+    if native:
         status = probe_backend("scaled_mm_fp8", device=inputs.device)
         if not status.available:
             raise RuntimeError(status.reason)
-    return _BlockwiseFP8Linear.apply(inputs, codes, scales, meta, native)
+    dx_choice = str(dx_backend or "auto").strip().lower()
+    if dx_choice == "sm120_fp8_dx":
+        dx_status = probe_backend("sm120_fp8_dx", device=inputs.device)
+        if not dx_status.available:
+            raise RuntimeError(dx_status.reason)
+    return _BlockwiseFP8Linear.apply(inputs, codes, scales, meta, native, dx_choice)
 
 
-def blockwise_fp8_linear_with_residual(inputs, codes, scales, meta, residual):
+def blockwise_fp8_linear_with_residual(
+    inputs, codes, scales, meta, residual, *, dx_backend: str = "auto"
+):
     """Use native FP8 codes to accumulate a same-shape adapter residual."""
     if residual.shape != (*inputs.shape[:-1], meta.shape[0]):
         raise ValueError("FP8 residual shape must match the linear output.")
-    return _BlockwiseFP8LinearWithResidual.apply(inputs, codes, scales, meta, residual)
+    dx_choice = str(dx_backend or "auto").strip().lower()
+    if dx_choice == "sm120_fp8_dx":
+        from mirai.core.moe.runtime.gemm import probe_backend
+
+        dx_status = probe_backend("sm120_fp8_dx", device=inputs.device)
+        if not dx_status.available:
+            raise RuntimeError(dx_status.reason)
+    return _BlockwiseFP8LinearWithResidual.apply(inputs, codes, scales, meta, residual, dx_choice)
 
 
 def blockwise_fp8_batched_linear(
@@ -369,6 +400,7 @@ def blockwise_fp8_batched_linear(
     meta: BlockwiseFP8Meta,
     *,
     native: bool = False,
+    dx_backend: str = "auto",
 ) -> "torch.Tensor":
     """Apply the reference linear to matching leading expert batches."""
     _require_torch()
@@ -378,7 +410,10 @@ def blockwise_fp8_batched_linear(
         raise ValueError("batched blockwise FP8 expert axes must match.")
     return torch.stack(
         [
-            blockwise_fp8_linear(inputs[index], codes[index], scales[index], meta, native=native)
+            blockwise_fp8_linear(
+                inputs[index], codes[index], scales[index], meta,
+                native=native, dx_backend=dx_backend,
+            )
             for index in range(int(inputs.shape[0]))
         ],
         dim=0,

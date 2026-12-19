@@ -189,7 +189,19 @@ class Trainer:
             mean=config.training.timestep_sampling_mean,
             std=config.training.timestep_sampling_std,
             mode_scale=config.training.timestep_sampling_mode_scale,
+            stratified=bool(getattr(config.training, "timestep_stratified", False)),
+            schedule=str(getattr(config.training, "timestep_schedule", "")),
         )
+        if float(getattr(config.training, "maskdit_mask_ratio", 0.0)) > 0.0:
+            configure_maskdit = getattr(self.pipeline, "configure_maskdit", None)
+            if callable(configure_maskdit):
+                configure_maskdit(
+                    mask_ratio=float(config.training.maskdit_mask_ratio),
+                    unmasked_tail_fraction=float(
+                        getattr(config.training, "maskdit_unmasked_tail_fraction", 0.15)
+                    ),
+                    seed=int(config.training.seed),
+                )
         self.noise_generator = NoiseGenerator(seed=config.training.seed + 1)
         self.routing_batch_profile = None
         if config.training.routing_batch_profile:
@@ -320,14 +332,33 @@ class Trainer:
         )
         return result.loss_pre_accum
 
+    def set_training_progress(self, *, step: int, max_steps: int) -> float:
+        from mirai.core.training.masking import resolve_training_progress
+
+        progress = resolve_training_progress(step=int(step), max_steps=int(max_steps))
+        set_sampler_progress = getattr(self.timestep_sampler, "set_progress", None)
+        if callable(set_sampler_progress):
+            set_sampler_progress(progress)
+        set_maskdit_progress = getattr(self.pipeline, "set_maskdit_progress", None)
+        if callable(set_maskdit_progress):
+            set_maskdit_progress(progress)
+        return progress
+
     def _predict_once(self, inputs: Any) -> Any:
         try:
             with self._activation_saved_tensor_context(inputs) as tape:
+                extra_kwargs = dict(inputs.extra_forward_kwargs)
+                if (
+                    float(getattr(self.config.training, "maskdit_mask_ratio", 0.0)) > 0.0
+                    and inputs.loss_mask is not None
+                    and "loss_mask" not in extra_kwargs
+                ):
+                    extra_kwargs["loss_mask"] = inputs.loss_mask
                 result = self._forward_fn(
                     noisy_latents=inputs.noisy_latents,
                     timesteps=inputs.timestep,
                     text_embeds=inputs.text_embeds,
-                    **inputs.extra_forward_kwargs,
+                    **extra_kwargs,
                 )
                 if tape is not None:
                     tape.set_output(result)
@@ -477,7 +508,7 @@ class Trainer:
             batch,
             training=bool(training),
         )
-        return compute_training_loss(
+        result = compute_training_loss(
             config=self.config,
             batch=batch,
             pipeline=self.pipeline,
@@ -496,6 +527,7 @@ class Trainer:
             ),
             prepared_loss=self.training_policies.prepared_loss,
         )
+        return result
 
     def compute_loss(
         self,
@@ -574,6 +606,12 @@ class Trainer:
         objective_state = self.objective.state_dict()
         if objective_state:
             state["objective"] = objective_state
+        if float(getattr(self.config.training, "maskdit_mask_ratio", 0.0)) > 0.0:
+            get_maskdit_rng = getattr(self.pipeline, "get_maskdit_rng_state", None)
+            if callable(get_maskdit_rng):
+                maskdit_rng = get_maskdit_rng()
+                if maskdit_rng is not None:
+                    state["maskdit_rng"] = maskdit_rng
         return state
 
     def _activation_saved_tensor_context(self, inputs: Any):
@@ -655,6 +693,10 @@ class Trainer:
                 "Checkpoint has no objective state but the current objective "
                 "owns trainable state."
             )
+        if "maskdit_rng" in state:
+            set_maskdit_rng = getattr(self.pipeline, "set_maskdit_rng_state", None)
+            if callable(set_maskdit_rng):
+                set_maskdit_rng(state["maskdit_rng"])
 
 
 def _instantiate_model_pipeline(model_cls: Any, config: TrainingConfig) -> Any:

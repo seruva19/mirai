@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -165,6 +166,17 @@ def accumulate_training_gradients(
         read_cost = getattr(config_training, "layerwise_replay_read_ms_per_mib", 0.0)
         read_basis = getattr(config_training, "layerwise_replay_read_basis", "logical")
         history_key = "_layerwise_storage_bytes" if read_basis == "storage" else "_layerwise_replay_bytes"
+        traffic_aware = bool(getattr(config_training, "layerwise_traffic_aware_checkpointing", False))
+        churn_tracker = None
+        previous_traffic_penalties: tuple[float, ...] = ()
+        if traffic_aware:
+            from mirai.core.training.residency.residency_plan import EvictionChurnTracker
+
+            churn_tracker = getattr(pipeline, "_layerwise_churn_tracker", None)
+            if churn_tracker is None:
+                churn_tracker = EvictionChurnTracker()
+                setattr(pipeline, "_layerwise_churn_tracker", churn_tracker)
+            previous_traffic_penalties = tuple(getattr(pipeline, "_layerwise_traffic_penalties", ()))
 
         def check_diagnostics(diagnostics: Any) -> dict[str, Any]:
             guard = enforce_expert_touch_guard(
@@ -195,6 +207,11 @@ def accumulate_training_gradients(
                             spill_run_mib=getattr(config_training, "layerwise_spill_run_mib", 0),
                             joint_host_budget_gib=float(getattr(config_training, "layerwise_joint_host_budget_gib", 0.0)),
                             boundary_prefetch=bool(getattr(config_training, "layerwise_boundary_prefetch", False)),
+                            boundary_async_compress=bool(getattr(config_training, "layerwise_boundary_async_compress", False)),
+                            traffic_aware_checkpointing=traffic_aware,
+                            unified_boundary_budget=bool(
+                                getattr(getattr(getattr(trainer, "config", None), "memory", None), "residency_unified_boundary_budget", False)
+                            ),
                             route_local_replay=bool(getattr(config_training, "layerwise_route_local_replay", False)),
                             auto_window=bool(getattr(config_training, "layerwise_auto_window", False)),
                             checkpoint_interval=int(getattr(config_training, "layerwise_checkpoint_interval", 1)),
@@ -211,6 +228,8 @@ def accumulate_training_gradients(
                             scoped_weight_borrow=bool(getattr(config_training, "layerwise_scoped_weight_borrow", False)),
                         ),
                         previous_replay_bytes=getattr(pipeline, history_key, ()) if read_cost else (),
+                        churn_tracker=churn_tracker,
+                        previous_traffic_penalties=previous_traffic_penalties,
                         on_forward_started=on_forward_started,
                         on_forward_completed=on_forward_completed,
                         on_backward_started=on_backward_started,
@@ -222,6 +241,14 @@ def accumulate_training_gradients(
                         to_list_fn=to_list,
                         to_json_fn=to_jsonable,
                     )
+                    if traffic_aware and isinstance(last_metrics, Mapping):
+                        diag = last_metrics.get("diagnostics")
+                        if isinstance(diag, Mapping) and "layerwise_traffic_penalties" in diag:
+                            setattr(
+                                pipeline,
+                                "_layerwise_traffic_penalties",
+                                tuple(float(v) for v in diag["layerwise_traffic_penalties"]),
+                            )
                     if callable(sync_gradients):
                         sync_gradients()
                 except RuntimeError as exc:

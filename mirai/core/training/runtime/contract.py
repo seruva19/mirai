@@ -34,7 +34,7 @@ from mirai.core.training.training_policy import validate_training_policy_configs
 
 
 _PAIRED_LORA_OPTIMIZER_TYPES = frozenset({"lora_pro_adamw", "lora_muon"})
-_STOCHASTIC_ROUNDING_OPTIMIZER_TYPES = frozenset({"adamw"}).union(
+_STOCHASTIC_ROUNDING_OPTIMIZER_TYPES = frozenset({"adamw", "lora_muon_hybrid"}).union(
     _PAIRED_LORA_OPTIMIZER_TYPES,
     SELECTED_EXPERT_OPTIMIZER_TYPES,
 )
@@ -138,7 +138,10 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             errors.append(str(exc))
 
     try:
-        curriculum = CurriculumSchedule.from_config(config.training.curriculum)
+        curriculum = CurriculumSchedule.from_config(
+            config.training.curriculum,
+            max_steps=int(config.training.max_steps),
+        )
     except (TypeError, ValueError) as exc:
         curriculum = None
         errors.append(str(exc))
@@ -300,6 +303,59 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.timestep_sampling_mode_scale must be finite and in "
         f"[{MODE_SHIFT_MIN_SCALE}, {MODE_SHIFT_MAX_SCALE}].",
     )
+    from mirai.core.training.objectives.sampling import TIMESTEP_SCHEDULE_MODES
+    from mirai.core.training.masking import MASKDIT_MAX_RATIO
+
+    _check(
+        isinstance(getattr(config.training, "timestep_stratified", False), bool),
+        "training.timestep_stratified must be a boolean.",
+    )
+    timestep_schedule = str(getattr(config.training, "timestep_schedule", "")).strip().lower()
+    _check(
+        timestep_schedule in TIMESTEP_SCHEDULE_MODES,
+        "training.timestep_schedule must be one of: "
+        + ", ".join(sorted(TIMESTEP_SCHEDULE_MODES))
+        + ".",
+    )
+    maskdit_ratio = float(getattr(config.training, "maskdit_mask_ratio", 0.0))
+    maskdit_tail = float(getattr(config.training, "maskdit_unmasked_tail_fraction", 0.15))
+    _check(
+        math.isfinite(maskdit_ratio) and 0.0 <= maskdit_ratio <= MASKDIT_MAX_RATIO,
+        f"training.maskdit_mask_ratio must be finite and in [0.0, {MASKDIT_MAX_RATIO}].",
+    )
+    _check(
+        math.isfinite(maskdit_tail) and 0.0 <= maskdit_tail <= 1.0,
+        "training.maskdit_unmasked_tail_fraction must be finite and in [0.0, 1.0].",
+    )
+    if maskdit_ratio > 0.0:
+        _check(
+            provider is not None and provider.supports_token_masking(config),
+            f"model.type='{config.model.type}' does not support training.maskdit_mask_ratio > 0 "
+            "(provider-owned MaskDiT token masking is only enabled on verified families).",
+        )
+        _check(
+            str(getattr(config.training, "grad_accum_schedule", "microbatch")).strip().lower() != "layerwise"
+            and int(getattr(config.training, "layerwise_microbatch_window", 0)) == 0,
+            "training.maskdit_mask_ratio > 0 cannot be combined with layerwise gradient accumulation.",
+        )
+        _check(
+            float(getattr(config.training, "contrastive_flow_weight", 0.0)) == 0.0
+            and float(getattr(config.training, "latent_wavelet_loss_weight", 0.0)) == 0.0
+            and str(getattr(config.training, "objective", "")).strip().lower() != "sharp_moe",
+            "training.maskdit_mask_ratio > 0 cannot be combined with contrastive_flow_weight, "
+            "latent_wavelet_loss_weight, or sharp_moe trajectory objectives.",
+        )
+        attn_backend_norm = str(config.model.attention_backend).strip().lower()
+        sparse_attn_active = (
+            bool(getattr(config.training, "lazy_sparse_attention_backward", False))
+            or bool(getattr(config.model.params, "vsqa_training", False))
+            or str(getattr(config.inference, "sparse_attention_mode", "dense")).strip().lower() != "dense"
+            or any(tok in attn_backend_norm for tok in ("sparse", "basa", "vsqa", "spade", "hva"))
+        )
+        _check(
+            not sparse_attn_active,
+            "training.maskdit_mask_ratio > 0 cannot be combined with sparse attention.",
+        )
     _check(float(config.training.min_snr_gamma) > 0.0, "training.min_snr_gamma must be > 0.")
     _check(float(config.training.max_grad_norm) > 0.0, "training.max_grad_norm must be > 0.")
     _check(
@@ -531,21 +587,24 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "memory.moe_autotune_warmup_rows > 0 requires "
         "persistent grouped GEMM or memory.moe_packed_autotune_warmup=true.",
     )
-    _gemm_backends = {"auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
+    _gemm_backends = {"auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120", "w4a16_triton", "sm120_fp8_dx"}
     _check(
         str(config.memory.moe_gemm_backend).strip().lower() in _gemm_backends,
         "memory.moe_gemm_backend must be one of: auto, bmm, persistent, "
-        "torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sm120_flashinfer_nvfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120, sharq_nvfp4_sparse_triton_sm120, sharq_nvfp4_cusparselt_sm120.",
+        "torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sm120_flashinfer_nvfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120, sharq_nvfp4_sparse_triton_sm120, sharq_nvfp4_cusparselt_sm120, w4a16_triton, sm120_fp8_dx.",
     )
     for _role in ("forward", "dx", "dw"):
         _value = str(getattr(config.memory, f"moe_gemm_backend_{_role}")).strip().lower()
         _check(
             _value in ({""} | _gemm_backends),
             f"memory.moe_gemm_backend_{_role} must be '' (inherit) or one of: "
-            "auto, bmm, persistent, torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sm120_flashinfer_nvfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120, sharq_nvfp4_sparse_triton_sm120, sharq_nvfp4_cusparselt_sm120.",
+            "auto, bmm, persistent, torch_grouped, deepgemm_fp8, scaled_mm_fp8, scaled_mm_fp4, triton_nf4_w4a16, grouped_fp8_fp4_ref, sm120_grouped_fp8_fp4, sm120_flashinfer_mxfp8_mxfp4, sm120_flashinfer_nvfp4, sharq_nvfp4_sm120, sharq_nvfp4_dense_sm120, sharq_nvfp4_sparse_triton_sm120, sharq_nvfp4_cusparselt_sm120, w4a16_triton, sm120_fp8_dx.",
         )
     forward_only = {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"}
+    dx_only = {"w4a16_triton", "sm120_fp8_dx"}
     forward_backend = str(config.memory.moe_gemm_backend_forward).strip().lower()
+    dx_backend = str(config.memory.moe_gemm_backend_dx).strip().lower()
+    dw_backend = str(config.memory.moe_gemm_backend_dw).strip().lower()
     _check(
         str(config.memory.moe_gemm_backend).strip().lower() not in forward_only,
         "FP8 GEMM selection requires a forward-only frozen-expert backend; select it with "
@@ -559,6 +618,54 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         ),
         "Forward-only GEMM backends may only be selected for memory.moe_gemm_backend_forward.",
     )
+    _check(
+        str(config.memory.moe_gemm_backend).strip().lower() not in dx_only
+        and forward_backend not in dx_only
+        and dw_backend not in dx_only,
+        "dX-only GEMM backends may only be selected for memory.moe_gemm_backend_dx.",
+    )
+    if dx_backend == "w4a16_triton":
+        _check(
+            str(config.memory.frozen_weight_quantization).strip().lower() == "nvfp4",
+            "memory.moe_gemm_backend_dx='w4a16_triton' requires memory.frozen_weight_quantization='nvfp4'.",
+        )
+        _check(
+            str(config.memory.moe_expert_autograd).strip().lower() == "standard"
+            and str(config.memory.moe_routed_gemm).strip().lower() == "disabled",
+            "memory.moe_gemm_backend_dx='w4a16_triton' requires standard expert autograd and disabled routed GEMM fusion.",
+        )
+        _check(
+            not bool(config.memory.moe_fused_gated_mlp)
+            and not bool(config.memory.sharq_activation_decomp)
+            and str(config.memory.quant_grid_rotation_mode).strip().lower() == "off",
+            "memory.moe_gemm_backend_dx='w4a16_triton' cannot be combined with fused gated MLP, SharQ, or grid rotation.",
+        )
+        _check(
+            str(getattr(config.memory, "moe_packed_backward", "reference")).strip().lower() == "reference"
+            and str(getattr(config.memory, "moe_activation_quant", "none")).strip().lower() == "none",
+            "memory.moe_gemm_backend_dx='w4a16_triton' cannot be combined with packed fused backward or MoE activation quantization.",
+        )
+    if dx_backend == "sm120_fp8_dx":
+        _check(
+            str(config.memory.frozen_weight_quantization).strip().lower() in {"fp8", "nvfp4"},
+            "memory.moe_gemm_backend_dx='sm120_fp8_dx' requires memory.frozen_weight_quantization='fp8' or 'nvfp4'.",
+        )
+        _check(
+            str(config.memory.moe_expert_autograd).strip().lower() == "standard"
+            and str(config.memory.moe_routed_gemm).strip().lower() == "disabled",
+            "memory.moe_gemm_backend_dx='sm120_fp8_dx' requires standard expert autograd and disabled routed GEMM fusion.",
+        )
+        _check(
+            not bool(config.memory.moe_fused_gated_mlp)
+            and not bool(config.memory.sharq_activation_decomp)
+            and str(config.memory.quant_grid_rotation_mode).strip().lower() == "off",
+            "memory.moe_gemm_backend_dx='sm120_fp8_dx' cannot be combined with fused gated MLP, SharQ, or grid rotation.",
+        )
+        _check(
+            str(getattr(config.memory, "moe_packed_backward", "reference")).strip().lower() == "reference"
+            and str(getattr(config.memory, "moe_activation_quant", "none")).strip().lower() == "none",
+            "memory.moe_gemm_backend_dx='sm120_fp8_dx' cannot be combined with packed fused backward or MoE activation quantization.",
+        )
     _check(
         forward_backend not in {"deepgemm_fp8", "scaled_mm_fp8"}
         or str(config.memory.frozen_weight_quantization).strip().lower() == "fp8",
@@ -858,11 +965,17 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         optimizer_type == "lora_pro_adamw"
     )
     lora_muon = optimizer_type == "lora_muon"
+    lora_muon_hybrid = optimizer_type == "lora_muon_hybrid"
     selected_expert_muon = optimizer_type in {
         "selected_expert_muon",
         "selected_expert_adamuon",
     }
     paired_lora_optimizer = lora_pro or lora_muon
+    _check(
+        math.isfinite(float(config.optimizer.router_lr_scale))
+        and float(config.optimizer.router_lr_scale) > 0.0,
+        "optimizer.router_lr_scale must be finite and > 0.",
+    )
     _check(
         not stochastic_rounding
         or optimizer_type in _STOCHASTIC_ROUNDING_OPTIMIZER_TYPES,
@@ -1544,6 +1657,56 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "optimizer.type='lora_muon' with nonzero weight decay requires "
             "optimizer.weight_decay_filter='none' so both factors receive the "
             "paper's split decay.",
+        )
+    if lora_muon_hybrid:
+        _check(
+            str(config.adapter.type).strip().lower() == "lora",
+            "optimizer.type='lora_muon_hybrid' requires adapter.type='lora'.",
+        )
+        _check(
+            float(config.optimizer.loraplus_lr_ratio) == 1.0,
+            "optimizer.type='lora_muon_hybrid' requires optimizer.loraplus_lr_ratio=1.",
+        )
+        _check(
+            not bool(config.training.optimizer_cpu_offload),
+            "optimizer.type='lora_muon_hybrid' does not support optimizer CPU offload "
+            "because its Muon state and updates jointly own each factor pair.",
+        )
+        _check(
+            not bool(config.adapter.use_dora),
+            "optimizer.type='lora_muon_hybrid' cannot be combined with DoRA.",
+        )
+        _check(
+            math.isfinite(float(config.optimizer.muon_momentum))
+            and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,
+            "optimizer.muon_momentum must be finite and in [0, 1).",
+        )
+        _check(
+            int(config.optimizer.muon_ns_steps) >= 1,
+            "optimizer.muon_ns_steps must be >= 1.",
+        )
+        _check(
+            math.isfinite(float(config.optimizer.muon_eps))
+            and float(config.optimizer.muon_eps) > 0.0,
+            "optimizer.muon_eps must be finite and > 0.",
+        )
+        _check(
+            math.isfinite(float(config.optimizer.muon_rms_target))
+            and float(config.optimizer.muon_rms_target) > 0.0,
+            "optimizer.muon_rms_target must be finite and > 0.",
+        )
+        _check(
+            int(config.optimizer.lora_muon_gauge_rebalance_interval) >= 0,
+            "optimizer.lora_muon_gauge_rebalance_interval must be >= 0.",
+        )
+        _check(
+            math.isfinite(
+                float(config.optimizer.lora_muon_gauge_rebalance_alpha)
+            )
+            and 0.0
+            < float(config.optimizer.lora_muon_gauge_rebalance_alpha)
+            <= 1.0,
+            "optimizer.lora_muon_gauge_rebalance_alpha must be in (0, 1].",
         )
     if selected_expert_muon:
         _check(

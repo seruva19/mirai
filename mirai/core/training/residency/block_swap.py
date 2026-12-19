@@ -98,6 +98,7 @@ class BlockSwapManager:
         staging_budget_bytes: int = 0,
         joint_host_budget_bytes: int = 0,
         scan_resistant: bool = False,
+        unified_boundary_budget: bool = False,
     ):
         self.total_blocks = max(0, int(total_blocks))
         self.blocks_to_swap = max(0, min(int(blocks_to_swap), self.total_blocks))
@@ -123,6 +124,7 @@ class BlockSwapManager:
         self._staging_budget_bytes = max(0, int(staging_budget_bytes))
         self._joint_host_budget_bytes = max(0, int(joint_host_budget_bytes))
         self._scan_resistant = bool(scan_resistant)
+        self._unified_boundary_budget = bool(unified_boundary_budget)
         self._adaptive_replans = 0
         self._transfer_strategy = str(block_swap_transfer_strategy).strip().lower()
         self._stream_disk_direct_shards = bool(stream_disk_direct_shards)
@@ -204,6 +206,7 @@ class BlockSwapManager:
             joint_host_budget_bytes=self._joint_host_budget_bytes,
             exclusive_vram_ram=self._exclusive_vram_ram,
             scan_resistant=self._scan_resistant,
+            unified_boundary_budget=self._unified_boundary_budget,
         )
 
     def _register_swap_backward_hook(self, index: int, module: Any) -> Any:

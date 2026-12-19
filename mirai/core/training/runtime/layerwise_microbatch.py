@@ -7,6 +7,7 @@ import math
 import sqlite3
 import tempfile
 import zlib
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -22,19 +23,54 @@ from mirai.core.models.compressed_weights.packed.packed_stream_cache import MoER
 from mirai.core.models.compressed_weights.packed.packed_trace import (
     PackedStorageCounter, capture_unique_packed_bytes, packed_phase,
 )
+from mirai.core.training.residency.activation_compression import (
+    decode_int4_block128,
+    encode_int4_block128,
+    estimate_int4_block128_bytes,
+)
+from mirai.core.training.residency.residency_plan import (
+    EvictionChurnTracker,
+    resolve_unified_host_budget,
+)
 
 route_capture_reservation = ContextVar("route_capture_reservation", default=None)
 
 
 ALLOWED_GRAD_ACCUM_SCHEDULES = frozenset({"sequential", "layerwise"})
 ALLOWED_LAYERWISE_BOUNDARY_CODECS = frozenset({
-    "bf16", "int8_block256", "fp8_block256", "int8_block256_outlier", "fp8_block256_outlier",
+    "bf16",
+    "int8_block256",
+    "fp8_block256",
+    "int8_block256_outlier",
+    "fp8_block256_outlier",
+    "int4_block128",
+    "int4_block128_outlier",
 })
 ALLOWED_LAYERWISE_RNG_MODES = frozenset({"strict_rng_free", "per_microbatch_fork"})
 
 _DEFAULT_CGROUP_MEMORY_MAX_BYTES = 76 * (1024 ** 3)
 _DEFAULT_AUTO_BUDGET_FRACTION = 0.5
 _INT8_BLOCK_SIZE = 256
+COMPRESSED_ANCHOR_MAX_SEGMENT_LENGTH = 4
+
+
+def estimate_boundary_codec_bytes(numel: int, codec: str, *, element_size: int = 2) -> int:
+    """Return exact serialized host bytes for a boundary tensor under the selected codec."""
+    count = int(numel)
+    if count < 0:
+        raise ValueError("numel must be non-negative.")
+    codec_name = str(codec).strip().lower()
+    if codec_name == "bf16":
+        return count * int(element_size)
+    if codec_name == "int4_block128":
+        return estimate_int4_block128_bytes(count, outlier=False)
+    if codec_name == "int4_block128_outlier":
+        return estimate_int4_block128_bytes(count, outlier=True)
+    if codec_name in {"int8_block256", "fp8_block256", "int8_block256_outlier", "fp8_block256_outlier"}:
+        num_blocks = (count + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
+        metadata_bytes = 12 if codec_name.endswith("_outlier") else 4
+        return num_blocks * (_INT8_BLOCK_SIZE + metadata_bytes)
+    raise ValueError(f"Unsupported layerwise boundary codec {codec!r}.")
 
 
 @dataclass(frozen=True)
@@ -50,6 +86,9 @@ class LayerwiseMicrobatchConfig:
     backward_oracle_lookahead: int = 1
     joint_host_budget_gib: float = 0.0
     boundary_prefetch: bool = False
+    boundary_async_compress: bool = False
+    traffic_aware_checkpointing: bool = False
+    unified_boundary_budget: bool = False
     route_local_replay: bool = False
     auto_window: bool = False
     pinned_boundary_layers: int = -1
@@ -70,7 +109,8 @@ class LayerwiseMicrobatchConfig:
         if self.spill_dir or any(limits):
             if (not self.spill_dir or not Path(self.spill_dir).is_dir()
                     or any(type(n) is not int or not 0 < n < 2**43 for n in limits)
-                    or self.boundary_codec != "bf16" or self.replay_costs_ms or self.auto_window):
+                    or self.boundary_codec != "bf16" or self.replay_costs_ms or self.auto_window
+                    or self.traffic_aware_checkpointing):
                 raise ValueError("Boundary spill requires an existing directory, positive limits and fixed bf16 placement.")
         if type(self.checkpoint_interval) is not int or self.checkpoint_interval < 1:
             raise ValueError("checkpoint_interval must be a positive integer.")
@@ -354,6 +394,10 @@ def _dequantize_int8_block(
 
 
 def _encode_boundary_blocks(src, codec):
+    if codec == "int4_block128":
+        return encode_int4_block128(src, outlier=False)
+    if codec == "int4_block128_outlier":
+        return encode_int4_block128(src, outlier=True)
     if codec == "int8_block256":
         return _quantize_int8_block(src)[:2]
     flat = src.detach().reshape(-1).float()
@@ -381,6 +425,14 @@ def _encode_boundary_blocks(src, codec):
 
 
 def _decode_boundary_blocks(entry):
+    if entry.codec == "int4_block128":
+        return decode_int4_block128(
+            entry.tensor, entry.scales, entry.orig_shape, entry.orig_dtype, entry.device, outlier=False
+        )
+    if entry.codec == "int4_block128_outlier":
+        return decode_int4_block128(
+            entry.tensor, entry.scales, entry.orig_shape, entry.orig_dtype, entry.device, outlier=True
+        )
     payload = entry.tensor.to(device=entry.device, non_blocking=True)
     metadata = entry.scales.to(device=entry.device, non_blocking=True)
     if entry.codec.startswith("fp8_"):
@@ -403,24 +455,28 @@ class _StoredBoundary:
     in_vram: bool = False
 
 
-def plan_tiered_checkpoints(costs, host_slots, device_slots, offload_ms, reload_ms):
+def plan_tiered_checkpoints(costs, host_slots, device_slots, offload_ms, reload_ms, *, max_segment_length: int | None = None):
     """Minimize reconstruction and transfers on a linear chain of equal-sized boundaries."""
     n = len(costs)
     if (any(type(c) not in (int, float) or not math.isfinite(c) or c < 0
             for c in (*costs, offload_ms, reload_ms))
             or any(type(s) is not int or not 0 <= s <= n for s in (host_slots, device_slots))):
         raise ValueError("Invalid tiered checkpoint costs or slot counts.")
+    if max_segment_length is not None and (type(max_segment_length) is not int or max_segment_length < 1):
+        raise ValueError("max_segment_length must be a positive integer or None.")
     if not n:
         return (), frozenset()
     if not host_slots and not device_slots:
         raise ValueError("Layer-wise boundary budget cannot fit the first checkpoint.")
+    if max_segment_length is not None and (host_slots + device_slots) * max_segment_length < n:
+        raise ValueError("Tiered checkpoint slots cannot satisfy max_segment_length.")
     if device_slots == n:
         return tuple(range(n)), frozenset(range(n))
-    return _tiered_plan(tuple(costs), host_slots, device_slots, offload_ms, reload_ms)
+    return _tiered_plan(tuple(costs), host_slots, device_slots, offload_ms, reload_ms, max_segment_length)
 
 
-@lru_cache(maxsize=16)
-def _tiered_plan(costs, host_slots, device_slots, offload_ms, reload_ms):
+@lru_cache(maxsize=32)
+def _tiered_plan(costs, host_slots, device_slots, offload_ms, reload_ms, max_segment_length=None):
     n = len(costs)
     # A host anchor is written once and restored for every endpoint in its segment.
     # Device anchors always dominate recomputation, so use all available device slots.
@@ -437,7 +493,10 @@ def _tiered_plan(costs, host_slots, device_slots, offload_ms, reload_ms):
                 continue
             best = [math.inf] * (n + 1)
             for end in range(used, n - device_slots + device + 1):
-                for start in range(used - 1, end):
+                start_min = used - 1
+                if max_segment_length is not None:
+                    start_min = max(start_min, end - max_segment_length)
+                for start in range(start_min, end):
                     replay = segment[start][end]
                     if device:
                         total = current[device - 1][start] + replay
@@ -451,11 +510,11 @@ def _tiered_plan(costs, host_slots, device_slots, offload_ms, reload_ms):
                             parents[host, device, end] = start, False
             current[device] = best
         candidate = current[device_slots][n], host
-        if winner is None or candidate < winner:
+        if math.isfinite(candidate[0]) and (winner is None or candidate < winner):
             winner = candidate
         previous = current
-    if not math.isfinite(winner[0]):
-        raise ValueError("Tiered checkpoint cost overflow.")
+    if winner is None or not math.isfinite(winner[0]):
+        raise ValueError("Tiered checkpoint cost overflow or infeasible max_segment_length.")
     host, device, end = winner[1], device_slots, n
     anchors = [0] * n
     resident = set()
@@ -482,15 +541,24 @@ def _replay_segments(costs):
     return segment
 
 
-def plan_replay_anchors(costs: Sequence[float], count: int) -> tuple[int, ...]:
+def plan_replay_anchors(
+    costs: Sequence[float],
+    count: int,
+    *,
+    max_segment_length: int | None = None,
+) -> tuple[int, ...]:
     """Map each host layer to the cheapest preceding checkpoint under a fixed slot count."""
     n = len(costs)
+    if max_segment_length is not None and (type(max_segment_length) is not int or max_segment_length < 1):
+        raise ValueError("max_segment_length must be a positive integer or None.")
     if not n and count == 0:
         return ()
     if not 1 <= count <= n or any(
         type(c) not in (int, float) or not math.isfinite(c) or c < 0 for c in costs
     ):
         raise ValueError("Invalid checkpoint count or replay costs.")
+    if max_segment_length is not None and count * max_segment_length < n:
+        raise ValueError("Checkpoint count cannot satisfy max_segment_length.")
     # Each new endpoint repeats the path from the previous anchor once.
     segment = _replay_segments(costs)
     best = [math.inf] * (n + 1)
@@ -500,10 +568,17 @@ def plan_replay_anchors(costs: Sequence[float], count: int) -> tuple[int, ...]:
         previous, best = best, [math.inf] * (n + 1)
         parent = [0] * (n + 1)
         for end in range(slots, n - count + slots + 1):
+            start_min = slots - 1
+            if max_segment_length is not None:
+                start_min = max(start_min, end - max_segment_length)
+            if start_min >= end:
+                continue
             best[end], parent[end] = min(
-                (previous[start] + segment[start][end], start) for start in range(slots - 1, end)
+                (previous[start] + segment[start][end], start) for start in range(start_min, end)
             )
         parents.append(parent)
+    if not math.isfinite(best[n]):
+        raise ValueError("Replay anchor plan is infeasible under max_segment_length.")
     end = n
     anchors = [0] * n
     for parent in reversed(parents):
@@ -622,6 +697,8 @@ class LayerwiseBoundaryStore:
         joint_host_ram_budget_bytes: int = 0,
         pinned_boundary_layers: int = -1,
         overlap_save: bool = False,
+        async_compress: bool = False,
+        unified_boundary_budget: bool = False,
         checkpoint_interval: int = 1,
         on_weight_cache_budget_change: Callable[[int], None] | None = None,
         spill_config: LayerwiseMicrobatchConfig | None = None,
@@ -635,11 +712,18 @@ class LayerwiseBoundaryStore:
         self.tail_start = self.num_layers - self.vram_tail_layers
         self.pinned_start = 0 if pinned_boundary_layers < 0 else max(0, self.tail_start - pinned_boundary_layers)
         self._overlap_save = overlap_save
+        self._async_compress = bool(async_compress)
+        self._unified_boundary_budget = bool(unified_boundary_budget)
         self.checkpoint_interval = checkpoint_interval
         self.planned_anchors: tuple[int, ...] = ()
         self.device_anchors: frozenset[int] | None = None
         self._save_stream: torch.cuda.Stream | None = None
         self._last_save: torch.cuda.Event | None = None
+        self._save_ring: list[tuple[Any, tuple[torch.Tensor, ...]] | None] = [None, None]
+        self._save_ring_idx: int = 0
+        self._in_flight_releases: deque[tuple[Any, tuple[torch.Tensor, ...], int]] = deque()
+        self.async_compress_saves: int = 0
+        self.dma_double_buffer_bytes: int = 0
         self.budget_bytes = (
             int(float(budget_gib) * (1024 ** 3))
             if float(budget_gib) > 0.0
@@ -719,6 +803,10 @@ class LayerwiseBoundaryStore:
             self._notify_weight_cache_budget()
 
     @property
+    def _active_dma_reservation_bytes(self) -> int:
+        return self.dma_double_buffer_bytes if self._unified_boundary_budget else 0
+
+    @property
     def effective_budget_bytes(self) -> int:
         if self.joint_host_ram_budget_bytes > 0:
             return min(self.budget_bytes, self.joint_host_ram_budget_bytes - self.replay_host_bytes - self.input_host_bytes)
@@ -728,23 +816,30 @@ class LayerwiseBoundaryStore:
         """Return remaining host RAM available for weight caching under the joint cap."""
         if self.joint_host_ram_budget_bytes <= 0:
             return 0
-        return max(0, self.joint_host_ram_budget_bytes - self.current_host_bytes - self.replay_host_bytes - self.input_host_bytes)
+        return max(
+            0,
+            self.joint_host_ram_budget_bytes
+            - self.current_host_bytes
+            - self._active_dma_reservation_bytes
+            - self.replay_host_bytes
+            - self.input_host_bytes,
+        )
 
     def _notify_weight_cache_budget(self, *, prospective_host_bytes: int | None = None) -> None:
         if self.joint_host_ram_budget_bytes > 0 and callable(self._on_weight_cache_budget_change):
             used = self.current_host_bytes if prospective_host_bytes is None else int(prospective_host_bytes)
-            remaining = self.joint_host_ram_budget_bytes - used - self.replay_host_bytes - self.input_host_bytes
+            remaining = (
+                self.joint_host_ram_budget_bytes
+                - used
+                - self._active_dma_reservation_bytes
+                - self.replay_host_bytes
+                - self.input_host_bytes
+            )
             self._on_weight_cache_budget_change(max(0, remaining))
 
     def estimate_host_bytes_per_boundary(self, sample: torch.Tensor) -> int:
-        numel = sample.numel()
-        if self.codec != "bf16":
-            num_blocks = (numel + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
-            metadata_bytes = 12 if self.codec.endswith("_outlier") else 4
-            return num_blocks * (_INT8_BLOCK_SIZE + metadata_bytes)
-        if sample.dtype in (torch.bfloat16, torch.float16):
-            return numel * 2
-        return numel * sample.element_size()
+        element_size = 2 if sample.dtype in (torch.bfloat16, torch.float16) else sample.element_size()
+        return estimate_boundary_codec_bytes(sample.numel(), self.codec, element_size=element_size)
 
     def host_layers(self, first_layer: int) -> int:
         if self.device_anchors is not None:
@@ -772,8 +867,19 @@ class LayerwiseBoundaryStore:
         spilled = 0
         if cfg and cfg.spill_layers:
             spilled = len(range(first_layer, min(self.tail_start, cfg.spill_layers), self.checkpoint_interval))
-        estimated = (self.window * (host_layers - spilled) + int(bool(spilled))) * size
+        dma_overhead = (2 * size) if (self._async_compress and host_layers > spilled) else 0
+        self.dma_double_buffer_bytes = dma_overhead
+        estimated = (self.window * (host_layers - spilled) + int(bool(spilled))) * size + (
+            dma_overhead if self._unified_boundary_budget else 0
+        )
         cap_bytes = self.effective_budget_bytes
+        if self._unified_boundary_budget and host_layers > spilled:
+            mandatory_first = self.window * size + dma_overhead
+            if mandatory_first > cap_bytes:
+                raise ValueError(
+                    f"Unified host RAM budget ({cap_bytes} B) cannot fit the mandatory first layer boundary anchor "
+                    f"({mandatory_first} B, M={self.window}, codec={self.codec})."
+                )
         if estimated > cap_bytes:
             est_gib = estimated / (1024 ** 3)
             cap_gib = cap_bytes / (1024 ** 3)
@@ -789,6 +895,20 @@ class LayerwiseBoundaryStore:
             self._notify_weight_cache_budget()
             self.spill = _BoundarySpill(cfg, size, self.window * spilled * size)
         return estimated
+
+    def _drain_in_flight_releases(self, *, wait: bool = False) -> None:
+        released = 0
+        while self._in_flight_releases:
+            event, _refs, hb = self._in_flight_releases[0]
+            if not wait and event is not None and not event.query():
+                break
+            if wait and event is not None:
+                event.synchronize()
+            self._in_flight_releases.popleft()
+            released += hb
+        if released:
+            self.current_host_bytes = max(0, self.current_host_bytes - released)
+            self._notify_weight_cache_budget()
 
     def _offload(self, layer_idx: int, *values: torch.Tensor):
         if layer_idx < self.pinned_start:
@@ -815,6 +935,51 @@ class LayerwiseBoundaryStore:
             self._last_save = event
         return targets, event
 
+    def _async_encode_and_offload(self, layer_idx: int, src: torch.Tensor):
+        """Double-buffered async CUDA chain: producer -> encode -> D2H."""
+        device = src.device
+        current = torch.cuda.current_stream(device)
+        if self._save_stream is None:
+            self._save_stream = torch.cuda.Stream(device=device)
+        stream = self._save_stream
+        slot = self._save_ring_idx % len(self._save_ring)
+        prev = self._save_ring[slot]
+        if prev is not None:
+            prev_event, _ = prev
+            if prev_event is not None:
+                prev_event.synchronize()
+            self._save_ring[slot] = None
+        producer_event = torch.cuda.Event()
+        producer_event.record(current)
+        with torch.cuda.stream(stream):
+            stream.wait_event(producer_event)
+            src.record_stream(stream)
+            if self.codec != "bf16":
+                q, s = _encode_boundary_blocks(src, self.codec)
+                encoded = (q, s)
+            else:
+                encoded = (src,)
+            if layer_idx < self.pinned_start:
+                encode_done = torch.cuda.Event()
+                encode_done.record(stream)
+                encode_done.synchronize()
+                targets = tuple(v.cpu() for v in encoded)
+                self._save_ring[slot] = None
+                self._save_ring_idx += 1
+                self.async_compress_saves += 1
+                return targets, None
+            targets = tuple(torch.empty(v.shape, dtype=v.dtype, device="cpu", pin_memory=True) for v in encoded)
+            for value, host in zip(encoded, targets, strict=True):
+                value.record_stream(stream)
+                host.copy_(value, non_blocking=True)
+            done_event = torch.cuda.Event()
+            done_event.record(stream)
+        self._save_ring[slot] = (done_event, (src, *encoded))
+        self._save_ring_idx += 1
+        self._last_save = done_event
+        self.async_compress_saves += 1
+        return targets, done_event
+
     def save(self, layer_idx: int, micro_idx: int, tensor: torch.Tensor) -> None:
         key = (int(layer_idx), int(micro_idx))
         in_vram = (int(layer_idx) >= self.tail_start if self.device_anchors is None
@@ -827,19 +992,44 @@ class LayerwiseBoundaryStore:
         orig_dtype = src.dtype
         device = src.device
         est_bytes = 0 if in_vram else self.estimate_host_bytes_per_boundary(src)
-        if not in_vram and self.current_host_bytes + est_bytes > self.effective_budget_bytes:
-            raise ValueError("Layer-wise boundary store exceeded its host RAM budget.")
+        if not in_vram:
+            dma_reserve = self._active_dma_reservation_bytes
+            self._drain_in_flight_releases(wait=False)
+            if self.current_host_bytes + est_bytes + dma_reserve > self.effective_budget_bytes:
+                self._drain_in_flight_releases(wait=True)
+            if self.current_host_bytes + est_bytes + dma_reserve > self.effective_budget_bytes:
+                raise ValueError("Layer-wise boundary store exceeded its host RAM budget.")
         # Notify the weight cache before allocating host RAM so shared memory stays under cap.
         if not in_vram and est_bytes > 0:
             self._notify_weight_cache_budget(prospective_host_bytes=self.current_host_bytes + est_bytes)
         event = None
         try:
-            if self.codec != "bf16":
+            if self._async_compress and not in_vram and device.type == "cuda":
+                targets, event = self._async_encode_and_offload(layer_idx, src)
+                if self.codec != "bf16":
+                    stored_t, stored_s = targets
+                    host_bytes = stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size()
+                    self._slots[key] = _StoredBoundary(
+                        tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
+                        orig_dtype=orig_dtype, device=device, codec=self.codec,
+                        event=event, in_vram=in_vram,
+                    )
+                else:
+                    (stored_t,) = targets
+                    host_bytes = stored_t.numel() * stored_t.element_size()
+                    self._slots[key] = _StoredBoundary(
+                        tensor=stored_t, scales=None, orig_shape=orig_shape,
+                        orig_dtype=orig_dtype, device=device, codec=self.codec,
+                        event=event, in_vram=in_vram,
+                    )
+            elif self.codec != "bf16":
                 q, s = _encode_boundary_blocks(src, self.codec)
                 if in_vram or device.type != "cuda":
                     stored_t, stored_s = q.clone(), s.clone()
                 else:
                     (stored_t, stored_s), event = self._offload(layer_idx, q, s)
+                if self._async_compress and not in_vram:
+                    self.async_compress_saves += 1
                 host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size() + stored_s.numel() * stored_s.element_size())
                 self._slots[key] = _StoredBoundary(
                     tensor=stored_t, scales=stored_s, orig_shape=orig_shape,
@@ -851,6 +1041,8 @@ class LayerwiseBoundaryStore:
                     stored_t = src.clone()
                 else:
                     (stored_t,), event = self._offload(layer_idx, src)
+                if self._async_compress and not in_vram:
+                    self.async_compress_saves += 1
                 host_bytes = 0 if in_vram else (stored_t.numel() * stored_t.element_size())
                 self._slots[key] = _StoredBoundary(
                     tensor=stored_t, scales=None, orig_shape=orig_shape,
@@ -887,14 +1079,28 @@ class LayerwiseBoundaryStore:
             result = self.spill.restore(key)
             del self.spill.records[key]
             return result
-        entry = self._slots.pop(key)
+        entry = self._slots[key]
+        result = self._take_return(key, entry)
+        self._slots.pop(key)
         if not entry.in_vram:
             hb = entry.tensor.numel() * entry.tensor.element_size()
             if entry.scales is not None:
                 hb += entry.scales.numel() * entry.scales.element_size()
-            self.current_host_bytes = max(0, self.current_host_bytes - hb)
-            self._notify_weight_cache_budget()
-        return self._take_return(key, entry)
+            current_stream = (
+                torch.cuda.current_stream(entry.device)
+                if entry.device.type == "cuda" and torch.cuda.is_available()
+                else None
+            )
+            if isinstance(current_stream, torch.cuda.Stream):
+                done = torch.cuda.Event()
+                done.record(current_stream)
+                refs = (entry.tensor,) if entry.scales is None else (entry.tensor, entry.scales)
+                self._in_flight_releases.append((done, refs, hb))
+                self._drain_in_flight_releases(wait=False)
+            else:
+                self.current_host_bytes = max(0, self.current_host_bytes - hb)
+                self._notify_weight_cache_budget()
+        return result
 
     def _take_return(self, key: tuple[int, int], entry: _StoredBoundary) -> torch.Tensor:
         if self._pending_return is not None and self._pending_return[0] == key:
@@ -932,12 +1138,19 @@ class LayerwiseBoundaryStore:
         if self._pending_return is not None:
             self._pending_return[2].synchronize()
             self._pending_return = None
+        for idx, ring_slot in enumerate(self._save_ring):
+            if ring_slot is not None:
+                if ring_slot[0] is not None:
+                    ring_slot[0].synchronize()
+                self._save_ring[idx] = None
+        self._drain_in_flight_releases(wait=True)
         for entry in self._slots.values():
             if entry.event is not None:
                 entry.event.synchronize()
         self._slots.clear()
         self._last_save = None
         self.current_host_bytes = 0
+        self.dma_double_buffer_bytes = 0
         self._replay_by_layer.clear()
         self.replay_host_bytes = 0
         self._input_allocations.clear()
@@ -971,14 +1184,21 @@ def plan_joint_host_ram_budget(
     recompute_ms_per_layer: float = 12.0,
     compress_ms_per_boundary: float = 0.25,
     allow_int8_codec: bool = False,
+    allowed_codecs: Sequence[str] | None = None,
     min_weight_cache_bytes: int = 0,
+    reserved_overhead_bytes: int = 0,
+    require_first_anchor: bool = False,
+    include_dma_double_buffer: bool = False,
 ) -> JointHostRamPlan:
     """Choose the minimum-cost host RAM split between boundary activations and weight caching.
 
-    Evaluates retain, compress (when ``allow_int8_codec=True``), and boundary-recompute
-    trade-offs while strictly enforcing ``boundary_host_bytes + weight_cache_bytes <= total``.
+    Evaluates retain, compress, and boundary-recompute trade-offs while strictly enforcing
+    ``reserved_overhead_bytes + boundary_host_bytes + weight_cache_bytes <= total``.
+    When ``require_first_anchor=True`` and ``host_layers >= 1``, fails closed unless at least
+    one boundary anchor (plus active DMA buffers when enabled) fits in the available budget.
     """
     total_budget = int(total_host_ram_budget_bytes)
+    reserved = max(0, int(reserved_overhead_bytes))
     layers_count = int(num_layers)
     win = int(window)
     bf16_bytes = int(boundary_bytes_bf16)
@@ -991,31 +1211,50 @@ def plan_joint_host_ram_budget(
         raise ValueError("num_layers and window must be >= 1.")
     if bf16_bytes < 0 or bw <= 0.0:
         raise ValueError("boundary_bytes_bf16 must be >= 0 and ssd_bandwidth_gbps must be > 0.")
-    if min_cache > total_budget:
-        raise ValueError("min_weight_cache_bytes exceeds total_host_ram_budget_bytes.")
+    if reserved > total_budget:
+        raise ValueError("reserved_overhead_bytes exceeds total_host_ram_budget_bytes.")
+    effective_budget = total_budget - reserved
+    if min_cache > effective_budget:
+        raise ValueError("min_weight_cache_bytes exceeds available host RAM budget.")
 
     host_layers = max(0, layers_count - max(0, min(int(vram_tail_layers), layers_count)))
-    if boundary_bytes_int8 is not None:
-        int8_bytes = int(boundary_bytes_int8)
-    elif bf16_bytes == 0:
-        int8_bytes = 0
+    numel = (bf16_bytes + 1) // 2 if bf16_bytes > 0 else 0
+    if allowed_codecs is not None:
+        codec_names = tuple(str(c).strip().lower() for c in allowed_codecs)
+        if not codec_names:
+            raise ValueError("allowed_codecs must not be empty.")
+        for cname in codec_names:
+            if cname not in ALLOWED_LAYERWISE_BOUNDARY_CODECS:
+                raise ValueError(f"Unsupported layerwise boundary codec {cname!r}.")
     else:
-        numel = (bf16_bytes + 1) // 2
-        num_blocks = (numel + _INT8_BLOCK_SIZE - 1) // _INT8_BLOCK_SIZE
-        int8_bytes = num_blocks * (_INT8_BLOCK_SIZE + 4)
-    codecs: list[tuple[str, int, float]] = [("bf16", bf16_bytes, 0.0)]
-    if allow_int8_codec:
-        codecs.append(("int8_block256", int8_bytes, max(0.0, float(compress_ms_per_boundary))))
+        codec_names = ("bf16", "int8_block256") if allow_int8_codec else ("bf16",)
 
+    codecs: list[tuple[str, int, float]] = []
+    for cname in codec_names:
+        if cname == "bf16":
+            c_bytes = bf16_bytes
+            c_ms = 0.0
+        elif cname == "int8_block256" and boundary_bytes_int8 is not None:
+            c_bytes = int(boundary_bytes_int8)
+            if c_bytes < 0 or (bf16_bytes > 0 and c_bytes == 0):
+                raise ValueError("boundary_bytes_int8 must be positive for non-empty boundaries.")
+            c_ms = max(0.0, float(compress_ms_per_boundary))
+        else:
+            c_bytes = 0 if bf16_bytes == 0 else estimate_boundary_codec_bytes(numel, cname, element_size=2)
+            c_ms = max(0.0, float(compress_ms_per_boundary))
+        codecs.append((cname, c_bytes, c_ms))
+
+    min_retained = 1 if (require_first_anchor and host_layers >= 1) else 0
     best: JointHostRamPlan | None = None
     bytes_per_ms = bw * 1e6  # GB/s * 1e9 / 1e3 = bytes per millisecond
     for codec_name, per_boundary_bytes, per_boundary_compress_ms in codecs:
-        for retained in range(host_layers, -1, -1):
+        for retained in range(host_layers, min_retained - 1, -1):
             recompute_layers = host_layers - retained
-            boundary_total = retained * win * per_boundary_bytes
-            if boundary_total + min_cache > total_budget:
+            dma_bytes = (2 * per_boundary_bytes) if (include_dma_double_buffer and retained > 0) else 0
+            boundary_total = retained * win * per_boundary_bytes + dma_bytes
+            if boundary_total + min_cache > effective_budget:
                 continue
-            available_for_weights = total_budget - boundary_total
+            available_for_weights = effective_budget - boundary_total
             weight_cache_bytes = min(working_set, available_for_weights)
             # If working set is smaller than minimum reserve, still respect available cap.
             weight_cache_bytes = max(min_cache, weight_cache_bytes) if working_set >= min_cache else available_for_weights
@@ -1052,7 +1291,11 @@ def plan_joint_host_ram_budget(
                 0 if best.boundary_codec == "bf16" else 1,
             ):
                 best = candidate
-    assert best is not None
+    if best is None:
+        raise ValueError(
+            "Unified host RAM budget cannot fit the mandatory first layer boundary anchor "
+            f"(available={effective_budget} B, min_weight_cache={min_cache} B, window={win})."
+        )
     return best
 
 
@@ -1167,6 +1410,8 @@ def execute_layerwise_microbatches(
     params: Sequence[Any],
     config: LayerwiseMicrobatchConfig,
     previous_replay_bytes: tuple[int, ...] = (),
+    churn_tracker: EvictionChurnTracker | None = None,
+    previous_traffic_penalties: Sequence[float] = (),
     on_forward_started: Callable[[int, int], None] | None = None,
     on_forward_completed: Callable[[Any], None] | None = None,
     on_backward_started: Callable[[Any], None] | None = None,
@@ -1214,22 +1459,45 @@ def execute_layerwise_microbatches(
             io_bytes = reservation() if callable(reservation) else 0
             if type(io_bytes) is not int or not 0 <= io_bytes < joint_bytes:
                 raise ValueError("Layer-wise host I/O reservation leaves no joint RAM budget.")
-            joint_bytes -= io_bytes
             warm_reservation = getattr(adapter, "reserved_host_warm_bytes", None)
             warm_bytes = warm_reservation() if callable(warm_reservation) else 0
-            if type(warm_bytes) is not int or not 0 <= warm_bytes < joint_bytes:
+            if type(warm_bytes) is not int or warm_bytes < 0:
                 raise ValueError("Host warm-up buffers leave no joint RAM budget.")
-            joint_bytes -= warm_bytes
             dataset = getattr(adapter, "layerwise_dataset_storage", None)
             dataset_bytes = dataset.size if dataset is not None else 0
-            if not 0 <= dataset_bytes < joint_bytes:
+            if dataset_bytes < 0:
                 raise ValueError("Resident dataset leaves no joint host RAM budget.")
-            joint_bytes -= dataset_bytes
             pending = getattr(adapter, "pending_snapshot_bytes", None)
             snapshot_bytes = pending() if callable(pending) else 0
-            if type(snapshot_bytes) is not int or not 0 <= snapshot_bytes < joint_bytes:
+            if type(snapshot_bytes) is not int or snapshot_bytes < 0:
                 raise ValueError("Pending checkpoint leaves no joint host RAM budget.")
-            joint_bytes -= snapshot_bytes
+            staging_reservation = getattr(adapter, "reserved_host_staging_bytes", None)
+            staging_bytes = staging_reservation() if (config.unified_boundary_budget and callable(staging_reservation)) else 0
+            if type(staging_bytes) is not int or staging_bytes < 0:
+                raise ValueError("Host staging reservation leaves no joint RAM budget.")
+            if config.unified_boundary_budget:
+                unified = resolve_unified_host_budget(
+                    total_host_budget_bytes=joint_bytes,
+                    staging_budget_bytes=staging_bytes,
+                    io_reserved_bytes=io_bytes,
+                    warm_reserved_bytes=warm_bytes,
+                    dataset_resident_bytes=dataset_bytes,
+                    pending_snapshot_bytes=snapshot_bytes,
+                )
+                if unified.available_bytes <= 0:
+                    raise ValueError("Unified host RAM reservations leave no joint RAM budget.")
+                joint_bytes = unified.available_bytes
+            else:
+                joint_bytes -= io_bytes
+                if not 0 <= warm_bytes < joint_bytes:
+                    raise ValueError("Host warm-up buffers leave no joint RAM budget.")
+                joint_bytes -= warm_bytes
+                if not 0 <= dataset_bytes < joint_bytes:
+                    raise ValueError("Resident dataset leaves no joint host RAM budget.")
+                joint_bytes -= dataset_bytes
+                if not 0 <= snapshot_bytes < joint_bytes:
+                    raise ValueError("Pending checkpoint leaves no joint host RAM budget.")
+                joint_bytes -= snapshot_bytes
             resolve = getattr(adapter, "weight_cache_budget_setter", None)
             if not callable(resolve):
                 raise ValueError("Layer-wise joint host budgeting requires a resizable packed weight cache.")
@@ -1269,6 +1537,8 @@ def execute_layerwise_microbatches(
         if config.replay_costs_ms:
             if len(config.replay_costs_ms) != num_layers or config.checkpoint_interval <= 1:
                 raise ValueError("Expected one replay cost per layer and a checkpoint interval above one.")
+        async_compress_saves = 0
+        traffic_penalties: tuple[float, ...] = ()
         while window_start < g:
             window_end = min(g, window_start + m_max)
             window_size = window_end - window_start
@@ -1282,6 +1552,8 @@ def execute_layerwise_microbatches(
                 joint_host_ram_budget_bytes=joint_bytes,
                 pinned_boundary_layers=config.pinned_boundary_layers,
                 overlap_save=config.boundary_prefetch,
+                async_compress=config.boundary_async_compress,
+                unified_boundary_budget=config.unified_boundary_budget,
                 checkpoint_interval=config.checkpoint_interval,
                 on_weight_cache_budget_change=weight_budget,
                 spill_config=config,
@@ -1319,23 +1591,51 @@ def execute_layerwise_microbatches(
                     slots = store.host_layers(first_layer)
                     if tiered:
                         slots = int(first_layer < num_layers and not store.vram_tail_layers)
-                    cost = slots * store.estimate_host_bytes_per_boundary(h0)
+                    per_boundary = store.estimate_host_bytes_per_boundary(h0)
+                    dma_reserve = (
+                        2 * per_boundary
+                        if (config.unified_boundary_budget and config.boundary_async_compress and slots > 0)
+                        else 0
+                    )
+                    cost = slots * per_boundary
                     if cost:
-                        window_size = min(window_size, max(1, store.effective_budget_bytes // cost))
+                        avail_boundary = max(0, store.effective_budget_bytes - dma_reserve)
+                        window_size = min(window_size, max(1, avail_boundary // cost))
                     if joint_bytes:
                         per_batch = cost + store.input_host_bytes + store.replay_host_bytes
                         if per_batch:
-                            window_size = min(window_size, max(1, joint_bytes // per_batch))
+                            avail_joint = max(0, joint_bytes - dma_reserve)
+                            window_size = min(window_size, max(1, avail_joint // per_batch))
                     store.window = window_size
                 if local_m + 1 == window_size:
                     break
             sample = max(hidden_states, key=store.estimate_host_bytes_per_boundary)
-            if config.replay_costs_ms:
-                costs = config.replay_costs_ms
+            use_traffic_planner = bool(config.traffic_aware_checkpointing and config.checkpoint_interval > 1)
+            active_churn_tracker = churn_tracker
+            if use_traffic_planner and active_churn_tracker is None:
+                active_churn_tracker = getattr(adapter, "churn_tracker", None)
+                if active_churn_tracker is None:
+                    active_churn_tracker = EvictionChurnTracker()
+                    churn_tracker = active_churn_tracker
+            if config.replay_costs_ms or use_traffic_planner:
+                costs = tuple(config.replay_costs_ms) if config.replay_costs_ms else (1.0,) * num_layers
                 if read_cost and previous_replay_bytes:
                     costs = tuple(
                         base + size / (1 << 20) * read_cost
                         for base, size in zip(costs, previous_replay_bytes, strict=True)
+                    )
+                if use_traffic_planner:
+                    if active_churn_tracker is not None:
+                        traffic_penalties = active_churn_tracker.layer_traffic_penalties(
+                            num_layers,
+                            previous_penalties=previous_traffic_penalties or traffic_penalties,
+                        )
+                    elif previous_traffic_penalties and len(previous_traffic_penalties) == num_layers:
+                        traffic_penalties = tuple(max(0.0, float(v)) for v in previous_traffic_penalties)
+                    else:
+                        traffic_penalties = (0.0,) * num_layers
+                    costs = tuple(
+                        base + pen for base, pen in zip(costs, traffic_penalties, strict=True)
                     )
                 slots = store.host_layers(first_layer)
                 if tiered:
@@ -1343,13 +1643,22 @@ def execute_layerwise_microbatches(
                     if slot_bytes:
                         slots = min(slots, max(0, store.effective_budget_bytes // slot_bytes))
                 if last_plan_key != (costs, slots):
+                    max_seg = COMPRESSED_ANCHOR_MAX_SEGMENT_LENGTH if config.boundary_codec != "bf16" else None
                     if tiered:
                         offsets, resident = plan_tiered_checkpoints(
-                            costs[first_layer:], slots, min(store.vram_tail_layers, num_layers - first_layer), *tiered,
+                            costs[first_layer:],
+                            slots,
+                            min(store.vram_tail_layers, num_layers - first_layer),
+                            *tiered,
+                            max_segment_length=max_seg,
                         )
                         device_plan = frozenset(first_layer + i for i in resident)
                     else:
-                        offsets = plan_replay_anchors(costs[first_layer:store.tail_start], slots)
+                        offsets = plan_replay_anchors(
+                            costs[first_layer:store.tail_start],
+                            slots,
+                            max_segment_length=max_seg,
+                        )
                     planned = tuple(first_layer + i for i in offsets)
                     last_plan_key = costs, slots
                 store.planned_anchors = planned
@@ -1360,7 +1669,7 @@ def execute_layerwise_microbatches(
                     if config.pinned_boundary_layers >= 0:
                         pin = min(len(hosts), config.pinned_boundary_layers)
                         store.pinned_start = hosts[-pin] if pin else num_layers
-                if read_cost or tiered:
+                if read_cost or tiered or use_traffic_planner:
                     checkpoint_history.append(hosts if tiered else sorted(set(planned)))
             store.check_budget(sample, first_layer=first_layer)
             del sample
@@ -1394,6 +1703,8 @@ def execute_layerwise_microbatches(
                 else None
             )
             demand_bytes = [0] * num_layers if read_cost and not storage else None
+            traffic_fwd_bytes = [0] * num_layers if use_traffic_planner else None
+            layer_traffic_fn = getattr(adapter, "layer_traffic_bytes", None)
             with torch.no_grad(), phase_storage.measure():
                 for layer_idx in range(num_layers):
                     metrics.layer_residency_entries += 1
@@ -1403,12 +1714,17 @@ def execute_layerwise_microbatches(
                             count_rows = forward_reads[layer_idx].measure()
                         elif demand_bytes is not None:
                             count_rows = capture_unique_packed_bytes(demand_bytes, layer_idx)
+                    traffic_scope = (
+                        capture_unique_packed_bytes(traffic_fwd_bytes, layer_idx)
+                        if traffic_fwd_bytes is not None
+                        else nullcontext()
+                    )
                     schedule = getattr(adapter, "forward_segment_window", None)
                     window_scope = (
                         schedule(layer_idx) if schedule is not None and window_size > 1
                         and config.rng_mode == "strict_rng_free" and moe_cache is None else nullcontext()
                     )
-                    with adapter.enter_layer_residency(layer_idx, None), count_rows, window_scope as segments:
+                    with adapter.enter_layer_residency(layer_idx, None), count_rows, traffic_scope, window_scope as segments:
                         for local_m in range(window_size):
                             h_in = hidden_states[local_m]
                             device = h_in.device
@@ -1458,6 +1774,21 @@ def execute_layerwise_microbatches(
                                 hidden_states = segments.finish(hidden_states)
                             if not _rng_states_equal(rng_before, _capture_rng_state(device)):
                                 raise RuntimeError(f"Layer {layer_idx} advanced RNG state during segment execution.")
+                    if active_churn_tracker is not None and traffic_fwd_bytes is not None:
+                        measured_bytes = int(traffic_fwd_bytes[layer_idx])
+                        if measured_bytes == 0 and callable(layer_traffic_fn):
+                            measured_bytes = max(0, int(layer_traffic_fn(layer_idx)))
+                        traffic_fwd_bytes[layer_idx] = measured_bytes
+                        if measured_bytes > 0:
+                            traffic_key = (layer_idx, window_start, "layer")
+                            active_churn_tracker.record_admission(traffic_key, measured_bytes, layer_idx=layer_idx)
+                            in_vram_tail = (
+                                layer_idx >= store.tail_start
+                                if store.device_anchors is None
+                                else layer_idx in store.device_anchors
+                            )
+                            if not in_vram_tail:
+                                active_churn_tracker.record_eviction(traffic_key, measured_bytes, layer_idx=layer_idx)
 
             if demand_bytes is not None:
                 previous_replay_bytes = tuple(demand_bytes)
@@ -1584,7 +1915,13 @@ def execute_layerwise_microbatches(
                             rebuilt = [store.reload_anchor(anchor, m) for m in range(window_size)]
                             for source in range(anchor, layer_idx):
                                 metrics.layer_residency_entries += 1
-                                with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()):
+                                rec_bytes = [0] * num_layers if active_churn_tracker is not None else None
+                                rec_scope = (
+                                    capture_unique_packed_bytes(rec_bytes, source)
+                                    if rec_bytes is not None
+                                    else nullcontext()
+                                )
+                                with hold(source), (rebuild_reads[source].measure() if storage else nullcontext()), rec_scope:
                                     for m in orders[source]:
                                         device = rebuilt[m].device
                                         saved = rng_table[source][m]
@@ -1602,6 +1939,14 @@ def execute_layerwise_microbatches(
                                         finally:
                                             if caller is not None:
                                                 _restore_rng_state(caller, device)
+                                if active_churn_tracker is not None and rec_bytes is not None:
+                                    r_bytes = int(rec_bytes[source])
+                                    if r_bytes == 0 and traffic_fwd_bytes is not None:
+                                        r_bytes = int(traffic_fwd_bytes[source])
+                                    if r_bytes > 0:
+                                        t_key = (source, window_start, "layer")
+                                        active_churn_tracker.record_admission(t_key, r_bytes, layer_idx=source)
+                                        active_churn_tracker.record_eviction(t_key, r_bytes, layer_idx=source)
                             if order == natural:
                                 rebuilt.reverse()
                             else:
@@ -1630,8 +1975,14 @@ def execute_layerwise_microbatches(
                     metrics.layer_residency_entries += 1
                     scope = scoped_weight_borrow_scope() if config.scoped_weight_borrow else nullcontext()
                     with scope as borrow_scope:
+                        bwd_bytes = [0] * num_layers if active_churn_tracker is not None else None
+                        bwd_traffic_scope = (
+                            capture_unique_packed_bytes(bwd_bytes, layer_idx)
+                            if bwd_bytes is not None
+                            else nullcontext()
+                        )
                         try:
-                            with adapter.enter_layer_residency(layer_idx, active_for_layer):
+                            with adapter.enter_layer_residency(layer_idx, active_for_layer), bwd_traffic_scope:
                                 if has_next_window and layer_idx == first_layer:
                                     prefetch_window = getattr(adapter, "prefetch_next_window", None)
                                     if callable(prefetch_window):
@@ -1671,6 +2022,16 @@ def execute_layerwise_microbatches(
                                             _restore_rng_state(rng_after_restore, h_in.device)
                                     grad_hidden[local_m] = None if h_in.grad is None else h_in.grad.detach()
                         finally:
+                            if active_churn_tracker is not None and bwd_bytes is not None:
+                                b_bytes = int(bwd_bytes[layer_idx])
+                                if b_bytes == 0 and traffic_fwd_bytes is not None:
+                                    b_bytes = int(traffic_fwd_bytes[layer_idx])
+                                if b_bytes > 0:
+                                    active_churn_tracker.record_admission(
+                                        (layer_idx, window_start, "layer"),
+                                        b_bytes,
+                                        layer_idx=layer_idx,
+                                    )
                             if borrow_scope is not None:
                                 borrow_scope.assert_no_leaks(f"layerwise.phase_b.layer_{layer_idx}")
                                 metrics.scoped_weight_borrows += borrow_scope.total_borrows
@@ -1726,6 +2087,7 @@ def execute_layerwise_microbatches(
                     on_microstep_completed(window_start + local_m)
 
             boundary_hits += store.prefetch_hits
+            async_compress_saves += store.async_compress_saves
             if store.spill:
                 spill_written += store.spill.written
                 spill_reserved = store.spill.reserved
@@ -1799,6 +2161,10 @@ def execute_layerwise_microbatches(
             diagnostics["layerwise_peak_input_host_bytes"] = metrics.peak_input_host_bytes
         if config.boundary_prefetch:
             diagnostics["layerwise_boundary_prefetch_hits"] = boundary_hits
+        if config.boundary_async_compress:
+            diagnostics["layerwise_async_compress_saves"] = async_compress_saves
+        if config.traffic_aware_checkpointing and traffic_penalties:
+            diagnostics["layerwise_traffic_penalties"] = list(traffic_penalties)
         if config.route_local_replay:
             diagnostics["layerwise_reordered_layer_windows"] = reordered_layers
         diagnostics["layerwise_prologue_replays"] = metrics.prologue_replays

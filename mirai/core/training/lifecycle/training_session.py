@@ -222,7 +222,10 @@ def create_training_session(
     rng = random.Random(config.training.seed)
     calibration_run_state = SimpleNamespace(global_step=0)
     try:
-        curriculum = CurriculumSchedule.from_config(config.training.curriculum)
+        curriculum = CurriculumSchedule.from_config(
+            config.training.curriculum,
+            max_steps=int(config.training.max_steps),
+        )
         if curriculum.uses_task_mix and config.strategy.type != "multi_task_video":
             raise ValueError(
                 "training.curriculum.task_mix_schedule requires "
@@ -248,7 +251,10 @@ def create_training_session(
                 "training.curriculum.pool_mix_schedule requires "
                 "dataset.caption_format='raw'."
             )
-        curriculum.validate_records(prepared_data.train_records)
+        curriculum.validate_records(
+            prepared_data.train_records,
+            max_steps=int(config.training.max_steps),
+        )
     except ValueError as exc:
         raise SystemExit(str(exc))
     try:

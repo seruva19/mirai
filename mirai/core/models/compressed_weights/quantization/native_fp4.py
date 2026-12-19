@@ -40,12 +40,13 @@ def _native_payload(
 
 class _NativeFP4Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, codes, scales, global_scale, meta, nvfp4_scale_rule):
+    def forward(ctx, x, codes, scales, global_scale, meta, nvfp4_scale_rule, dx_backend):
         features, columns = meta.shape
         rows = x.numel() // columns
         ctx.save_for_backward(codes, scales, global_scale)
         ctx.meta = meta
         ctx.dtype = x.dtype
+        ctx.dx_backend = dx_backend
         if rows == 0:
             return x.new_empty((*x.shape[:-1], features))
         block = meta.block_size
@@ -87,13 +88,55 @@ class _NativeFP4Linear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        codes, scales, global_scale = ctx.saved_tensors
+        features, columns = ctx.meta.shape
+        rows = grad_output.numel() // features if features else 0
+        if rows == 0:
+            return grad_output.new_empty((*grad_output.shape[:-1], columns), dtype=ctx.dtype), None, None, None, None, None, None
+        if ctx.dx_backend == "w4a16_triton":
+            if ctx.meta.format != "nvfp4":
+                raise RuntimeError("memory.moe_gemm_backend_dx='w4a16_triton' requires NVFP4 weights.")
+            if not grad_output.is_cuda or grad_output.dtype not in {torch.float16, torch.bfloat16}:
+                raise RuntimeError("W4A16 Triton dX backward requires CUDA FP16 or BF16 grad_output.")
+            from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+            from .grouped_fp4_triton import grouped_fp4_projection
+
+            grad_2d = grad_output.reshape(rows, features).contiguous()
+            ends = torch.tensor([rows], device=grad_output.device, dtype=torch.int32)
+            dx = grouped_fp4_projection(
+                grad_2d,
+                codes.unsqueeze(0).to(grad_output.device).contiguous(),
+                scales.unsqueeze(0).to(grad_output.device).contiguous(),
+                global_scale.reshape(1).to(device=grad_output.device, dtype=torch.float32).contiguous(),
+                ends,
+                columns=columns,
+                max_group_rows=rows,
+                transposed_storage=False,
+                format="nvfp4",
+                persistent=True,
+            )
+            record_dx_kernel_call("w4a16_triton")
+            return dx.reshape(*grad_output.shape[:-1], columns).to(ctx.dtype), None, None, None, None, None, None
+        if ctx.dx_backend == "sm120_fp8_dx":
+            if ctx.meta.format != "nvfp4":
+                raise RuntimeError("memory.moe_gemm_backend_dx='sm120_fp8_dx' on FP4 requires NVFP4 weights.")
+            from .sm120_fp8_dx import sm120_fp8_dx_nvfp4
+
+            dx = sm120_fp8_dx_nvfp4(
+                grad_output, codes, scales, global_scale, ctx.meta, native=True
+            )
+            return dx.to(ctx.dtype), None, None, None, None, None, None
         weight = dequantize_microscaling(
-            *ctx.saved_tensors, ctx.meta, dtype=torch.float32, device=grad_output.device
+            codes, scales, global_scale, ctx.meta, dtype=torch.float32, device=grad_output.device
         )
-        return (grad_output.float() @ weight).to(ctx.dtype), None, None, None, None, None
+        return (grad_output.float() @ weight).to(ctx.dtype), None, None, None, None, None, None
 
 
-def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta, *, nvfp4_scale_rule: str = "standard"):
+def native_fp4_linear(
+    x, codes, scales, global_scale, meta: MicroscalingMeta, *,
+    nvfp4_scale_rule: str = "standard",
+    dx_backend: str = "auto",
+):
     from mirai.core.moe.runtime.gemm import probe_backend
 
     if meta.format not in FP4_FORMATS or len(meta.shape) != 2:
@@ -103,6 +146,21 @@ def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta, *,
         raise ValueError("An adaptive NVFP4 scale rule requires the nvfp4 format.")
     if x.shape[-1] != meta.shape[1] or meta.shape[1] % meta.block_size:
         raise ValueError("Native FP4 requires matching input width aligned to the stored scale block.")
+    dx_choice = str(dx_backend or "auto").strip().lower()
+    if dx_choice == "w4a16_triton":
+        if meta.format != "nvfp4":
+            raise RuntimeError("memory.moe_gemm_backend_dx='w4a16_triton' requires NVFP4 frozen weights.")
+        if not x.is_cuda or x.dtype not in {torch.float16, torch.bfloat16}:
+            raise RuntimeError("W4A16 Triton dX backward requires CUDA FP16 or BF16 activations.")
+        dx_status = probe_backend("w4a16_triton", device=x.device)
+        if not dx_status.available:
+            raise RuntimeError(dx_status.reason)
+    elif dx_choice == "sm120_fp8_dx":
+        if meta.format != "nvfp4":
+            raise RuntimeError("memory.moe_gemm_backend_dx='sm120_fp8_dx' on FP4 requires NVFP4 frozen weights.")
+        dx_status = probe_backend("sm120_fp8_dx", device=x.device)
+        if not dx_status.available:
+            raise RuntimeError(dx_status.reason)
     if meta.format == "mxfp4" and (not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] != 12) and not (
         callable(getattr(F, "scaled_mm", None)) and hasattr(torch, "float8_e8m0fnu")
     ):
@@ -110,4 +168,4 @@ def native_fp4_linear(x, codes, scales, global_scale, meta: MicroscalingMeta, *,
     status = probe_backend("scaled_mm_fp4", device=x.device)
     if not status.available:
         raise RuntimeError(status.reason)
-    return _NativeFP4Linear.apply(x, codes, scales, global_scale, meta, nvfp4_scale_rule)
+    return _NativeFP4Linear.apply(x, codes, scales, global_scale, meta, nvfp4_scale_rule, dx_choice)

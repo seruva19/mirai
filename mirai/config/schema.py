@@ -559,6 +559,8 @@ class TrainingSection:
     layerwise_spill_run_mib: int = 0
     layerwise_joint_host_budget_gib: float = 0.0
     layerwise_boundary_prefetch: bool = False
+    layerwise_boundary_async_compress: bool = False
+    layerwise_traffic_aware_checkpointing: bool = False
     layerwise_route_local_replay: bool = False
     layerwise_auto_window: bool = False
     layerwise_checkpoint_interval: int = 1
@@ -599,6 +601,10 @@ class TrainingSection:
     timestep_sampling_mean: float = 0.0
     timestep_sampling_std: float = 1.0
     timestep_sampling_mode_scale: float = 1.29
+    timestep_stratified: bool = False
+    timestep_schedule: str = ""
+    maskdit_mask_ratio: float = 0.0
+    maskdit_unmasked_tail_fraction: float = 0.15
     warmup_steps: int = 0
     non_finite_grad_policy: str = "abort"
     max_consecutive_skipped_steps: int = 5
@@ -706,6 +712,7 @@ class OptimizerConfig:
     muon_rms_target: float = 0.2
     lora_muon_gauge_rebalance_interval: int = 0
     lora_muon_gauge_rebalance_alpha: float = 1.0
+    router_lr_scale: float = 1.0
     stochastic_rounding: bool = False
     allow_fallback: bool = True
     scheduler: str = "constant"
@@ -1021,6 +1028,7 @@ class MemoryConfig:
     block_swap_adaptive_budget: bool = False
     block_swap_adaptive_target_free_gib: float = 0.0
     residency_exclusive_vram_ram: bool = False
+    residency_unified_boundary_budget: bool = False
 
     def __post_init__(self) -> None:
         if type(self.tape_sac_recompute_moe_act) is not bool:
@@ -1952,6 +1960,8 @@ class TrainingConfig:
             "layerwise_spill_run_mib",
             "layerwise_joint_host_budget_gib",
             "layerwise_boundary_prefetch",
+            "layerwise_boundary_async_compress",
+            "layerwise_traffic_aware_checkpointing",
             "layerwise_route_local_replay",
             "layerwise_auto_window",
             "layerwise_checkpoint_interval",
@@ -1992,6 +2002,10 @@ class TrainingConfig:
             "timestep_sampling_mean",
             "timestep_sampling_std",
             "timestep_sampling_mode_scale",
+            "timestep_stratified",
+            "timestep_schedule",
+            "maskdit_mask_ratio",
+            "maskdit_unmasked_tail_fraction",
             "warmup_steps",
             "non_finite_grad_policy",
             "max_consecutive_skipped_steps",
@@ -2064,6 +2078,47 @@ class TrainingConfig:
         curriculum_raw = training_table.get("curriculum", {})
         if not isinstance(curriculum_raw, dict):
             raise ConfigError("Expected table at 'training.curriculum'.")
+        timestep_stratified_raw = training_table.get("timestep_stratified", False)
+        if not isinstance(timestep_stratified_raw, bool):
+            raise ConfigError("training.timestep_stratified must be a boolean.")
+        timestep_schedule_raw = training_table.get("timestep_schedule", "")
+        if not isinstance(timestep_schedule_raw, str):
+            raise ConfigError("training.timestep_schedule must be a string.")
+        timestep_schedule_norm = timestep_schedule_raw.strip().lower()
+        if timestep_schedule_norm not in {"", "off", "high_to_low", "low_to_high", "adaptive"}:
+            raise ConfigError(
+                "training.timestep_schedule must be one of: '', 'off', 'high_to_low', 'low_to_high', 'adaptive'."
+            )
+        maskdit_mask_ratio_raw = training_table.get("maskdit_mask_ratio", 0.0)
+        if isinstance(maskdit_mask_ratio_raw, bool) or not isinstance(
+            maskdit_mask_ratio_raw, (int, float)
+        ):
+            raise ConfigError("training.maskdit_mask_ratio must be a float in [0.0, 0.75].")
+        maskdit_mask_ratio = float(maskdit_mask_ratio_raw)
+        if (
+            not math.isfinite(maskdit_mask_ratio)
+            or maskdit_mask_ratio < 0.0
+            or maskdit_mask_ratio > 0.75
+        ):
+            raise ConfigError(
+                "training.maskdit_mask_ratio must be finite and in [0.0, 0.75]."
+            )
+        maskdit_tail_raw = training_table.get("maskdit_unmasked_tail_fraction", 0.15)
+        if isinstance(maskdit_tail_raw, bool) or not isinstance(
+            maskdit_tail_raw, (int, float)
+        ):
+            raise ConfigError(
+                "training.maskdit_unmasked_tail_fraction must be a float in [0.0, 1.0]."
+            )
+        maskdit_unmasked_tail_fraction = float(maskdit_tail_raw)
+        if (
+            not math.isfinite(maskdit_unmasked_tail_fraction)
+            or maskdit_unmasked_tail_fraction < 0.0
+            or maskdit_unmasked_tail_fraction > 1.0
+        ):
+            raise ConfigError(
+                "training.maskdit_unmasked_tail_fraction must be finite and in [0.0, 1.0]."
+            )
         policy_modules_raw = training_table.get("policy_modules", [])
         if not isinstance(policy_modules_raw, list) or not all(
             isinstance(value, str) and value.strip() for value in policy_modules_raw
@@ -2115,11 +2170,17 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_boundary_codec must be a string.")
         layerwise_boundary_codec = layerwise_boundary_codec_raw.strip().lower()
         if layerwise_boundary_codec not in {
-            "bf16", "int8_block256", "fp8_block256", "int8_block256_outlier", "fp8_block256_outlier",
+            "bf16",
+            "int8_block256",
+            "fp8_block256",
+            "int8_block256_outlier",
+            "fp8_block256_outlier",
+            "int4_block128",
+            "int4_block128_outlier",
         }:
             raise ConfigError(
                 "training.layerwise_boundary_codec must be bf16, int8_block256, fp8_block256, "
-                "int8_block256_outlier or fp8_block256_outlier."
+                "int8_block256_outlier, fp8_block256_outlier, int4_block128 or int4_block128_outlier."
             )
         layerwise_budget_raw = training_table.get("layerwise_boundary_budget_gib", 0.0)
         if type(layerwise_budget_raw) not in {int, float}:
@@ -2140,6 +2201,8 @@ class TrainingConfig:
         if type(joint) not in {int, float} or not 0 <= joint < 2**33 or 0 < joint < 2**-30:
             raise ConfigError("training.layerwise_joint_host_budget_gib must be zero or a positive byte budget below 8 EiB.")
         boundary_prefetch = training_table.get("layerwise_boundary_prefetch", False)
+        boundary_async_compress = training_table.get("layerwise_boundary_async_compress", False)
+        traffic_aware_checkpointing = training_table.get("layerwise_traffic_aware_checkpointing", False)
         route_local = training_table.get("layerwise_route_local_replay", False)
         if type(route_local) is not bool or (route_local and grad_accum_schedule != "layerwise"):
             raise ConfigError("training.layerwise_route_local_replay requires a boolean and layerwise accumulation.")
@@ -2160,7 +2223,8 @@ class TrainingConfig:
         if (not isinstance(spill_dir, str) or any(type(n) is not int or not 0 <= n < 2**43 for n in limits)
                 or ((spill_dir or any(limits)) and (
                     not spill_dir.strip() or not all(limits) or grad_accum_schedule != "layerwise"
-                    or layerwise_boundary_codec != "bf16" or replay_costs or auto_window))):
+                    or layerwise_boundary_codec != "bf16" or replay_costs or auto_window
+                    or traffic_aware_checkpointing))):
             raise ConfigError("training.layerwise_spill_dir requires positive spill limits, layerwise "
                               "accumulation and fixed bf16 checkpoint placement.")
         _validate_no_control_path("training.layerwise_spill_dir", spill_dir)
@@ -2247,11 +2311,19 @@ class TrainingConfig:
             raise ConfigError("training.layerwise_backward_lookahead requires a positive integer and layerwise accumulation.")
         if type(boundary_prefetch) is not bool:
             raise ConfigError("training.layerwise_boundary_prefetch must be a boolean.")
+        if type(boundary_async_compress) is not bool:
+            raise ConfigError("training.layerwise_boundary_async_compress must be a boolean.")
+        if type(traffic_aware_checkpointing) is not bool:
+            raise ConfigError("training.layerwise_traffic_aware_checkpointing must be a boolean.")
         if grad_accum_schedule != "layerwise":
             if joint:
                 raise ConfigError("training.layerwise_joint_host_budget_gib requires layerwise accumulation.")
             if boundary_prefetch:
                 raise ConfigError("training.layerwise_boundary_prefetch requires layerwise accumulation.")
+            if boundary_async_compress:
+                raise ConfigError("training.layerwise_boundary_async_compress requires layerwise accumulation.")
+            if traffic_aware_checkpointing:
+                raise ConfigError("training.layerwise_traffic_aware_checkpointing requires layerwise accumulation.")
         layerwise_vram_tail_raw = training_table.get("layerwise_vram_tail_layers", 0)
         host_head = training_table.get("layerwise_host_head_layers", 0)
         if type(host_head) is not int or host_head < 0 or (host_head and grad_accum_schedule != "layerwise"):
@@ -2334,6 +2406,7 @@ class TrainingConfig:
             "muon_rms_target",
             "lora_muon_gauge_rebalance_interval",
             "lora_muon_gauge_rebalance_alpha",
+            "router_lr_scale",
             "stochastic_rounding",
             "allow_fallback",
             "scheduler",
@@ -2679,6 +2752,7 @@ class TrainingConfig:
             "block_swap_adaptive_budget",
             "block_swap_adaptive_target_free_gib",
             "residency_exclusive_vram_ram",
+            "residency_unified_boundary_budget",
         }
         _forbid_unknown("memory", memory_table, memory_allowed)
 
@@ -4033,6 +4107,8 @@ class TrainingConfig:
             layerwise_spill_run_mib=spill_run_mib,
             layerwise_joint_host_budget_gib=float(joint),
             layerwise_boundary_prefetch=boundary_prefetch,
+            layerwise_boundary_async_compress=boundary_async_compress,
+            layerwise_traffic_aware_checkpointing=traffic_aware_checkpointing,
             layerwise_route_local_replay=route_local,
             layerwise_auto_window=auto_window,
             layerwise_checkpoint_interval=interval,
@@ -4087,6 +4163,10 @@ class TrainingConfig:
             timestep_sampling_mode_scale=float(
                 training_table.get("timestep_sampling_mode_scale", 1.29)
             ),
+            timestep_stratified=timestep_stratified_raw,
+            timestep_schedule=timestep_schedule_norm,
+            maskdit_mask_ratio=maskdit_mask_ratio,
+            maskdit_unmasked_tail_fraction=maskdit_unmasked_tail_fraction,
             warmup_steps=int(training_table.get("warmup_steps", 0)),
             non_finite_grad_policy=str(
                 training_table.get("non_finite_grad_policy", "abort")
@@ -4262,6 +4342,7 @@ class TrainingConfig:
             lora_muon_gauge_rebalance_alpha=float(
                 optimizer_table.get("lora_muon_gauge_rebalance_alpha", 1.0)
             ),
+            router_lr_scale=float(optimizer_table.get("router_lr_scale", 1.0)),
             stochastic_rounding=bool(
                 optimizer_table.get("stochastic_rounding", False)
             ),
@@ -4335,6 +4416,11 @@ class TrainingConfig:
                 "optimizer.lora_muon_gauge_rebalance_alpha must be finite "
                 "and in (0, 1]."
             )
+        if not (
+            math.isfinite(optimizer.router_lr_scale)
+            and optimizer.router_lr_scale > 0.0
+        ):
+            raise ConfigError("optimizer.router_lr_scale must be finite and > 0.")
         adapter = AdapterConfig(
             type=str(adapter_table.get("type", "lora")),
             selected_expert_mixed_roles=adapter_table.get("selected_expert_mixed_roles", False),
@@ -4974,6 +5060,9 @@ class TrainingConfig:
             residency_exclusive_vram_ram=bool(
                 memory_table.get("residency_exclusive_vram_ram", False)
             ),
+            residency_unified_boundary_budget=bool(
+                memory_table.get("residency_unified_boundary_budget", False)
+            ),
         )
         if not isinstance(memory_table.get("block_swap_adaptive_budget", False), bool):
             raise ConfigError("memory.block_swap_adaptive_budget must be a boolean.")
@@ -4989,6 +5078,8 @@ class TrainingConfig:
             raise ConfigError("memory.block_swap_adaptive_target_free_gib requires memory.block_swap_adaptive_budget=true.")
         if not isinstance(memory_table.get("residency_exclusive_vram_ram", False), bool):
             raise ConfigError("memory.residency_exclusive_vram_ram must be a boolean.")
+        if not isinstance(memory_table.get("residency_unified_boundary_budget", False), bool):
+            raise ConfigError("memory.residency_unified_boundary_budget must be a boolean.")
         if memory_cfg.tape_sac_recompute_moe_act and memory_cfg.activation_checkpointing_policy != "tape_sac":
             raise ConfigError(
                 "memory.tape_sac_recompute_moe_act requires "

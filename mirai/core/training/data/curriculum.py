@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import math
 from typing import Any
 
 
@@ -44,6 +45,73 @@ def _parse_schedule(raw: Any, *, value_type: str) -> dict[int, Any]:
     if raw in {None, ""}:
         return {}
     raise ValueError(f"Invalid curriculum {value_type} schedule payload: {raw!r}")
+
+
+def _parse_progress_fraction(raw_key: Any, *, value_type: str) -> float:
+    if isinstance(raw_key, bool):
+        raise ValueError(
+            f"Invalid curriculum {value_type} progress key {raw_key!r}: expected float in [0.0, 1.0]."
+        )
+    try:
+        fraction = float(raw_key)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid curriculum {value_type} progress key {raw_key!r}: expected float in [0.0, 1.0]."
+        ) from exc
+    if not math.isfinite(fraction) or fraction < 0.0 or fraction > 1.0:
+        raise ValueError(
+            f"Invalid curriculum {value_type} progress key {raw_key!r}: must be finite and in [0.0, 1.0]."
+        )
+    return fraction
+
+
+def _parse_progress_schedule(raw: Any, *, value_type: str) -> dict[float, Any]:
+    out: dict[float, Any] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            out[_parse_progress_fraction(key, value_type=value_type)] = value
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and ":" in item:
+                frac_text, _, value_text = item.partition(":")
+                frac = _parse_progress_fraction(frac_text.strip(), value_type=value_type)
+                out[frac] = value_text.strip()
+                continue
+            if isinstance(item, dict):
+                if "progress" in item and "value" in item:
+                    frac = _parse_progress_fraction(item["progress"], value_type=value_type)
+                    out[frac] = item["value"]
+                    continue
+                if len(item) == 1:
+                    key, value = next(iter(item.items()))
+                    out[_parse_progress_fraction(key, value_type=value_type)] = value
+                    continue
+            raise ValueError(
+                f"Invalid curriculum {value_type} progress schedule item: {item!r}"
+            )
+        return out
+    if raw in {None, ""}:
+        return {}
+    raise ValueError(f"Invalid curriculum {value_type} progress schedule payload: {raw!r}")
+
+
+def progress_fraction_to_step(fraction: float, *, max_steps: int) -> int:
+    """Convert normalized progress fraction in ``[0.0, 1.0]`` to a 0-indexed step threshold.
+
+    Rounding rule: ``floor(fraction * max_steps + 1e-12)`` clamped to ``[0, max_steps]``.
+    Boundary guarantees: ``0.0 -> 0`` and ``1.0 -> max_steps``.
+    """
+    max_i = int(max_steps)
+    if max_i <= 0:
+        raise ValueError("Progress curriculum schedules require max_steps > 0.")
+    frac = _parse_progress_fraction(fraction, value_type="progress")
+    if frac <= 0.0:
+        return 0
+    if frac >= 1.0:
+        return max_i
+    step = int(math.floor(frac * float(max_i) + 1e-12))
+    return max(0, min(max_i, step))
 
 
 def _normalize_task_weights(raw: Any, *, step: int) -> tuple[tuple[str, float], ...]:
@@ -163,22 +231,71 @@ class CurriculumSchedule:
         task_mix_schedule: dict[int, tuple[tuple[str, float], ...]],
         pool_metadata_key: str,
         pool_mix_schedule: dict[int, tuple[tuple[str, float], ...]],
+        progress_resolution_schedule: dict[float, str] | None = None,
+        progress_frame_schedule: dict[float, int] | None = None,
+        max_steps: int | None = None,
     ):
         self.enabled = bool(enabled)
         self._resolution_schedule = dict(sorted(resolution_schedule.items()))
         self._frame_schedule = dict(sorted(frame_schedule.items()))
+        self._progress_resolution_schedule = dict(
+            sorted((progress_resolution_schedule or {}).items())
+        )
+        self._progress_frame_schedule = dict(
+            sorted((progress_frame_schedule or {}).items())
+        )
+        self._max_steps = None if max_steps is None else int(max_steps)
         self._task_mix_schedule = dict(sorted(task_mix_schedule.items()))
         self.pool_metadata_key = str(pool_metadata_key).strip()
         self._pool_mix_schedule = dict(sorted(pool_mix_schedule.items()))
         self.task_metadata_key = TRAINING_TASK_METADATA_KEY
 
+    @property
+    def uses_progress_schedules(self) -> bool:
+        return bool(
+            self._progress_resolution_schedule or self._progress_frame_schedule
+        )
+
+    def _resolve_resolution_schedule(self, *, max_steps: int | None = None) -> dict[int, str]:
+        if not self._progress_resolution_schedule:
+            return self._resolution_schedule
+        effective_max = self._max_steps if max_steps is None else int(max_steps)
+        if effective_max is None or effective_max <= 0:
+            raise ValueError(
+                "training.curriculum.progress_resolution_schedule requires a positive max_steps."
+            )
+        resolved: dict[int, str] = {}
+        for frac, value in self._progress_resolution_schedule.items():
+            resolved[progress_fraction_to_step(frac, max_steps=effective_max)] = str(value)
+        return dict(sorted(resolved.items()))
+
+    def _resolve_frame_schedule(self, *, max_steps: int | None = None) -> dict[int, int]:
+        if not self._progress_frame_schedule:
+            return self._frame_schedule
+        effective_max = self._max_steps if max_steps is None else int(max_steps)
+        if effective_max is None or effective_max <= 0:
+            raise ValueError(
+                "training.curriculum.progress_frame_schedule requires a positive max_steps."
+            )
+        resolved: dict[int, int] = {}
+        for frac, value in self._progress_frame_schedule.items():
+            resolved[progress_fraction_to_step(frac, max_steps=effective_max)] = int(value)
+        return dict(sorted(resolved.items()))
+
     @classmethod
-    def from_config(cls, raw: dict[str, Any]) -> CurriculumSchedule:
+    def from_config(
+        cls,
+        raw: dict[str, Any],
+        *,
+        max_steps: int | None = None,
+    ) -> CurriculumSchedule:
         payload = raw if isinstance(raw, dict) else {}
         allowed = {
             "enabled",
             "resolution_schedule",
             "frame_schedule",
+            "progress_resolution_schedule",
+            "progress_frame_schedule",
             "task_mix_schedule",
             "pool_metadata_key",
             "pool_mix_schedule",
@@ -197,6 +314,14 @@ class CurriculumSchedule:
         )
         frame_raw = _parse_schedule(
             payload.get("frame_schedule", {}),
+            value_type="frame",
+        )
+        progress_resolution_raw = _parse_progress_schedule(
+            payload.get("progress_resolution_schedule", {}),
+            value_type="resolution",
+        )
+        progress_frame_raw = _parse_progress_schedule(
+            payload.get("progress_frame_schedule", {}),
             value_type="frame",
         )
         task_mix_raw = _parse_schedule(
@@ -223,6 +348,30 @@ class CurriculumSchedule:
             for step, value in frame_raw.items()
             if int(value) > 0
         }
+        progress_resolution_schedule = {
+            float(frac): str(value).strip()
+            for frac, value in progress_resolution_raw.items()
+            if str(value).strip()
+        }
+        progress_frame_schedule = {
+            float(frac): int(value)
+            for frac, value in progress_frame_raw.items()
+            if int(value) > 0
+        }
+        if resolution_schedule and progress_resolution_schedule:
+            raise ValueError(
+                "training.curriculum cannot combine absolute resolution_schedule "
+                "with progress_resolution_schedule."
+            )
+        if frame_schedule and progress_frame_schedule:
+            raise ValueError(
+                "training.curriculum cannot combine absolute frame_schedule "
+                "with progress_frame_schedule."
+            )
+        if (progress_resolution_schedule or progress_frame_schedule) and max_steps is not None and int(max_steps) <= 0:
+            raise ValueError(
+                "Progress curriculum schedules require max_steps > 0."
+            )
         task_mix_schedule = {
             int(step): _normalize_task_weights(value, step=int(step))
             for step, value in task_mix_raw.items()
@@ -235,22 +384,32 @@ class CurriculumSchedule:
             enabled=enabled,
             resolution_schedule=resolution_schedule,
             frame_schedule=frame_schedule,
+            progress_resolution_schedule=progress_resolution_schedule,
+            progress_frame_schedule=progress_frame_schedule,
+            max_steps=max_steps,
             task_mix_schedule=task_mix_schedule,
             pool_metadata_key=pool_metadata_key,
             pool_mix_schedule=pool_mix_schedule,
         )
 
-    def profile_for_step(self, step: int) -> CurriculumProfile:
+    def profile_for_step(
+        self,
+        step: int,
+        *,
+        max_steps: int | None = None,
+    ) -> CurriculumProfile:
         if not self.enabled:
             return CurriculumProfile()
         current_resolution: str | None = None
         current_frames: int | None = None
         current_task_weights: tuple[tuple[str, float], ...] = ()
         current_pool_weights: tuple[tuple[str, float], ...] = ()
-        for start_step, resolution in self._resolution_schedule.items():
+        resolution_schedule = self._resolve_resolution_schedule(max_steps=max_steps)
+        frame_schedule = self._resolve_frame_schedule(max_steps=max_steps)
+        for start_step, resolution in resolution_schedule.items():
             if int(step) >= int(start_step):
                 current_resolution = str(resolution)
-        for start_step, frame_count in self._frame_schedule.items():
+        for start_step, frame_count in frame_schedule.items():
             if int(step) >= int(start_step):
                 current_frames = int(frame_count)
         for start_step, task_weights in self._task_mix_schedule.items():
@@ -381,21 +540,37 @@ class CurriculumSchedule:
             )
         return filtered, task
 
-    def validate_records(self, records: list[dict[str, Any]]) -> None:
+    def validate_records(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        max_steps: int | None = None,
+    ) -> None:
         """Fail before training when any configured stage/task pool is unusable."""
 
-        if not self.uses_task_mix and not self.uses_pool_mix:
+        if not self.enabled:
             return
+        if not self.uses_task_mix and not self.uses_pool_mix and not self.uses_progress_schedules:
+            return
+        resolution_schedule = self._resolve_resolution_schedule(max_steps=max_steps)
+        frame_schedule = self._resolve_frame_schedule(max_steps=max_steps)
         transition_steps = sorted(
             {
-                *self._resolution_schedule,
-                *self._frame_schedule,
+                *resolution_schedule,
+                *frame_schedule,
                 *self._task_mix_schedule,
                 *self._pool_mix_schedule,
             }
         )
         for step in transition_steps:
-            stage_records = self.filter_records(records, step=step)
+            stage_records = self.filter_records(records, step=step, max_steps=max_steps)
+            if self.uses_progress_schedules and not stage_records:
+                profile = self.profile_for_step(step, max_steps=max_steps)
+                raise ValueError(
+                    "Progress curriculum stage at step "
+                    f"{int(step)} matches no dataset records "
+                    f"(resolution={profile.resolution!r}, frame_count={profile.frame_count!r})."
+                )
             if self.uses_pool_mix:
                 for record in records:
                     if not _record_metadata_value(
@@ -406,7 +581,7 @@ class CurriculumSchedule:
                             "Every curriculum pool-mix record must have non-empty "
                             f"metadata '{self.pool_metadata_key}'."
                         )
-                for pool, _weight in self.profile_for_step(step).pool_weights:
+                for pool, _weight in self.profile_for_step(step, max_steps=max_steps).pool_weights:
                     if not any(
                         _record_metadata_value(
                             record,
@@ -420,7 +595,7 @@ class CurriculumSchedule:
                             f"{int(step)} assigns positive weight to pool '{pool}', "
                             "but no matching records remain after the stage filters."
                         )
-            for task, _weight in self.profile_for_step(step).task_weights:
+            for task, _weight in self.profile_for_step(step, max_steps=max_steps).task_weights:
                 task_records = [
                     record
                     for record in stage_records
@@ -453,8 +628,9 @@ class CurriculumSchedule:
         records: list[dict[str, Any]],
         *,
         step: int,
+        max_steps: int | None = None,
     ) -> list[dict[str, Any]]:
-        profile = self.profile_for_step(step)
+        profile = self.profile_for_step(step, max_steps=max_steps)
         resolution = profile.resolution
         frame_count = profile.frame_count
         if resolution is None and frame_count is None:

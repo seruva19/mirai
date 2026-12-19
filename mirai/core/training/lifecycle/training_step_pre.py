@@ -55,10 +55,15 @@ class StepAdvanceResult:
 
 def resolve_step_sampling_context(session: Any) -> StepSamplingContext:
     run_state = session.run_state
-    curriculum_profile = session.curriculum.profile_for_step(run_state.global_step)
+    max_steps = int(session.config.training.max_steps)
+    curriculum_profile = session.curriculum.profile_for_step(
+        run_state.global_step,
+        max_steps=max_steps,
+    )
     eligible_records = session.curriculum.filter_records(
         session.train_records,
         step=run_state.global_step,
+        max_steps=max_steps,
     )
     temporal_base_ids_step = session.temporal_base_ids
     temporal_groups_step = session.temporal_groups
@@ -112,6 +117,13 @@ def _run_pre_postprocessed_training_step(
     scheduler = session.scheduler
     run_state = session.run_state
     in_backward_experts = getattr(optimizer, "_mirai_in_backward_experts", None)
+
+    set_training_progress = getattr(trainer, "set_training_progress", None)
+    if callable(set_training_progress):
+        set_training_progress(
+            step=int(run_state.global_step),
+            max_steps=int(config.training.max_steps),
+        )
 
     set_expert_step = getattr(trainer.pipeline, "set_expert_lora_training_step", None)
     if callable(set_expert_step):

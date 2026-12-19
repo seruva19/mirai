@@ -3417,11 +3417,14 @@ class LingBotVideoTransformer3DModel(nn.Module):
         encoder_attention_mask: Optional[torch.Tensor] = None,  # (B, L) 1=valid
         routing_guidance_states: Optional[torch.Tensor] = None,
         return_dict: bool = True,
+        token_mask_plan: Optional[object] = None,
     ):
         B, C, T, H, W = hidden_states.shape
         pF, pH, pW = self.config.patch_size
         gt, gh, gw = T // pF, H // pH, W // pW
         n_video = gt * gh * gw
+        mask_active = token_mask_plan is not None and bool(token_mask_plan.active)
+        n_active_video = int(token_mask_plan.num_kept_tokens) if mask_active else n_video
         L = encoder_hidden_states.shape[1]
         device = hidden_states.device
         if encoder_attention_mask is not None:
@@ -3438,7 +3441,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
         if dispersive_runtime is not None:
             dispersive_runtime.begin_forward(
                 batch_size=int(B),
-                video_tokens=int(n_video),
+                video_tokens=int(n_active_video),
                 text_lengths=text_lens_list,
                 packed_batch=bool(packed_batch),
             )
@@ -3450,8 +3453,10 @@ class LingBotVideoTransformer3DModel(nn.Module):
             n_video,
             pF * pH * pW * C,
         )
+        if mask_active:
+            patch_tokens = token_mask_plan.gather_tokens(patch_tokens)
         if packed_batch:
-            packed_patch_tokens = patch_tokens.reshape(1, B * n_video, -1)
+            packed_patch_tokens = patch_tokens.reshape(1, B * n_active_video, -1)
             x = torch.cat(
                 [self.patch_embedder(patch_tokens[i : i + 1]) for i in range(B)],
                 dim=1,
@@ -3467,7 +3472,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
             text = torch.cat(text_parts, dim=1)
             joint = _cat_interleave(
                 x,
-                [n_video] * B,
+                [n_active_video] * B,
                 text,
                 text_lens_list,
             )
@@ -3490,6 +3495,8 @@ class LingBotVideoTransformer3DModel(nn.Module):
             guidance_tokens = guidance_tokens.permute(
                 0, 2, 4, 6, 3, 5, 7, 1
             ).reshape(B, n_video, pF * pH * pW * C)
+            if mask_active:
+                guidance_tokens = token_mask_plan.gather_tokens(guidance_tokens)
             if packed_batch:
                 guidance_video = torch.cat(
                     [
@@ -3501,7 +3508,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 guidance_text = torch.zeros_like(text)
                 moe_saliency_states = _cat_interleave(
                     guidance_video,
-                    [n_video] * B,
+                    [n_active_video] * B,
                     guidance_text,
                     text_lens_list,
                 )
@@ -3522,7 +3529,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 scope_parts = [
                     torch.cat(
                         (
-                            torch.ones(n_video, device=device, dtype=torch.bool),
+                            torch.ones(n_active_video, device=device, dtype=torch.bool),
                             torch.zeros(
                                 text_lens_list[i], device=device, dtype=torch.bool
                             ),
@@ -3535,13 +3542,22 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 moe_route_scope_mask = torch.zeros(
                     (B, joint_seq_len), device=device, dtype=torch.bool
                 )
-                moe_route_scope_mask[:, :n_video] = True
+                moe_route_scope_mask[:, :n_active_video] = True
 
         # Per-sample RoPE: video t-axis start = real text length of this sample + 1
-        rotary_parts = [
-            self.rope(make_joint_position_ids(text_lens_list[i], gt, gh, gw, device))
-            for i in range(B)
-        ]
+        if mask_active:
+            keep_idx_dev = token_mask_plan.keep_indices.to(device=device, dtype=torch.long)
+            rotary_parts = []
+            for i in range(B):
+                full_pos = make_joint_position_ids(text_lens_list[i], gt, gh, gw, device)
+                kept_video_pos = full_pos.index_select(0, keep_idx_dev[i])
+                text_pos = full_pos[n_video:]
+                rotary_parts.append(self.rope(torch.cat((kept_video_pos, text_pos), dim=0)))
+        else:
+            rotary_parts = [
+                self.rope(make_joint_position_ids(text_lens_list[i], gt, gh, gw, device))
+                for i in range(B)
+            ]
         if packed_batch:
             rotary = torch.cat(rotary_parts, dim=0).unsqueeze(0)
         else:
@@ -3580,7 +3596,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
         packed_indices = None
         has_padding = encoder_attention_mask is not None and bool((text_lens < L).any())
         if packed_batch or use_packed_attention:
-            sample_seq_lens = [n_video + text_len for text_len in text_lens_list]
+            sample_seq_lens = [n_active_video + text_len for text_len in text_lens_list]
             cu_seqlens = torch.zeros(B + 1, device=device, dtype=torch.int32)
             cu_seqlens[1:] = torch.cumsum(
                 torch.tensor(sample_seq_lens, device=device, dtype=torch.int32),
@@ -3593,7 +3609,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
             has_padding = False
         if has_padding:
             key_mask = torch.cat(
-                [torch.ones(B, n_video, dtype=torch.bool, device=device),
+                [torch.ones(B, n_active_video, dtype=torch.bool, device=device),
                  encoder_attention_mask.bool()],
                 dim=1,
             )
@@ -3690,7 +3706,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
         if packed_batch:
             temb_input = torch.cat(
                 [
-                    t_emb[i : i + 1].unsqueeze(1).expand(1, n_video + text_lens_list[i], -1)
+                    t_emb[i : i + 1].unsqueeze(1).expand(1, n_active_video + text_lens_list[i], -1)
                     for i in range(B)
                 ],
                 dim=1,
@@ -4154,11 +4170,13 @@ class LingBotVideoTransformer3DModel(nn.Module):
         if packed_batch:
             split_lengths: list[int] = []
             for text_len in text_lens_list:
-                split_lengths.extend([n_video, text_len])
+                split_lengths.extend([n_active_video, text_len])
             parts = torch.split(projected, split_lengths, dim=1)
-            x = torch.cat(parts[::2], dim=1).reshape(B, n_video, -1)
+            x = torch.cat(parts[::2], dim=1).reshape(B, n_active_video, -1)
         else:
-            x = projected[:, :n_video]
+            x = projected[:, :n_active_video]
+        if mask_active:
+            x = token_mask_plan.scatter_tokens(x, fill_value=0.0)
 
         # unpatchify (matches the rearrange in postprocess)
         Cout = self.config.out_channels

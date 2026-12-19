@@ -93,6 +93,98 @@ def block_scores_from_router_loads(
 
 
 @dataclass(frozen=True)
+class UnifiedHostBudget:
+    """Single-source host RAM breakdown with each reservation deducted exactly once."""
+
+    total_host_budget_bytes: int
+    staging_budget_bytes: int = 0
+    io_reserved_bytes: int = 0
+    warm_reserved_bytes: int = 0
+    dataset_resident_bytes: int = 0
+    pending_snapshot_bytes: int = 0
+    input_host_bytes: int = 0
+    replay_host_bytes: int = 0
+    dma_double_buffer_bytes: int = 0
+    available_bytes: int = 0
+
+    @property
+    def total_reserved_bytes(self) -> int:
+        return (
+            self.staging_budget_bytes
+            + self.io_reserved_bytes
+            + self.warm_reserved_bytes
+            + self.dataset_resident_bytes
+            + self.pending_snapshot_bytes
+            + self.input_host_bytes
+            + self.replay_host_bytes
+            + self.dma_double_buffer_bytes
+        )
+
+
+def resolve_unified_host_budget(
+    *,
+    total_host_budget_bytes: int,
+    staging_budget_bytes: int = 0,
+    io_reserved_bytes: int = 0,
+    warm_reserved_bytes: int = 0,
+    dataset_resident_bytes: int = 0,
+    pending_snapshot_bytes: int = 0,
+    input_host_bytes: int = 0,
+    replay_host_bytes: int = 0,
+    dma_double_buffer_bytes: int = 0,
+    mandatory_first_anchor_bytes: int = 0,
+) -> UnifiedHostBudget:
+    """Compute available host RAM for boundary + weight residency without double-counting."""
+    values = {
+        "total_host_budget_bytes": total_host_budget_bytes,
+        "staging_budget_bytes": staging_budget_bytes,
+        "io_reserved_bytes": io_reserved_bytes,
+        "warm_reserved_bytes": warm_reserved_bytes,
+        "dataset_resident_bytes": dataset_resident_bytes,
+        "pending_snapshot_bytes": pending_snapshot_bytes,
+        "input_host_bytes": input_host_bytes,
+        "replay_host_bytes": replay_host_bytes,
+        "dma_double_buffer_bytes": dma_double_buffer_bytes,
+        "mandatory_first_anchor_bytes": mandatory_first_anchor_bytes,
+    }
+    for name, raw in values.items():
+        if type(raw) is not int or raw < 0:
+            raise ValueError(f"{name} must be a non-negative integer.")
+    reserved = (
+        staging_budget_bytes
+        + io_reserved_bytes
+        + warm_reserved_bytes
+        + dataset_resident_bytes
+        + pending_snapshot_bytes
+        + input_host_bytes
+        + replay_host_bytes
+        + dma_double_buffer_bytes
+    )
+    if reserved > total_host_budget_bytes:
+        raise ValueError(
+            f"Unified host RAM reservations ({reserved} B) exceed total budget ({total_host_budget_bytes} B)."
+        )
+    available = total_host_budget_bytes - reserved
+    if mandatory_first_anchor_bytes > available:
+        raise ValueError(
+            f"Unified host RAM budget ({available} B available) cannot fit the mandatory first boundary anchor "
+            f"({mandatory_first_anchor_bytes} B)."
+        )
+    return UnifiedHostBudget(
+        total_host_budget_bytes=total_host_budget_bytes,
+        staging_budget_bytes=staging_budget_bytes,
+        io_reserved_bytes=io_reserved_bytes,
+        warm_reserved_bytes=warm_reserved_bytes,
+        dataset_resident_bytes=dataset_resident_bytes,
+        pending_snapshot_bytes=pending_snapshot_bytes,
+        input_host_bytes=input_host_bytes,
+        replay_host_bytes=replay_host_bytes,
+        dma_double_buffer_bytes=dma_double_buffer_bytes,
+        available_bytes=available,
+    )
+
+
+@dataclass(frozen=True)
 class ResidencyPlan:
     """Immutable residency plan consumed by BlockSwapManager."""
 
@@ -110,6 +202,8 @@ class ResidencyPlan:
     joint_host_budget_bytes: int = 0
     exclusive_vram_ram: bool = False
     scan_resistant: bool = False
+    unified_boundary_budget: bool = False
+    boundary_reserved_bytes: int = 0
 
     @property
     def resident_set(self) -> frozenset[int]:
@@ -134,8 +228,37 @@ class ResidencyPlan:
     @property
     def effective_host_cache_bytes(self) -> int:
         if self.joint_host_budget_bytes > 0:
-            return max(0, int(self.joint_host_budget_bytes) - int(self.staging_budget_bytes))
+            deduct = int(self.staging_budget_bytes)
+            if self.unified_boundary_budget:
+                deduct += int(self.boundary_reserved_bytes)
+            return max(0, int(self.joint_host_budget_bytes) - deduct)
         return max(0, int(self.host_budget_bytes))
+
+    def available_host_budget_bytes(
+        self,
+        *,
+        io_reserved_bytes: int = 0,
+        warm_reserved_bytes: int = 0,
+        dataset_resident_bytes: int = 0,
+        pending_snapshot_bytes: int = 0,
+        input_host_bytes: int = 0,
+        replay_host_bytes: int = 0,
+        dma_double_buffer_bytes: int = 0,
+        mandatory_first_anchor_bytes: int = 0,
+    ) -> UnifiedHostBudget:
+        total = int(self.joint_host_budget_bytes) if self.joint_host_budget_bytes > 0 else int(self.host_budget_bytes)
+        return resolve_unified_host_budget(
+            total_host_budget_bytes=total,
+            staging_budget_bytes=int(self.staging_budget_bytes),
+            io_reserved_bytes=io_reserved_bytes,
+            warm_reserved_bytes=warm_reserved_bytes,
+            dataset_resident_bytes=dataset_resident_bytes,
+            pending_snapshot_bytes=pending_snapshot_bytes,
+            input_host_bytes=input_host_bytes,
+            replay_host_bytes=replay_host_bytes,
+            dma_double_buffer_bytes=dma_double_buffer_bytes,
+            mandatory_first_anchor_bytes=mandatory_first_anchor_bytes,
+        )
 
     def block_in_ram_cache(self, block_idx: int) -> bool:
         """Return whether a block may also occupy host RAM cache under exclusivity rules."""
@@ -145,7 +268,7 @@ class ResidencyPlan:
 
 
 class EvictionChurnTracker:
-    """Pure-Python unified host/device/staging occupancy and eviction-churn tracker."""
+    """Pure-Python unified host/device/staging occupancy and per-layer eviction-churn tracker."""
 
     def __init__(self, *, history_capacity: int = 4096) -> None:
         self._history_capacity = max(16, int(history_capacity))
@@ -160,8 +283,28 @@ class EvictionChurnTracker:
         self.host_bytes: int = 0
         self.device_bytes: int = 0
         self.staging_bytes: int = 0
+        self._layer_admissions: dict[int, int] = {}
+        self._layer_evictions: dict[int, int] = {}
+        self._layer_evicted_bytes: dict[int, int] = {}
+        self._layer_re_admissions: dict[int, int] = {}
+        self._layer_re_admitted_bytes: dict[int, int] = {}
 
-    def record_eviction(self, key: object, nbytes: int, *, exclusive: bool = False) -> None:
+    @staticmethod
+    def _infer_layer_idx(key: object, layer_idx: int | None) -> int | None:
+        if layer_idx is not None:
+            return int(layer_idx)
+        if isinstance(key, tuple) and key and type(key[0]) is int and key[0] >= 0:
+            return key[0]
+        return None
+
+    def record_eviction(
+        self,
+        key: object,
+        nbytes: int,
+        *,
+        exclusive: bool = False,
+        layer_idx: int | None = None,
+    ) -> None:
         size = max(0, int(nbytes))
         if exclusive:
             self.exclusive_evictions += 1
@@ -169,21 +312,150 @@ class EvictionChurnTracker:
             return
         self.evictions += 1
         self.evicted_bytes += size
+        resolved_layer = self._infer_layer_idx(key, layer_idx)
+        if resolved_layer is not None:
+            self._layer_evictions[resolved_layer] = self._layer_evictions.get(resolved_layer, 0) + 1
+            self._layer_evicted_bytes[resolved_layer] = self._layer_evicted_bytes.get(resolved_layer, 0) + size
         if key in self._recently_evicted:
             self._recently_evicted.move_to_end(key)
         self._recently_evicted[key] = size
         while len(self._recently_evicted) > self._history_capacity:
             self._recently_evicted.popitem(last=False)
 
-    def record_admission(self, key: object, nbytes: int) -> bool:
+    def record_admission(
+        self,
+        key: object,
+        nbytes: int,
+        *,
+        layer_idx: int | None = None,
+    ) -> bool:
         size = max(0, int(nbytes))
         self.admissions += 1
+        resolved_layer = self._infer_layer_idx(key, layer_idx)
+        if resolved_layer is not None:
+            self._layer_admissions[resolved_layer] = self._layer_admissions.get(resolved_layer, 0) + 1
         if key in self._recently_evicted:
             del self._recently_evicted[key]
             self.re_admissions += 1
             self.re_admitted_bytes += size
+            if resolved_layer is not None:
+                self._layer_re_admissions[resolved_layer] = self._layer_re_admissions.get(resolved_layer, 0) + 1
+                self._layer_re_admitted_bytes[resolved_layer] = (
+                    self._layer_re_admitted_bytes.get(resolved_layer, 0) + size
+                )
             return True
         return False
+
+    def layer_churn_score(self, layer_idx: int, *, min_admissions: int = 2) -> float:
+        """Return per-layer re-admission churn rate with cold-start damping."""
+        idx = int(layer_idx)
+        admits = self._layer_admissions.get(idx, 0)
+        if admits < max(1, int(min_admissions)):
+            return 0.0
+        return float(self._layer_re_admissions.get(idx, 0)) / float(admits)
+
+    def layer_traffic_penalties(
+        self,
+        num_layers: int,
+        *,
+        previous_penalties: Sequence[float] | None = None,
+        hysteresis_ratio: float = 0.15,
+        min_admissions: int = 2,
+        ms_per_mib: float = 1.0,
+    ) -> tuple[float, ...]:
+        """Compute per-layer replay cost penalties from eviction churn with cold-start & hysteresis."""
+        layers_count = max(0, int(num_layers))
+        if layers_count == 0:
+            return ()
+        hyst = max(0.0, float(hysteresis_ratio))
+        scale = max(0.0, float(ms_per_mib))
+        prev = tuple(float(v) for v in previous_penalties) if previous_penalties else (0.0,) * layers_count
+        if len(prev) != layers_count:
+            prev = (0.0,) * layers_count
+        out: list[float] = []
+        for idx in range(layers_count):
+            admits = self._layer_admissions.get(idx, 0)
+            if admits < max(1, int(min_admissions)):
+                out.append(prev[idx])
+                continue
+            readmitted_mib = float(self._layer_re_admitted_bytes.get(idx, 0)) / float(1 << 20)
+            raw = readmitted_mib * scale
+            old = prev[idx]
+            if old > 0.0:
+                rel_delta = abs(raw - old) / old
+                out.append(raw if rel_delta >= hyst else old)
+            else:
+                out.append(raw if raw > 0.0 else 0.0)
+        return tuple(out)
+
+    def reset(self) -> None:
+        """Deterministically clear all tracked counters and per-layer attribution state."""
+        self._recently_evicted.clear()
+        self.admissions = 0
+        self.evictions = 0
+        self.evicted_bytes = 0
+        self.re_admissions = 0
+        self.re_admitted_bytes = 0
+        self.exclusive_evictions = 0
+        self.exclusive_evicted_bytes = 0
+        self.host_bytes = 0
+        self.device_bytes = 0
+        self.staging_bytes = 0
+        self._layer_admissions.clear()
+        self._layer_evictions.clear()
+        self._layer_evicted_bytes.clear()
+        self._layer_re_admissions.clear()
+        self._layer_re_admitted_bytes.clear()
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "admissions": int(self.admissions),
+            "evictions": int(self.evictions),
+            "evicted_bytes": int(self.evicted_bytes),
+            "re_admissions": int(self.re_admissions),
+            "re_admitted_bytes": int(self.re_admitted_bytes),
+            "exclusive_evictions": int(self.exclusive_evictions),
+            "exclusive_evicted_bytes": int(self.exclusive_evicted_bytes),
+            "host_bytes": int(self.host_bytes),
+            "device_bytes": int(self.device_bytes),
+            "staging_bytes": int(self.staging_bytes),
+            "history_capacity": int(self._history_capacity),
+            "recently_evicted": list(self._recently_evicted.keys()),
+            "layer_admissions": {int(k): int(v) for k, v in sorted(self._layer_admissions.items())},
+            "layer_evictions": {int(k): int(v) for k, v in sorted(self._layer_evictions.items())},
+            "layer_evicted_bytes": {int(k): int(v) for k, v in sorted(self._layer_evicted_bytes.items())},
+            "layer_re_admissions": {int(k): int(v) for k, v in sorted(self._layer_re_admissions.items())},
+            "layer_re_admitted_bytes": {int(k): int(v) for k, v in sorted(self._layer_re_admitted_bytes.items())},
+        }
+
+    def load_state_dict(self, state: Mapping[str, object]) -> None:
+        self.reset()
+        self.admissions = max(0, int(state.get("admissions", 0)))
+        self.evictions = max(0, int(state.get("evictions", 0)))
+        self.evicted_bytes = max(0, int(state.get("evicted_bytes", 0)))
+        self.re_admissions = max(0, int(state.get("re_admissions", 0)))
+        self.re_admitted_bytes = max(0, int(state.get("re_admitted_bytes", 0)))
+        self.exclusive_evictions = max(0, int(state.get("exclusive_evictions", 0)))
+        self.exclusive_evicted_bytes = max(0, int(state.get("exclusive_evicted_bytes", 0)))
+        self.host_bytes = max(0, int(state.get("host_bytes", 0)))
+        self.device_bytes = max(0, int(state.get("device_bytes", 0)))
+        self.staging_bytes = max(0, int(state.get("staging_bytes", 0)))
+        if "history_capacity" in state:
+            self._history_capacity = max(1, int(state["history_capacity"]))
+        raw_recent = state.get("recently_evicted", ())
+        if isinstance(raw_recent, (list, tuple)):
+            for key in raw_recent[-self._history_capacity:]:
+                self._recently_evicted[key] = None
+        for attr, key in (
+            ("_layer_admissions", "layer_admissions"),
+            ("_layer_evictions", "layer_evictions"),
+            ("_layer_evicted_bytes", "layer_evicted_bytes"),
+            ("_layer_re_admissions", "layer_re_admissions"),
+            ("_layer_re_admitted_bytes", "layer_re_admitted_bytes"),
+        ):
+            raw = state.get(key, {})
+            if isinstance(raw, Mapping):
+                setattr(self, attr, {int(k): max(0, int(v)) for k, v in raw.items()})
 
     def update_occupancy(
         self, *, host_bytes: int | None = None, device_bytes: int | None = None, staging_bytes: int | None = None
@@ -203,7 +475,22 @@ class EvictionChurnTracker:
     def eviction_ratio(self) -> float:
         return float(self.evictions) / float(max(1, self.admissions))
 
-    def snapshot(self) -> dict[str, int | float]:
+    def snapshot(self) -> dict[str, object]:
+        layers = sorted(
+            set(self._layer_admissions) | set(self._layer_evictions) | set(self._layer_re_admissions)
+        )
+        per_layer = {
+            idx: {
+                "admissions": int(self._layer_admissions.get(idx, 0)),
+                "evictions": int(self._layer_evictions.get(idx, 0)),
+                "evicted_bytes": int(self._layer_evicted_bytes.get(idx, 0)),
+                "re_admissions": int(self._layer_re_admissions.get(idx, 0)),
+                "re_admitted_bytes": int(self._layer_re_admitted_bytes.get(idx, 0)),
+                "churn_rate": float(self._layer_re_admissions.get(idx, 0))
+                / float(max(1, self._layer_admissions.get(idx, 0))),
+            }
+            for idx in layers
+        }
         return {
             "host_bytes": int(self.host_bytes),
             "device_bytes": int(self.device_bytes),
@@ -218,6 +505,7 @@ class EvictionChurnTracker:
             "exclusive_evicted_bytes": int(self.exclusive_evicted_bytes),
             "churn_rate": float(self.churn_rate),
             "eviction_ratio": float(self.eviction_ratio),
+            "per_layer_churn": per_layer,
         }
 
 
@@ -315,6 +603,8 @@ def build_residency_plan(
     joint_host_budget_bytes: int = 0,
     exclusive_vram_ram: bool = False,
     scan_resistant: bool = False,
+    unified_boundary_budget: bool = False,
+    boundary_reserved_bytes: int = 0,
 ) -> ResidencyPlan:
     total = max(0, int(total_blocks))
     swap_count = max(0, min(int(blocks_to_swap), total))
@@ -362,4 +652,6 @@ def build_residency_plan(
         joint_host_budget_bytes=max(0, int(joint_host_budget_bytes)),
         exclusive_vram_ram=bool(exclusive_vram_ram),
         scan_resistant=bool(scan_resistant),
+        unified_boundary_budget=bool(unified_boundary_budget),
+        boundary_reserved_bytes=max(0, int(boundary_reserved_bytes)),
     )

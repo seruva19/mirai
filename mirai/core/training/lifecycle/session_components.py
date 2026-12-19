@@ -58,9 +58,11 @@ def build_training_runtime_components(
                 or set(names) != set(selected_expert_roles)):
             raise ValueError("Mixed selected-expert roles must cover every trainable parameter exactly once.")
     lora_pairs: tuple[Any, ...] = ()
-    if str(config.optimizer.type).strip().lower() in {
+    optimizer_type_key = str(config.optimizer.type).strip().lower()
+    if optimizer_type_key in {
         "lora_pro_adamw",
         "lora_muon",
+        "lora_muon_hybrid",
     }:
         from mirai.core.training.optim.lora_pairs import (
             collect_lora_factor_pairs,
@@ -69,14 +71,22 @@ def build_training_runtime_components(
         training_model = trainer.pipeline.get_training_model()
         if training_model is None:
             raise ValueError("Paired LoRA optimizer requires a training model.")
-        optimizer_name = (
-            "LoRA-Pro"
-            if str(config.optimizer.type).strip().lower() == "lora_pro_adamw"
-            else "LoRA-Muon"
-        )
+        if optimizer_type_key == "lora_pro_adamw":
+            optimizer_name = "LoRA-Pro"
+        elif optimizer_type_key == "lora_muon_hybrid":
+            optimizer_name = "LoRA-Muon-Hybrid"
+        else:
+            optimizer_name = "LoRA-Muon"
         lora_pairs = collect_lora_factor_pairs(
             training_model,
             consumer=optimizer_name,
+            include_only_trainable=(optimizer_type_key == "lora_muon_hybrid"),
+            allow_zero_runtime_scale=(optimizer_type_key == "lora_muon_hybrid"),
+            trainable_param_ids=(
+                {id(param) for param in params}
+                if optimizer_type_key == "lora_muon_hybrid"
+                else None
+            ),
         )
     if str(config.optimizer.type).strip().lower() in {"async_cpu_adamw", "async_cpu_flash_adamw"}:
         from mirai.core.training.training_policy import TrainingPolicy
@@ -120,6 +130,7 @@ def build_training_runtime_components(
         lora_muon_gauge_rebalance_alpha=(
             config.optimizer.lora_muon_gauge_rebalance_alpha
         ),
+        router_lr_scale=config.optimizer.router_lr_scale,
     )
     if bool(config.training.optimizer_cpu_offload):
         optimizer_result = OptimizerBuildResult(

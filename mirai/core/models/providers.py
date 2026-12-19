@@ -540,6 +540,13 @@ class ModelFamilyProvider:
         _ = cfg
         return bool(self.perft_e_adapter)
 
+    def supports_token_masking(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        """Whether this model family implements provider-owned MaskDiT token masking."""
+        _ = cfg
+        return False
+
     def build_esft_calibration_targets(
         self,
         pipeline: Any,

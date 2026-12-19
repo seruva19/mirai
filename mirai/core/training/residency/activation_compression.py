@@ -410,3 +410,102 @@ def measure_activation_compression_sqnr(
             compression_ratio=original_bytes / max(stored_bytes, 1),
         )
     return results
+
+
+INT4_BLOCK128_SIZE = 128
+INT4_BLOCK128_PACKED_BYTES = 64
+INT4_BLOCK128_METADATA_BYTES = 4
+INT4_BLOCK128_OUTLIER_METADATA_BYTES = 12
+INT4_BLOCK128_TOTAL_BYTES = INT4_BLOCK128_PACKED_BYTES + INT4_BLOCK128_METADATA_BYTES
+INT4_BLOCK128_OUTLIER_TOTAL_BYTES = INT4_BLOCK128_PACKED_BYTES + INT4_BLOCK128_OUTLIER_METADATA_BYTES
+
+
+@lru_cache(maxsize=16)
+def _orthonormal_hadamard_128(device_str: str):
+    """Build and cache the orthonormal 128x128 Walsh-Hadamard matrix (H / sqrt(128))."""
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    for _ in range(7):
+        top = torch.cat((h, h), dim=1)
+        bottom = torch.cat((h, -h), dim=1)
+        h = torch.cat((top, bottom), dim=0)
+    h = h * (1.0 / sqrt(float(INT4_BLOCK128_SIZE)))
+    return h.to(device=torch.device(device_str))
+
+
+def fwht_block128(blocks):
+    """Apply the orthonormal length-128 Walsh-Hadamard transform along the last dimension."""
+    if blocks.shape[-1] != INT4_BLOCK128_SIZE:
+        raise ValueError(f"fwht_block128 requires last dimension {INT4_BLOCK128_SIZE}, got {blocks.shape[-1]}.")
+    h = _orthonormal_hadamard_128(str(blocks.device))
+    with torch.autocast(device_type=blocks.device.type, enabled=False):
+        return blocks.float() @ h
+
+
+def estimate_int4_block128_bytes(numel: int, *, outlier: bool = False) -> int:
+    """Exact serialized host byte count for int4_block128 or int4_block128_outlier."""
+    count = int(numel)
+    if count < 0:
+        raise ValueError("numel must be non-negative.")
+    num_blocks = (count + INT4_BLOCK128_SIZE - 1) // INT4_BLOCK128_SIZE
+    per_block = INT4_BLOCK128_OUTLIER_TOTAL_BYTES if outlier else INT4_BLOCK128_TOTAL_BYTES
+    return num_blocks * per_block
+
+
+def encode_int4_block128(tensor, *, outlier: bool = False):
+    """Encode an arbitrary-shape tensor with orthonormal FWHT-128 and symmetric INT4 [-7, 7] packing.
+
+    Fails closed on NaN or Inf values rather than silently corrupting boundary activations.
+    Returns ``(packed_uint8, metadata_fp32)`` with exact total size
+    ``68 * ceil(numel / 128)`` bytes (or ``76 * ceil(numel / 128)`` with ``outlier=True``).
+    """
+    flat = tensor.detach().reshape(-1).float()
+    numel = flat.numel()
+    meta_cols = 3 if outlier else 1
+    if numel == 0:
+        empty_packed = torch.empty((0, INT4_BLOCK128_PACKED_BYTES), dtype=torch.uint8, device=flat.device)
+        empty_meta = torch.empty((0, meta_cols), dtype=torch.float32, device=flat.device)
+        return empty_packed, empty_meta
+    if not bool(torch.isfinite(flat).all().item()):
+        raise ValueError("int4_block128 boundary codec rejects NaN or Inf activation values.")
+    with torch.autocast(device_type=flat.device.type, enabled=False):
+        pad = (-numel) % INT4_BLOCK128_SIZE
+        if pad:
+            flat = torch.nn.functional.pad(flat, (0, pad))
+        blocks = flat.reshape(-1, INT4_BLOCK128_SIZE).float()
+        if outlier:
+            index = blocks.abs().argmax(dim=1, keepdim=True)
+            peak = blocks.gather(1, index).float()
+            blocks = blocks.scatter(1, index, 0.0)
+        rotated = fwht_block128(blocks)
+        if not bool(torch.isfinite(rotated).all().item()):
+            raise ValueError("int4_block128 boundary codec overflowed during FWHT transform.")
+        max_abs = rotated.abs().amax(dim=1, keepdim=True)
+        scale = (max_abs / 7.0).clamp_min(torch.finfo(torch.float32).tiny).float()
+        if not bool(torch.isfinite(scale).all().item()):
+            raise ValueError("int4_block128 boundary codec produced non-finite block scales.")
+        q = torch.round(rotated / scale).clamp(-7.0, 7.0).to(torch.int16)
+        u4 = (q + 7).to(torch.uint8)
+        packed = u4[:, 0::2] | (u4[:, 1::2] << 4)
+        metadata = torch.cat((scale, index.float(), peak), dim=1).float() if outlier else scale.float()
+    return packed.contiguous(), metadata.contiguous()
+
+
+def decode_int4_block128(packed, metadata, orig_shape: tuple[int, ...], orig_dtype, device, *, outlier: bool = False):
+    """Decode packed FWHT-128 INT4 boundary blocks back to ``(orig_shape, orig_dtype, device)``."""
+    numel = prod(orig_shape)
+    if numel == 0:
+        return torch.empty(orig_shape, dtype=orig_dtype, device=device)
+    target_device = torch.device(device)
+    with torch.autocast(device_type=target_device.type, enabled=False):
+        packed_dev = packed.to(device=target_device, non_blocking=True)
+        meta_dev = metadata.to(device=target_device, non_blocking=True).to(dtype=torch.float32)
+        lo = (packed_dev & 0x0F).to(torch.int16) - 7
+        hi = ((packed_dev >> 4) & 0x0F).to(torch.int16) - 7
+        unpacked = torch.stack((lo, hi), dim=-1).reshape(-1, INT4_BLOCK128_SIZE).to(dtype=torch.float32)
+        rotated = unpacked * meta_dev[:, :1]
+        restored = fwht_block128(rotated).float()
+        if outlier:
+            restored.scatter_(1, meta_dev[:, 1:2].long(), meta_dev[:, 2:3].float())
+        if not bool(torch.isfinite(restored).all().item()):
+            raise ValueError("int4_block128 boundary codec produced non-finite values during decode.")
+        return restored.reshape(-1)[:numel].reshape(orig_shape).to(dtype=orig_dtype)

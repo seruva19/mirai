@@ -84,6 +84,9 @@ class PerftEAdapter(nn.Module):
     def set_lora_scale(self, scale: float) -> None:
         self.runtime_scale = float(scale)
 
+    def resolve_lora_scale(self) -> tuple[float, float]:
+        return float(self.scaling), float(self.runtime_scale)
+
     def set_expert_alias_indices(
         self, alias_indices: Sequence[int] | torch.Tensor | None
     ) -> None:

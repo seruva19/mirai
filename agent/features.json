@@ -10283,6 +10283,304 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "int4_block128_boundary_codec",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "estimate_boundary_codec_bytes",
+        "plan_replay_anchors",
+        "plan_tiered_checkpoints"
+      ],
+      "config_keys": [
+        "training.layerwise_boundary_codec"
+      ],
+      "disabled_config": {
+        "training.layerwise_boundary_codec": "bf16"
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "INT4 FWHT-128 layerwise boundary codec",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "async_compressed_boundary_transfer",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LayerwiseBoundaryStore",
+        "execute_layerwise_microbatches"
+      ],
+      "config_keys": [
+        "training.layerwise_boundary_async_compress"
+      ],
+      "disabled_config": {
+        "training.layerwise_boundary_async_compress": false
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Async compressed layerwise boundary transfers",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "unified_residency_boundary_budget",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/residency_plan.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ResidencyPlan",
+        "EvictionChurnTracker",
+        "UnifiedHostBudget",
+        "resolve_unified_host_budget"
+      ],
+      "config_keys": [
+        "memory.residency_unified_boundary_budget",
+        "training.layerwise_traffic_aware_checkpointing"
+      ],
+      "disabled_config": {
+        "memory.residency_unified_boundary_budget": false,
+        "training.layerwise_traffic_aware_checkpointing": false
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/block_swap.py",
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Unified residency boundary budget and traffic-aware checkpointing",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sm120_nvfp4_fwd_w4a16_bwd",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "sm120_grouped_forward_w4a16_backward",
+        "grouped_fp4_w4a16_dx_reference"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_dx"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_dx": ""
+      },
+      "contract_paths": [
+        "tests/test_sm120_dx_backward_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "readme_claim": "SM120 NVFP4 forward with fused Triton W4A16 dX backward",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sm120_fp8_dx_backward",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "sm120_fp8_dx_blockwise",
+        "sm120_fp8_dx_nvfp4",
+        "sm120_grouped_fp8_dx_nvfp4",
+        "sm120_grouped_fp8_dx_from_dense_weights"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_dx"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_dx": ""
+      },
+      "contract_paths": [
+        "tests/test_sm120_dx_backward_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "readme_claim": "SM120 FP8 dX backward for FP8 and NVFP4 frozen weights",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "lora_muon_hybrid",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/lora_muon.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "LoRAMuonHybrid",
+        "lora_muon_factor_directions_batched",
+        "estimate_lora_muon_hybrid_state_bytes"
+      ],
+      "config_keys": [
+        "optimizer.type",
+        "optimizer.router_lr_scale"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw",
+        "optimizer.router_lr_scale": 1.0
+      },
+      "contract_paths": [
+        "tests/test_lora_muon_hybrid.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/lora_muon.py",
+      "readme_claim": "Hybrid vectorized LoRA-Muon optimizer (lora_muon_hybrid)",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2606.12921",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "maskdit_token_masking",
+      "kind": "generic",
+      "owner": "mirai/core/training/masking.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TokenMaskPlan",
+        "build_token_mask_plan",
+        "effective_maskdit_mask_ratio"
+      ],
+      "config_keys": [
+        "training.maskdit_mask_ratio",
+        "training.maskdit_unmasked_tail_fraction"
+      ],
+      "disabled_config": {
+        "training.maskdit_mask_ratio": 0.0,
+        "training.maskdit_unmasked_tail_fraction": 0.15
+      },
+      "contract_paths": [
+        "tests/test_maskdit_token_masking.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/masking.py",
+      "readme_claim": "Provider-owned MaskDiT token masking (maskdit_token_masking)",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2305.08842",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "stratified_adaptive_timestep_curriculum",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/sampling.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "StratifiedScheduledTimestepSampler",
+        "build_timestep_sampler"
+      ],
+      "config_keys": [
+        "training.timestep_stratified",
+        "training.timestep_schedule",
+        "training.curriculum"
+      ],
+      "disabled_config": {
+        "training.timestep_stratified": false,
+        "training.timestep_schedule": "",
+        "training.curriculum": {}
+      },
+      "contract_paths": [
+        "tests/test_stratified_adaptive_timestep_curriculum.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/training/objectives/sampling.py",
+      "readme_claim": "Stratified and adaptive timestep sampling with progress curriculum",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
     }
   ]
 }

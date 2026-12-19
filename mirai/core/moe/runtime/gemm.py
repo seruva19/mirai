@@ -50,9 +50,42 @@ except ModuleNotFoundError:  # pragma: no cover - torch-less static analysis
 
 MOE_GEMM_BACKENDS = (
     "auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8",
-    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120",
+    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120", "w4a16_triton", "sm120_fp8_dx",
 )
+FORWARD_ONLY_BACKENDS = frozenset({
+    "deepgemm_fp8",
+    "scaled_mm_fp8",
+    "scaled_mm_fp4",
+    "triton_nf4_w4a16",
+    "grouped_fp8_fp4_ref",
+    "sm120_grouped_fp8_fp4",
+    "sm120_flashinfer_mxfp8_mxfp4",
+    "sm120_flashinfer_nvfp4",
+    "sharq_nvfp4_sm120",
+    "sharq_nvfp4_dense_sm120",
+    "sharq_nvfp4_sparse_triton_sm120",
+    "sharq_nvfp4_cusparselt_sm120",
+})
+DX_ONLY_BACKENDS = frozenset({"w4a16_triton", "sm120_fp8_dx"})
 MOE_GEMM_ROLES = ("forward", "dx", "dw")
+
+_DX_KERNEL_CALL_COUNTS: dict[str, int] = {}
+
+
+def record_dx_kernel_call(backend: str, count: int = 1) -> None:
+    """Record a verified dX kernel dispatch for contract/probe observability."""
+    name = str(backend).strip().lower()
+    _DX_KERNEL_CALL_COUNTS[name] = _DX_KERNEL_CALL_COUNTS.get(name, 0) + int(count)
+
+
+def get_dx_kernel_call_counts() -> dict[str, int]:
+    """Return a snapshot of verified dX kernel dispatch counts."""
+    return dict(_DX_KERNEL_CALL_COUNTS)
+
+
+def reset_dx_kernel_call_counts() -> None:
+    """Reset verified dX kernel dispatch counters."""
+    _DX_KERNEL_CALL_COUNTS.clear()
 
 # Accepted spellings that normalize onto a canonical backend name. Kept small and
 # unambiguous; the canonical names themselves always round-trip.
@@ -323,13 +356,14 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
         if importlib.util.find_spec("flashinfer") is None:
             return BackendProbe(name, False, f"{name} requires FlashInfer 0.7.6")
         return BackendProbe(name, True, "FlashInfer detected; version and exact operator are checked on use")
-    if name in {"persistent", "triton_nf4_w4a16"}:
-        probe = _requires_cuda_sm80(
-            name, device, label=(
-                "fused Triton NF4 W4A16" if name == "triton_nf4_w4a16"
-                else "vendored sorted-contiguous persistent grouped GEMM"
-            )
-        )
+    if name in {"persistent", "triton_nf4_w4a16", "w4a16_triton"}:
+        if name == "triton_nf4_w4a16":
+            label = "fused Triton NF4 W4A16"
+        elif name == "w4a16_triton":
+            label = "fused Triton W4A16 dX backward"
+        else:
+            label = "vendored sorted-contiguous persistent grouped GEMM"
+        probe = _requires_cuda_sm80(name, device, label=label)
         if not probe.available:
             return probe
         if not _triton_importable():
@@ -353,6 +387,15 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
                 f"SM{capability[0]}{capability[1]}",
             )
         return BackendProbe(name, True, "DeepGEMM M-grouped block-scaled FP8")
+    if name == "sm120_fp8_dx":
+        if not callable(getattr(torch, "_scaled_mm", None)) or not hasattr(torch, "float8_e4m3fn"):
+            return BackendProbe(name, False, "sm120_fp8_dx requires PyTorch FP8 scaled matmul")
+        if device is not None and getattr(device, "type", None) != "cuda":
+            return BackendProbe(name, False, "sm120_fp8_dx requires a CUDA device")
+        capability = _cuda_capability(device)
+        if capability != (12, 0):
+            return BackendProbe(name, False, "sm120_fp8_dx requires CUDA SM120")
+        return BackendProbe(name, True, "SM120 tiled FP8 E4M3 dX with FP32 accumulation")
     if name == "scaled_mm_fp8":
         if not callable(getattr(torch, "_scaled_mm", None)) or not hasattr(torch, "float8_e4m3fn"):
             return BackendProbe(name, False, "scaled_mm_fp8 requires PyTorch FP8 scaled matmul")
@@ -692,10 +735,15 @@ def resolve_moe_gemm_backend(role: str, *, device=None) -> str:
     backend = _role_backend(role)
     if backend == "":
         backend = _main_backend()
-    if backend in {"deepgemm_fp8", "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120"} and role != "forward":
+    if backend in FORWARD_ONLY_BACKENDS and role != "forward":
         raise RuntimeError(
             f"{backend} is a forward-only backend; frozen-weight Dgrad remains "
             "high precision and adapter gradients remain in the adapter path."
+        )
+    if backend in DX_ONLY_BACKENDS and role != "dx":
+        raise RuntimeError(
+            f"{backend} is a dX-only backward backend; select it with "
+            "memory.moe_gemm_backend_dx."
         )
     if backend != "auto" and device is not None:
         probe = probe_backend(backend, device=device)

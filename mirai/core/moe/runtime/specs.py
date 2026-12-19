@@ -348,6 +348,20 @@ class MoEOptimizationPolicy:
         gemm_forward = normalize_moe_gemm_role_backend(self.moe_gemm_backend_forward)
         gemm_dx = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dx)
         gemm_dw = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dw)
+        from .gemm import DX_ONLY_BACKENDS
+
+        if gemm_backend in DX_ONLY_BACKENDS:
+            raise ValueError(
+                f"memory.moe_gemm_backend='{gemm_backend}' is dX-only; select it with memory.moe_gemm_backend_dx."
+            )
+        if gemm_forward in DX_ONLY_BACKENDS:
+            raise ValueError(
+                f"memory.moe_gemm_backend_forward='{gemm_forward}' is dX-only; select it with memory.moe_gemm_backend_dx."
+            )
+        if gemm_dw in DX_ONLY_BACKENDS:
+            raise ValueError(
+                f"memory.moe_gemm_backend_dw='{gemm_dw}' is dX-only; select it with memory.moe_gemm_backend_dx."
+            )
         sharq_selector = str(self.sharq_selector).strip().lower()
         if sharq_selector not in {"element24", "pair48"}:
             raise ValueError("memory.sharq_selector must be element24 or pair48.")

@@ -3498,14 +3498,18 @@ Number of microbatches held in one layer-wise boundary window. `0` uses the full
 ### `layerwise_boundary_codec`
 
 - **Type / default:** str / `"bf16"`
-- **Allowed:** `bf16`, `int8_block256`, `fp8_block256`, `int8_block256_outlier`, `fp8_block256_outlier`
+- **Allowed:** `bf16`, `int8_block256`, `fp8_block256`, `int8_block256_outlier`, `fp8_block256_outlier`, `int4_block128`, `int4_block128_outlier`
 
 Storage codec for host-resident layer-boundary activations. `bf16` stores the exact BF16 boundary values. `int8_block256` applies blockwise INT8 quantization with 256 values per block and FP32 scales; this is a lossy recompute boundary and must be evaluated for the intended workload. The key is inert when layer-wise accumulation is disabled.
 
-Experimental `fp8_block256` stores scaled E4M3FN bytes. Both `_outlier`
+Experimental `fp8_block256` stores scaled E4M3FN bytes. Both 256-value `_outlier`
 variants preserve the largest absolute value per block separately and
-scale the remaining values. Each padded block uses 260 bytes, or 268 bytes
-with the FP32 peak and index. These lossy codecs also apply to retained
+scale the remaining values. Each padded 256-value block uses 260 bytes, or 268 bytes
+with the FP32 peak and index. Experimental `int4_block128` applies an orthonormal
+length-128 Walsh-Hadamard transform (`1/sqrt(128)`) followed by symmetric INT4
+`[-7, 7]` packing (68 bytes per 128-value block, or 76 bytes for
+`int4_block128_outlier` which preserves the peak absolute outlier in FP32) and
+fails closed on NaN or Inf values. These lossy codecs also apply to retained
 device boundaries. Use checkpoint interval 1 and evaluate replay error,
 route changes and convergence before selecting a codec.
 
@@ -3877,6 +3881,20 @@ for an outstanding source, one restored boundary and codec workspace.
 Pageable copies may block the host. CPU and resident boundaries stay on
 the ordinary path. The codec and optimizer update order are unchanged.
 
+### `layerwise_boundary_async_compress`
+
+- **Type / default:** bool / `false`
+- **Allowed / range:** `true` only with `grad_accum_schedule="layerwise"`
+
+Opt-in double-buffered asynchronous CUDA compression and D2H boundary transfer (`producer -> encode -> D2H -> H2D -> decode -> consumer`) inside `LayerwiseBoundaryStore`. Releases boundary host accounting strictly after restore completes and synchronizes in-flight ring events on cleanup. Inert when `false`.
+
+### `layerwise_traffic_aware_checkpointing`
+
+- **Type / default:** bool / `false`
+- **Allowed / range:** `true` only with `grad_accum_schedule="layerwise"`
+
+Opt-in traffic-aware checkpoint anchor placement driven by per-layer eviction churn penalties (with cold-start damping and hysteresis) from `EvictionChurnTracker`, combined with existing replay read costs and `max_segment_length=4` for compressed anchors. Inert when `false`.
+
 ### `layerwise_host_head_layers`
 
 - **Type / default:** int / `0`
@@ -4032,6 +4050,38 @@ Standard deviation of the normal variate before the sigmoid in `logit_normal` mo
 - **Allowed / range:** `-1` to `2 / (pi - 2)`
 
 Scale of the rectified-flow mode transform in `mode` sampling.
+
+### `timestep_stratified`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** `true`, `false`
+
+Enables low-variance stratified rectified-flow timestep sampling across equal strata in `(0, 1)` (with a checkpointable rotating stratum permutation when `batch_size=1`). See [`sampling.py`](mirai/core/training/objectives/sampling.py).
+
+### `timestep_schedule`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** `""`, `off`, `high_to_low`, `low_to_high`, `adaptive`
+
+Optional progress- or loss-conditioned timestep sampling schedule (`high_to_low`, `low_to_high`, or EMA loss-driven `adaptive` importance sampling). Empty string or `off` preserves the base sampler unchanged. See [`sampling.py`](mirai/core/training/objectives/sampling.py).
+
+### `maskdit_mask_ratio`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** `0.0` to `0.75`
+
+Opt-in provider-owned MaskDiT visual token masking fraction (`0.0` disables masking with bit-identical output). Supported only on families declaring `supports_token_masking()` (`magi2_preview`, `lingbot_video`); fail-closed with `layerwise_microbatch_window > 0` or sparse attention. Conditioning tokens (text, audio, I2V prefix frames) remain 100% visible while excluded from supervised loss. See [`masking.py`](mirai/core/training/masking.py).
+
+### `maskdit_unmasked_tail_fraction`
+
+- **Type:** float
+- **Default:** `0.15`
+- **Allowed / range:** `0.0` to `1.0`
+
+Fraction of final training progress (`progress >= 1.0 - maskdit_unmasked_tail_fraction`) during which MaskDiT automatically turns off (`effective_ratio = 0.0`) to finish training on unmasked full token grids. See [`masking.py`](mirai/core/training/masking.py).
 
 ### `warmup_steps`
 
@@ -4937,7 +4987,7 @@ zero decay while this policy is enabled.
 
 - **Type:** str
 - **Default:** `"adamw"`
-- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`
+- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`, `lora_muon_hybrid`
 
 `async_cpu_adamw` and `async_cpu_flash_adamw` are experimental adapter
 optimizers with one update of lag. Gradient copies to CPU finish before
@@ -5167,6 +5217,14 @@ Apply LoRA-Muon Appendix B.1 scalar gauge rebalancing every N optimizer steps. R
 - **Allowed / range:** finite, `(0,1]`
 
 Damping exponent for optional scalar gauge rebalancing. It is checkpoint-bound even when the interval is zero so resume cannot silently change the optimizer policy.
+
+### `router_lr_scale`
+
+- **Type:** float
+- **Default:** `1.0`
+- **Allowed / range:** finite, `> 0`
+
+Learning-rate multiplier applied to MoE router parameters (including `PerftEAdapter.router_weight` and sparse-MoE gate/router weights). Used by `lora_muon_hybrid` and standard parameter-group builders to keep router updates slower than adapter updates without altering non-router learning rates.
 
 ### `stochastic_rounding`
 
@@ -8338,9 +8396,9 @@ and dense SM120 backend support both; the optional SM120 provider requires
 
 - **Type:** str
 - **Default:** `""`
-- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`
+- **Allowed / range:** `""` (inherit), `auto`, `bmm`, `persistent`, `torch_grouped`, `w4a16_triton`, `sm120_fp8_dx`
 
-Input-gradient backend selection; `deepgemm_fp8` is rejected.
+Input-gradient backend selection; forward-only backends (such as `deepgemm_fp8`) are rejected. `w4a16_triton` routes NVFP4 frozen-weight `dX` backward through the fused Triton W4A16 kernel without materializing dense FP16/BF16 weights (requires CUDA SM80+, Triton, `memory.frozen_weight_quantization="nvfp4"`, `memory.moe_expert_autograd="standard"`, and `memory.moe_routed_gemm="disabled"`). `sm120_fp8_dx` runs tiled SM120 FP8 `dX` with FP32 accumulation for `memory.frozen_weight_quantization="fp8"` or `"nvfp4"` (decoding NVFP4 weights and re-quantizing along the reduction axis `N` in `128x1` blocks; requires CUDA SM120, `memory.moe_expert_autograd="standard"`, and `memory.moe_routed_gemm="disabled"`).
 
 ### `moe_gemm_backend_dw`
 
@@ -8773,6 +8831,13 @@ Target free VRAM headroom in GiB used by adaptive block-swap replanning when `bl
 - **Default:** `false`
 
 Opt-in exclusive VRAM/RAM residency invariant for block residency planning and layerwise execution ([`residency_plan.py`](mirai/core/training/residency/residency_plan.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py), [`layerwise_adapter.py`](mirai/core/models/magi2_preview/layerwise_adapter.py)). When `true`, blocks resident in VRAM are excluded from duplicate host RAM cache residency so VRAM and RAM hold disjoint block sets, reducing host memory footprint without changing model outputs or gradients. `false` preserves the existing residency behavior.
+
+### `residency_unified_boundary_budget`
+
+- **Type:** bool
+- **Default:** `false`
+
+Opt-in unified host RAM budget accounting across `ResidencyPlan`, `plan_joint_host_ram_budget`, and `LayerwiseBoundaryStore`. Deducts staging, I/O, warm-up, dataset, snapshot, input, replay, and active DMA double-buffer reservations exactly once and fails closed before allocation if the mandatory first layer boundary anchor cannot fit. `false` preserves the existing budgeting path.
 
 ---
 

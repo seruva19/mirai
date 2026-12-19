@@ -72,6 +72,7 @@ class _OptimizerBuildContext:
     muon_rms_target: float = 0.2
     lora_muon_gauge_rebalance_interval: int = 0
     lora_muon_gauge_rebalance_alpha: float = 1.0
+    router_lr_scale: float = 1.0
 
 
 # Builder signature: (context) -> OptimizerBuildResult. Builtins register at
@@ -225,9 +226,14 @@ def _is_router_parameter(name: str) -> bool:
     """Match sparse-MoE router parameters by module path segment.
 
     Covers both a directly tuned router weight and adapter factors attached to
-    it; ``routed``/``routing`` siblings do not contain the ``router`` segment.
+    it (including MoE ``gate`` modules such as ``moe_mlp.gate``);
+    ``routed``/``routing`` and SwiGLU ``gate_proj`` siblings do not match.
     """
-    return "router" in name.lower()
+    key = name.lower()
+    if "router" in key:
+        return True
+    parts = key.split(".")
+    return "gate" in parts and any("moe" in part for part in parts)
 
 
 def build_param_groups(
@@ -238,11 +244,15 @@ def build_param_groups(
     weight_decay_filter: str,
     loraplus_lr_ratio: float,
     module_lr_multipliers: dict[str, float] | None = None,
+    router_lr_scale: float = 1.0,
+    paired_param_ids: frozenset[int] | None = None,
 ) -> list[dict]:
     named = list(named_params)
     mode = weight_decay_filter.strip().lower()
     if mode not in {"none", "lora_b_bias", "router_aware"}:
         raise ValueError(f"Unsupported weight_decay_filter '{weight_decay_filter}'.")
+    if not math.isfinite(float(router_lr_scale)) or float(router_lr_scale) <= 0.0:
+        raise ValueError("router_lr_scale must be finite and > 0.")
 
     grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = {}
     multipliers = {
@@ -271,22 +281,25 @@ def build_param_groups(
 
     def _lr_for_name(name: str) -> float:
         lr = float(base_lr) * _module_multiplier(name)
+        if _is_router_parameter(name):
+            lr *= float(router_lr_scale)
         if "lora_b" in name.lower():
             lr *= float(loraplus_lr_ratio)
         return lr
 
     for name, param in named:
         key = name.lower()
+        is_paired = paired_param_ids is not None and id(param) in paired_param_ids
         if key.startswith("objective.adaptive_weighting."):
             # EDM2 optimizes the uncertainty head without decoupled decay.
             decay_value = 0.0
         elif mode == "none":
             decay_value = float(weight_decay)
-        elif key.endswith("bias") or "lora_b" in key:
-            decay_value = 0.0
         elif mode == "router_aware" and _is_router_parameter(key):
             # Decay pulls router logits toward zero, which flattens the routing
             # distribution the frozen checkpoint encodes.
+            decay_value = 0.0
+        elif key.endswith("bias") or ("lora_b" in key and not is_paired):
             decay_value = 0.0
         else:
             decay_value = float(weight_decay)
@@ -331,13 +344,20 @@ def build_optimizer(
     muon_rms_target: float = 0.2,
     lora_muon_gauge_rebalance_interval: int = 0,
     lora_muon_gauge_rebalance_alpha: float = 1.0,
+    router_lr_scale: float = 1.0,
 ) -> OptimizerBuildResult:
     if named_params is not None:
         named_params = tuple(named_params)
     param_groups = None
-    selected_expert_optimizer = (
-        str(optimizer_type).strip().lower() in SELECTED_EXPERT_OPTIMIZER_TYPES
-    )
+    normalized_type = str(optimizer_type).strip().lower()
+    selected_expert_optimizer = normalized_type in SELECTED_EXPERT_OPTIMIZER_TYPES
+    paired_param_ids: frozenset[int] | None = None
+    if normalized_type == "lora_muon_hybrid" and lora_pairs:
+        paired_param_ids = frozenset(
+            pid
+            for pair in lora_pairs
+            for pid in (id(pair.lora_a), id(pair.lora_b))
+        )
     if named_params is not None and not selected_expert_optimizer:
         param_groups = build_param_groups(
             named_params=named_params,
@@ -346,6 +366,8 @@ def build_optimizer(
             weight_decay_filter=weight_decay_filter,
             loraplus_lr_ratio=loraplus_lr_ratio,
             module_lr_multipliers=module_lr_multipliers,
+            router_lr_scale=router_lr_scale,
+            paired_param_ids=paired_param_ids,
         )
     opt_params = param_groups if param_groups is not None else params
 
@@ -384,6 +406,7 @@ def build_optimizer(
         lora_muon_gauge_rebalance_alpha=float(
             lora_muon_gauge_rebalance_alpha
         ),
+        router_lr_scale=float(router_lr_scale),
     )
     builder = OptimizerRegistry.get(optimizer_type)
     return builder(ctx)
@@ -536,6 +559,34 @@ def _build_lora_muon(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(
         optimizer=optimizer,
         resolved_type="lora_muon",
+        used_fallback=False,
+    )
+
+
+@register_optimizer("lora_muon_hybrid")
+def _build_lora_muon_hybrid(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from mirai.core.training.optim.lora_muon import LoRAMuonHybrid
+
+    optimizer = LoRAMuonHybrid(
+        ctx.opt_params,
+        pairs=ctx.lora_pairs,
+        named_params=ctx.selected_expert_named_params,
+        lr=ctx.lr,
+        momentum=ctx.muon_momentum,
+        nesterov=ctx.muon_nesterov,
+        ns_steps=ctx.muon_ns_steps,
+        eps=ctx.muon_eps,
+        rms_target=ctx.muon_rms_target,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+        router_lr_scale=ctx.router_lr_scale,
+        gauge_rebalance_interval=ctx.lora_muon_gauge_rebalance_interval,
+        gauge_rebalance_alpha=ctx.lora_muon_gauge_rebalance_alpha,
+        stochastic_rounding=ctx.stochastic_rounding,
+        router_lr_scale_applied=ctx.has_param_groups,
+    )
+    return OptimizerBuildResult(
+        optimizer=optimizer,
+        resolved_type="lora_muon_hybrid",
         used_fallback=False,
     )
 

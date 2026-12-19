@@ -205,6 +205,9 @@ def compute_training_loss(
         if override is not None:
             if not isinstance(override, TrainingLossResult):
                 raise TypeError("A prepared training loss must be a TrainingLossResult.")
+            update_loss = getattr(timestep_sampler, "update_loss", None)
+            if callable(update_loss):
+                update_loss(override.timesteps, override.per_sample_loss)
             return override
     prediction = objective.predict(
         inputs=inputs,
@@ -251,14 +254,44 @@ def compute_training_loss(
             if not is_torch_tensor(prediction):
                 raise TypeError("token selection requires a tensor prediction")
             prediction = select_velocity_tokens(prediction, policy.effective_fraction)
-    objective_loss = objective.compute_per_sample_loss(
-        prediction=prediction,
-        target=target,
-        inputs=inputs,
-        loss_fn=loss_fn,
-        strategy=strategy,
-        config=config,
-    )
+    masked_per_sample = None
+    if training:
+        masked_loss_fn = getattr(pipeline, "compute_token_masked_per_sample_loss", None)
+        if callable(masked_loss_fn):
+            masked_per_sample = masked_loss_fn(
+                prediction=prediction,
+                target=target,
+                inputs=inputs,
+                loss_fn=loss_fn,
+            )
+    if masked_per_sample is not None:
+        if float(getattr(config.training, "contrastive_flow_weight", 0.0)) > 0.0:
+            raise ValueError(
+                "Token-masked loss cannot be combined with training.contrastive_flow_weight > 0."
+            )
+        if float(getattr(config.training, "latent_wavelet_loss_weight", 0.0)) > 0.0:
+            raise ValueError(
+                "Token-masked loss cannot be combined with training.latent_wavelet_loss_weight > 0."
+            )
+        if str(getattr(config.training, "objective", "")).strip().lower() == "sharp_moe":
+            raise ValueError(
+                "Token-masked loss cannot be combined with the sharp_moe trajectory objective."
+            )
+        from mirai.core.training.objectives.base import ObjectiveLossTerms
+
+        objective_loss = ObjectiveLossTerms(
+            per_sample_loss=masked_per_sample,
+            diagnostics={},
+        )
+    else:
+        objective_loss = objective.compute_per_sample_loss(
+            prediction=prediction,
+            target=target,
+            inputs=inputs,
+            loss_fn=loss_fn,
+            strategy=strategy,
+            config=config,
+        )
     per_sample_loss = objective_loss.per_sample_loss
     per_sample_loss = apply_source_loss_multipliers(
         per_sample_loss,
@@ -319,6 +352,10 @@ def compute_training_loss(
                 ),
             )
         )
+    if training:
+        update_loss = getattr(timestep_sampler, "update_loss", None)
+        if callable(update_loss):
+            update_loss(loss_timesteps, loss_result.per_sample_loss)
     return TrainingLossResult(
         loss=loss,
         loss_pre_accum=pre_accum_loss,

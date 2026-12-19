@@ -891,6 +891,10 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
     def supports_esft_expert_selection(self, cfg: TrainingConfig | None = None) -> bool:
         return cfg is None or str(cfg.adapter.type).strip().lower() == "selected_expert"
 
+    def supports_token_masking(self, cfg: TrainingConfig | None = None) -> bool:
+        _ = cfg
+        return True
+
     def build_theseus_qad_teacher(self, pipeline: Any, *, max_bytes: int) -> Any:
         from mirai.core.models.lingbot_video.theseus_qad import LingBotTheseusTeacher
 
@@ -1557,6 +1561,12 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         self._compute_autocast_dtype = torch.float32
         self._last_auxiliary_losses: dict[str, Any] = {}
         self._last_diagnostics: dict[str, Any] = {}
+        self._maskdit_mask_ratio: float = 0.0
+        self._maskdit_unmasked_tail_fraction: float = 0.15
+        self._maskdit_progress: float | None = None
+        self._maskdit_generator: torch.Generator = torch.Generator()
+        self._maskdit_generator.manual_seed(7919)
+        self._last_token_mask_plan: Any | None = None
         self._dispersive_loss_runtime: Any | None = None
         self._simbal_runtime: Any | None = None
         self._balance_gradient_ratio_enabled = bool(
@@ -2800,6 +2810,55 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if isinstance(module, LingBotVideoSparseMoeBlock)
         )
 
+    def configure_maskdit(
+        self,
+        *,
+        mask_ratio: float,
+        unmasked_tail_fraction: float = 0.15,
+        seed: int | None = None,
+    ) -> None:
+        from mirai.core.training.masking import validate_maskdit_params
+
+        ratio, tail = validate_maskdit_params(
+            mask_ratio=mask_ratio,
+            unmasked_tail_fraction=unmasked_tail_fraction,
+        )
+        self._maskdit_mask_ratio = ratio
+        self._maskdit_unmasked_tail_fraction = tail
+        if seed is not None:
+            self._maskdit_generator = torch.Generator()
+            self._maskdit_generator.manual_seed(int(seed) + 7919)
+
+    def set_maskdit_progress(self, progress: float | None) -> None:
+        self._maskdit_progress = None if progress is None else max(0.0, min(1.0, float(progress)))
+
+    def get_maskdit_rng_state(self) -> torch.Tensor | None:
+        gen = getattr(self, "_maskdit_generator", None)
+        return gen.get_state() if gen is not None else None
+
+    def set_maskdit_rng_state(self, state: torch.Tensor | None) -> None:
+        gen = getattr(self, "_maskdit_generator", None)
+        if gen is not None and state is not None:
+            gen.set_state(state)
+
+    def compute_token_masked_per_sample_loss(
+        self,
+        *,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        inputs: Any,
+        loss_fn: Any,
+    ) -> torch.Tensor | None:
+        plan = getattr(self, "_last_token_mask_plan", None)
+        if plan is None or not plan.active:
+            return None
+        return plan.compute_masked_per_sample_loss(
+            prediction=prediction,
+            target=target,
+            loss_fn=loss_fn,
+            base_loss_mask=getattr(inputs, "loss_mask", None),
+        )
+
     def forward(
         self,
         noisy_latents: Any,
@@ -2808,7 +2867,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         **kwargs: Any,
     ) -> Any:
         routing_guidance_latents = kwargs.pop("routing_guidance_latents", None)
+        loss_mask_input = kwargs.pop("loss_mask", None)
         self._last_balance_gradient_probe = None
+        self._last_token_mask_plan = None
         latents = _as_lingbot_latents(
             noisy_latents,
             self.transformer_config,
@@ -2862,18 +2923,69 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 if self._flow_shift_policy.enabled
                 else None
             )
+        token_mask_plan = None
+        mask_ratio_cfg = float(getattr(self, "_maskdit_mask_ratio", 0.0))
+        if mask_ratio_cfg > 0.0 and bool(self.transformer.training):
+            from mirai.core.training.masking import (
+                build_token_mask_plan,
+                derive_patch_masks_from_latent_loss_mask,
+                effective_maskdit_mask_ratio,
+            )
+
+            eff_ratio = effective_maskdit_mask_ratio(
+                mask_ratio_cfg,
+                progress=getattr(self, "_maskdit_progress", None),
+                unmasked_tail_fraction=float(getattr(self, "_maskdit_unmasked_tail_fraction", 0.15)),
+            )
+            if eff_ratio > 0.0:
+                pf, ph, pw = (int(v) for v in self.transformer.config.patch_size)
+                batch_sz, _c, t_dim, h_dim, w_dim = (int(v) for v in latents.shape)
+                grid_shape = (t_dim // pf, h_dim // ph, w_dim // pw)
+                protected_mask = None
+                supervised_mask = None
+                if isinstance(loss_mask_input, torch.Tensor) and loss_mask_input.ndim == 5:
+                    protected_mask, supervised_mask = derive_patch_masks_from_latent_loss_mask(
+                        loss_mask_input,
+                        grid_shape=grid_shape,
+                        patch_size=(pf, ph, pw),
+                    )
+                text_valid = (
+                    int(encoder_attention_mask.sum().item())
+                    if encoder_attention_mask is not None
+                    else int(batch_sz * encoder_hidden_states.shape[1])
+                )
+                gen = getattr(self, "_maskdit_generator", None)
+                candidate_plan = build_token_mask_plan(
+                    batch_size=batch_sz,
+                    grid_shape=grid_shape,
+                    patch_size=(pf, ph, pw),
+                    mask_ratio=eff_ratio,
+                    protected_token_mask=protected_mask,
+                    supervised_token_mask=supervised_mask,
+                    conditioning_token_counts={"text": text_valid},
+                    generator=gen,
+                    device=latents.device,
+                )
+                if candidate_plan.active:
+                    token_mask_plan = candidate_plan
+                    self._last_token_mask_plan = token_mask_plan
         # Global-batch load balancing: prime each router with the load fraction
         # accumulated through prior micro-batches of this window (None on the
         # first). This serves the aggressive-checkpoint path, which computes the
         # aux term inline during the forward. Inert unless scope='global_batch'.
         self._global_batch_prime_injected_fractions()
+        transformer_kwargs: dict[str, Any] = {
+            "encoder_attention_mask": encoder_attention_mask,
+            "routing_guidance_states": routing_guidance_latents,
+            "return_dict": False,
+        }
+        if token_mask_plan is not None:
+            transformer_kwargs["token_mask_plan"] = token_mask_plan
         prediction = self.transformer(
             latents,
             timestep_tensor * 1000.0,
             encoder_hidden_states,
-            encoder_attention_mask=encoder_attention_mask,
-            routing_guidance_states=routing_guidance_latents,
-            return_dict=False,
+            **transformer_kwargs,
         )[0]
         # Fold this micro-batch's dispatch counts into the window and refresh the
         # injected fraction so the standard (post-forward) aux collection below

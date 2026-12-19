@@ -817,6 +817,29 @@ def _probe_sm120_native_fp4(target, cuda, capability):
     )
 
 
+def grouped_fp4_w4a16_dx_reference(grad_output, payload: GroupedFP4Payload, boundaries):
+    """Exact pure-PyTorch reference for grouped W4A16 dX (``grad_output @ W``) over packed FP4 experts."""
+    if grad_output.ndim != 2:
+        raise ValueError("grad_output must be a 2D tensor.")
+    columns = int(payload.meta.shape[1])
+    out = grad_output.new_empty((grad_output.shape[0], columns))
+    ends = [int(v) for v in boundaries.detach().cpu().tolist()]
+    start = 0
+    for expert, stop in enumerate(ends):
+        if stop > start:
+            weight = dequantize_microscaling(
+                payload.codes[expert],
+                payload.scales[expert],
+                payload.global_scales[expert],
+                payload.meta,
+                dtype=torch.float32,
+                device=grad_output.device,
+            )
+            out[start:stop] = (grad_output[start:stop].float() @ weight).to(dtype=grad_output.dtype)
+        start = stop
+    return out
+
+
 class _Sm120ForwardW4A16Backward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inputs, forward_fn, backward_w4a16_fn):
@@ -831,24 +854,45 @@ class _Sm120ForwardW4A16Backward(torch.autograd.Function):
 def sm120_grouped_forward_w4a16_backward(
     inputs, payload=None, boundaries=None, *, activation_quant,
     allow_training_forward=False, forward_fn=None, backward_w4a16_fn=None,
+    dx_backend: str = "w4a16_triton",
 ):
-    """Use native quantized forward with an exact frozen-weight transpose for training."""
+    """Use native quantized forward with an exact W4A16 or SM120 FP8 dX backward for training."""
     if activation_quant not in {"fp8_e4m3", "nvfp4"}:
         raise ValueError("activation_quant must be fp8_e4m3 or nvfp4.")
+    dx_choice = str(dx_backend or "w4a16_triton").strip().lower()
+    if dx_choice not in {"w4a16_triton", "sm120_fp8_dx"}:
+        raise ValueError("dx_backend must be w4a16_triton or sm120_fp8_dx.")
     training = torch.is_grad_enabled() and inputs.requires_grad
     if training and not allow_training_forward:
         raise ValueError("SM120 training requires explicit opt-in.")
     if training and backward_w4a16_fn is None:
         if payload is None or boundaries is None:
             raise ValueError("SM120 training requires packed payloads or an exact W4A16 backward callback.")
-        from .grouped_fp4_triton import grouped_fp4_projection
+        if dx_choice == "sm120_fp8_dx":
+            from .sm120_fp8_dx import sm120_grouped_fp8_dx_nvfp4
 
-        def backward_w4a16_fn(grad_output):
-            return grouped_fp4_projection(
-                grad_output, payload.codes, payload.scales, payload.global_scales, boundaries,
-                columns=payload.meta.shape[1], max_group_rows=grad_output.shape[0],
-                transposed_storage=False, format=payload.meta.format, persistent=True,
-            )
+            def backward_w4a16_fn(grad_output):
+                if payload.meta.format != "nvfp4":
+                    raise RuntimeError(
+                        f"sm120_fp8_dx grouped backward requires NVFP4 weights, got {payload.meta.format!r}."
+                    )
+                return sm120_grouped_fp8_dx_nvfp4(grad_output, payload, boundaries, native=True)
+        else:
+            from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+            from .grouped_fp4_triton import grouped_fp4_projection
+
+            def backward_w4a16_fn(grad_output):
+                if not grad_output.is_cuda or grad_output.dtype not in {torch.float16, torch.bfloat16}:
+                    raise RuntimeError("W4A16 Triton dX backward requires CUDA FP16 or BF16 grad_output.")
+                if payload.meta.format not in {"nvfp4", "mxfp4"}:
+                    raise RuntimeError(f"W4A16 Triton dX backward does not support format {payload.meta.format!r}.")
+                dx = grouped_fp4_projection(
+                    grad_output.contiguous(), payload.codes, payload.scales, payload.global_scales, boundaries,
+                    columns=payload.meta.shape[1], max_group_rows=grad_output.shape[0],
+                    transposed_storage=False, format=payload.meta.format, persistent=True,
+                )
+                record_dx_kernel_call("w4a16_triton")
+                return dx
     if forward_fn is None:
         probe = probe_sm120_native_fp4_support(inputs.device)
         if activation_quant not in probe.supported_activation_quants:
