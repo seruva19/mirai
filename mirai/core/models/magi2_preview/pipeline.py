@@ -2924,11 +2924,15 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             else None
         )
         strategy = "stream_disk" if offload_dir else "block_swap"
+        req = self._residency_request
         return {
             "enabled": True,
             "weight_residency_strategy": strategy,
             "weight_residency_execution_mode": self._weight_residency_execution_mode.value,
             "disk_offload_dir": offload_dir,
+            "block_swap_adaptive_budget": bool(req.block_swap_adaptive_budget) if req is not None else False,
+            "block_swap_adaptive_target_free_gib": float(req.block_swap_adaptive_target_free_gib) if req is not None else 0.0,
+            "residency_exclusive_vram_ram": bool(req.residency_exclusive_vram_ram) if req is not None else False,
             **self._block_swap_manager.snapshot(),
         }
 

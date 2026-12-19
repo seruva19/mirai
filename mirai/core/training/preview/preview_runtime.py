@@ -191,6 +191,15 @@ def _build_weight_residency_kwargs(
     execution_mode = state.get("weight_residency_execution_mode")
     if execution_mode is not None:
         _maybe_set("execution_mode", execution_mode)
+    if "block_swap_adaptive_budget" in state:
+        _maybe_set("block_swap_adaptive_budget", bool(state.get("block_swap_adaptive_budget", False)))
+    if "block_swap_adaptive_target_free_gib" in state:
+        _maybe_set(
+            "block_swap_adaptive_target_free_gib",
+            float(state.get("block_swap_adaptive_target_free_gib", 0.0)),
+        )
+    if "residency_exclusive_vram_ram" in state:
+        _maybe_set("residency_exclusive_vram_ram", bool(state.get("residency_exclusive_vram_ram", False)))
     return kwargs
 
 

@@ -1606,6 +1606,125 @@ class ResidencyPlanAdaptiveSwapTests(unittest.TestCase):
             self.assertEqual(mgr.blocks_to_swap, 2)
             self.assertEqual(mgr.unified_residency_accounting()["adaptive_replans"], 1)
 
+    def test_configure_inference_weight_residency_forwards_adaptive_and_exclusive_flags(self) -> None:
+        from types import SimpleNamespace
+        from mirai.core.training.preview.preview_runtime import _build_weight_residency_kwargs
+
+        recorded: dict[str, object] = {}
+
+        class _SupportingPipeline:
+            def supports_weight_residency_strategy(self) -> bool:
+                return True
+
+            def set_weight_residency_strategy(
+                self,
+                *,
+                strategy: str,
+                blocks_to_swap: int,
+                mode: str,
+                block_swap_backward: bool = True,
+                offload_dir: str | None = None,
+                block_residency_planner: str = "uniform",
+                block_swap_prefetch_depth: int = 1,
+                block_residency_priority: str = "index",
+                block_swap_transfer_strategy: str = "per_tensor",
+                block_swap_adaptive_budget: bool = False,
+                block_swap_adaptive_target_free_gib: float = 0.0,
+                residency_exclusive_vram_ram: bool = False,
+                execution_mode: object = None,
+            ) -> None:
+                recorded.update(
+                    strategy=strategy,
+                    blocks_to_swap=blocks_to_swap,
+                    block_swap_adaptive_budget=block_swap_adaptive_budget,
+                    block_swap_adaptive_target_free_gib=block_swap_adaptive_target_free_gib,
+                    residency_exclusive_vram_ram=residency_exclusive_vram_ram,
+                )
+
+        class _LegacyPipeline:
+            def supports_weight_residency_strategy(self) -> bool:
+                return True
+
+            def set_weight_residency_strategy(
+                self,
+                *,
+                strategy: str,
+                blocks_to_swap: int,
+                mode: str,
+                block_swap_backward: bool = True,
+                offload_dir: str | None = None,
+                block_residency_planner: str = "uniform",
+                block_swap_prefetch_depth: int = 1,
+                block_residency_priority: str = "index",
+                block_swap_transfer_strategy: str = "per_tensor",
+                execution_mode: object = None,
+            ) -> None:
+                recorded["legacy_called"] = True
+
+        def _cfg(*, adaptive: bool, target_gib: float, exclusive: bool) -> SimpleNamespace:
+            return SimpleNamespace(
+                model=SimpleNamespace(type="magi2_preview"),
+                inference=SimpleNamespace(blocks_to_swap=4, block_swap_mode="async"),
+                memory=SimpleNamespace(
+                    weight_residency_strategy="block_swap",
+                    block_swap_prefetch_depth=1,
+                    block_residency_priority="index",
+                    block_swap_transfer_strategy="per_tensor",
+                    stream_disk_direct_shards=False,
+                    block_swap_adaptive_budget=adaptive,
+                    block_swap_adaptive_target_free_gib=target_gib,
+                    residency_exclusive_vram_ram=exclusive,
+                ),
+                logging=SimpleNamespace(output_dir="."),
+            )
+
+        # Default-off stays compatible with pipelines that do not expose the new kwargs.
+        self.assertEqual(
+            configure_inference_weight_residency(
+                _LegacyPipeline(), config=_cfg(adaptive=False, target_gib=0.0, exclusive=False)
+            ),
+            "block_swap",
+        )
+        self.assertTrue(recorded.get("legacy_called"))
+
+        # Opt-in flags forward cleanly to supporting pipelines.
+        self.assertEqual(
+            configure_inference_weight_residency(
+                _SupportingPipeline(), config=_cfg(adaptive=True, target_gib=4.0, exclusive=True)
+            ),
+            "block_swap",
+        )
+        self.assertTrue(recorded["block_swap_adaptive_budget"])
+        self.assertEqual(recorded["block_swap_adaptive_target_free_gib"], 4.0)
+        self.assertTrue(recorded["residency_exclusive_vram_ram"])
+
+        # Unsupported pipelines fail closed when opt-in flags are requested.
+        with self.assertRaisesRegex(ValueError, "block_swap_adaptive_budget"):
+            configure_inference_weight_residency(
+                _LegacyPipeline(), config=_cfg(adaptive=True, target_gib=2.0, exclusive=False)
+            )
+        with self.assertRaisesRegex(ValueError, "residency_exclusive_vram_ram"):
+            configure_inference_weight_residency(
+                _LegacyPipeline(), config=_cfg(adaptive=False, target_gib=0.0, exclusive=True)
+            )
+
+        # Preview state restore preserves all three opt-in fields on supporting pipelines.
+        restored = _build_weight_residency_kwargs(
+            _SupportingPipeline(),
+            {
+                "block_swap_adaptive_budget": True,
+                "block_swap_adaptive_target_free_gib": 3.5,
+                "residency_exclusive_vram_ram": True,
+            },
+            strategy="block_swap",
+            blocks_to_swap=4,
+            mode="async",
+            block_swap_backward=True,
+        )
+        self.assertTrue(restored["block_swap_adaptive_budget"])
+        self.assertEqual(restored["block_swap_adaptive_target_free_gib"], 3.5)
+        self.assertTrue(restored["residency_exclusive_vram_ram"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,27 @@ def configure_inference_weight_residency(pipeline: Any, *, config: Any) -> str |
         execution_mode=WeightResidencyExecutionMode.INFERENCE,
     )
     setter = pipeline.set_weight_residency_strategy
+    if bool(getattr(config.memory, "block_swap_adaptive_budget", False)):
+        options["block_swap_adaptive_budget"] = True
+        target_free_gib = float(
+            getattr(config.memory, "block_swap_adaptive_target_free_gib", 0.0)
+        )
+        if target_free_gib > 0.0:
+            options["block_swap_adaptive_target_free_gib"] = target_free_gib
+        try:
+            signature(setter).bind(**options)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "The pipeline does not support memory.block_swap_adaptive_budget=true."
+            ) from exc
+    if bool(getattr(config.memory, "residency_exclusive_vram_ram", False)):
+        options["residency_exclusive_vram_ram"] = True
+        try:
+            signature(setter).bind(**options)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "The pipeline does not support memory.residency_exclusive_vram_ram=true."
+            ) from exc
     if request.stream_disk_direct_shards:
         caps_fn = getattr(pipeline, "get_memory_feature_capabilities", None)
         if not callable(caps_fn) or not bool(getattr(caps_fn(), "stream_disk_direct_shards", False)):
