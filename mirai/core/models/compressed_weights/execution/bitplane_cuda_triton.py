@@ -17,6 +17,58 @@ from mirai.core.models.compressed_weights.packed.bitplane_streaming import Prefi
 
 _MAX_INDEX = 2**31 - 1
 _VALIDATION_CHUNK = 65536
+_LUT_DTYPES = {
+    "fp32": torch.float32,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+
+
+def resolve_lut_dtype(lut_dtype: str | torch.dtype) -> torch.dtype:
+    """Resolve and validate a prefix codebook dtype selector."""
+    if isinstance(lut_dtype, torch.dtype):
+        if lut_dtype in _LUT_DTYPES.values():
+            return lut_dtype
+        raise ValueError(f"Unsupported bitplane LUT dtype {lut_dtype!r}.")
+    key = str(lut_dtype).strip().lower()
+    if key not in _LUT_DTYPES:
+        raise ValueError("bitplane_lut_dtype must be fp32, fp16, or bf16.")
+    return _LUT_DTYPES[key]
+
+
+def evaluate_lut_error(
+    inputs: torch.Tensor,
+    payload: PrefixSlice,
+    *,
+    lut_dtype: str = "fp16",
+) -> dict[str, float | str]:
+    """Measure codebook quantization error separately from end-to-end GEMM error."""
+    import torch.nn.functional as F
+    from mirai.core.models.compressed_weights.packed.bitplane_streaming import decode_prefix
+
+    target_dtype = resolve_lut_dtype(lut_dtype)
+    with torch.no_grad():
+        fp32_book = payload.codebook.to(dtype=torch.float32)
+        quant_book = fp32_book.to(dtype=target_dtype)
+        roundtrip_book = quant_book.to(dtype=torch.float32)
+        book_norm = fp32_book.norm().clamp_min(1e-12)
+        lut_quant_err = float((roundtrip_book - fp32_book).norm() / book_norm)
+        ref_slice = PrefixSlice(payload.geometry, payload.depth, payload.planes, fp32_book)
+        q_slice = PrefixSlice(payload.geometry, payload.depth, payload.planes, roundtrip_book)
+        x32 = inputs.detach().to(dtype=torch.float32)
+        w_ref = decode_prefix(ref_slice, device=x32.device, dtype=torch.float32)
+        w_q = decode_prefix(q_slice, device=x32.device, dtype=torch.float32)
+        y_ref = F.linear(x32, w_ref)
+        y_q = F.linear(x32, w_q)
+        y_norm = y_ref.norm().clamp_min(1e-12)
+        gemm_vs_fp32_err = float((y_q - y_ref).norm() / y_norm)
+        max_abs_err = float((y_q - y_ref).abs().max()) if y_ref.numel() else 0.0
+    return {
+        "lut_dtype": str(lut_dtype).strip().lower(),
+        "lut_quant_err": lut_quant_err,
+        "gemm_vs_fp32_err": gemm_vs_fp32_err,
+        "max_abs_err": max_abs_err,
+    }
 
 
 def supports(*, device: torch.device, geometry: PrefixGeometry, depth: int) -> bool:
@@ -40,7 +92,7 @@ def supports_device_payload(*, device: torch.device, geometry: PrefixGeometry, d
     )
 
 
-def _validate_payload_layout(payload: PrefixSlice, device: torch.device) -> None:
+def _validate_payload_layout(payload: PrefixSlice, device: torch.device, *, expected_book_dtype: torch.dtype | None = None) -> None:
     if not isinstance(payload, PrefixSlice) or not isinstance(payload.geometry, PrefixGeometry):
         raise ValueError("Bitplane CUDA execution requires a prefix slice and geometry.")
     geometry, depth = payload.geometry, payload.depth
@@ -52,9 +104,10 @@ def _validate_payload_layout(payload: PrefixSlice, device: torch.device) -> None
                 or tuple(plane.shape) != (geometry.plane_bytes,) or not plane.is_contiguous()):
             raise ValueError("Bitplane CUDA planes must be contiguous device byte tensors.")
     book = payload.codebook
-    if (not isinstance(book, torch.Tensor) or book.device != device or book.dtype != torch.float32
+    allowed = (expected_book_dtype,) if expected_book_dtype is not None else (torch.float32, torch.float16, torch.bfloat16)
+    if (not isinstance(book, torch.Tensor) or book.device != device or book.dtype not in allowed
             or tuple(book.shape) != (geometry.groups, 1 << depth) or not book.is_contiguous()):
-        raise ValueError("Bitplane CUDA codebook must be a contiguous device float32 tensor.")
+        raise ValueError("Bitplane CUDA codebook must be a contiguous device float32/float16/bfloat16 tensor.")
 
 
 def _validate_payload_values(payload: PrefixSlice) -> None:
@@ -82,7 +135,12 @@ def _kernel():
     return triton, prefix_gemm
 
 
-def linear(inputs: torch.Tensor, payload: PrefixSlice) -> torch.Tensor:
+def linear(
+    inputs: torch.Tensor,
+    payload: PrefixSlice,
+    *,
+    lut_dtype: str = "fp32",
+) -> torch.Tensor:
     """Multiply by a prefix projection without materializing its dense weight."""
     if (not isinstance(inputs, torch.Tensor) or inputs.ndim < 1 or inputs.device.type != "cuda"
             or inputs.layout != torch.strided):
@@ -91,29 +149,36 @@ def linear(inputs: torch.Tensor, payload: PrefixSlice) -> torch.Tensor:
         raise ValueError("Bitplane CUDA supports float16, bfloat16, and float32 inputs.")
     if torch.is_grad_enabled():
         raise RuntimeError("Bitplane CUDA execution does not provide a training backward contract.")
-    _validate_payload_layout(payload, inputs.device)
-    geometry = payload.geometry
+    target_book_dtype = resolve_lut_dtype(lut_dtype)
+    if not isinstance(payload, PrefixSlice) or not isinstance(payload.codebook, torch.Tensor):
+        raise ValueError("Bitplane CUDA execution requires a PrefixSlice with a tensor codebook.")
+    active_payload = payload
+    if payload.codebook.dtype != target_book_dtype:
+        cast_book = payload.codebook.to(dtype=target_book_dtype).contiguous()
+        active_payload = PrefixSlice(payload.geometry, payload.depth, payload.planes, cast_book)
+    _validate_payload_layout(active_payload, inputs.device, expected_book_dtype=target_book_dtype)
+    geometry = active_payload.geometry
     if inputs.shape[-1] != geometry.columns:
         raise ValueError("Bitplane CUDA input width does not match the stored projection.")
-    if not supports(device=inputs.device, geometry=geometry, depth=payload.depth):
+    if not supports(device=inputs.device, geometry=geometry, depth=active_payload.depth):
         raise RuntimeError("Bitplane CUDA requires Triton and a supported SM80+ device.")
     rows = math.prod(inputs.shape[:-1])
     if rows * geometry.columns > _MAX_INDEX or rows * geometry.rows > _MAX_INDEX:
         raise ValueError("Bitplane CUDA input or output exceeds the supported index range.")
-    if not payload.validated:
-        _validate_payload_values(payload)
+    if not active_payload.validated:
+        _validate_payload_values(active_payload)
     output = torch.empty((*inputs.shape[:-1], geometry.rows), device=inputs.device, dtype=inputs.dtype)
     if rows == 0:
         return output
     flat = inputs.reshape(rows, geometry.columns).contiguous()
-    planes = payload.planes + (payload.planes[-1],) * (8 - payload.depth)
+    planes = active_payload.planes + (active_payload.planes[-1],) * (8 - active_payload.depth)
     with torch.cuda.device(inputs.device):
         stream = torch.cuda.current_stream(inputs.device)
-        for tensor in (flat, *payload.planes, payload.codebook):
+        for tensor in (flat, *active_payload.planes, active_payload.codebook):
             tensor.record_stream(stream)
         triton, kernel = _kernel()
         grid = (triton.cdiv(rows, 16) * triton.cdiv(geometry.rows, 32),)
-        kernel[grid](flat, *planes, payload.codebook, output, rows, geometry.rows, geometry.columns,
-                     geometry.group_size, payload.depth, BLOCK_M=16, BLOCK_N=32, BLOCK_K=32,
+        kernel[grid](flat, *planes, active_payload.codebook, output, rows, geometry.rows, geometry.columns,
+                     geometry.group_size, active_payload.depth, BLOCK_M=16, BLOCK_N=32, BLOCK_K=32,
                      num_warps=4, num_stages=2)
     return output

@@ -149,11 +149,15 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
 
     def __init__(
         self, *, threshold: float, max_reuse: int, steps: int, stable_threshold: float = 0.0,
-        stability_delta: float = 0.0, linear_forecast: bool = False,
+        stability_delta: float = 0.0, linear_forecast: bool = False, forecast_order: int = 1,
     ) -> None:
         super().__init__(threshold=threshold, max_reuse=max_reuse)
         if type(steps) is not int or steps < 1:
             raise ValueError("Adaptive diffusion caching requires a positive step count.")
+        if type(forecast_order) is not int or forecast_order not in (1, 2, 3):
+            raise ValueError("Adaptive diffusion forecast_order must be 1, 2, or 3.")
+        if forecast_order > 1 and not linear_forecast:
+            raise ValueError("Higher-order forecasting requires linear_forecast=True.")
         if type(linear_forecast) is not bool or not (stable_threshold or linear_forecast):
             raise ValueError("Enable adaptive thresholds or linear forecasting.")
         if not math.isfinite(stable_threshold) or (stable_threshold and stable_threshold <= threshold):
@@ -164,17 +168,69 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
         self._high = stable_threshold
         self._delta = stability_delta
         self._linear = linear_forecast
+        self._forecast_order = forecast_order
         self._previous: tuple[torch.Tensor, ...] | None = None
         self._previous_time: float | None = None
         self._anchor_time: float | None = None
+        self._last_time: float | None = None
+        self._history: list[tuple[float, tuple[torch.Tensor, ...]]] = []
         self._signal: float | None = None
         self._drift = 0.0
         self._visits = self._stable = self._forecasts = 0
 
     def invalidate(self) -> None:
         super().invalidate()
-        self._previous = self._previous_time = self._anchor_time = self._signal = None
+        self._previous = self._previous_time = self._anchor_time = self._last_time = self._signal = None
+        self._history.clear()
         self._drift = 0.0
+
+    @staticmethod
+    def _lagrange_extrapolate(
+        history: list[tuple[float, tuple[torch.Tensor, ...]]],
+        target_time: float,
+    ) -> tuple[torch.Tensor, ...] | None:
+        n = len(history)
+        if n < 2:
+            return None
+        times = [item[0] for item in history]
+        # Require strictly monotonic solver times with non-zero spacing.
+        diffs = [times[i + 1] - times[i] for i in range(n - 1)]
+        if not (all(d > 0.0 for d in diffs) or all(d < 0.0 for d in diffs)):
+            return None
+        if not math.isfinite(target_time):
+            return None
+        weights: list[float] = []
+        for i in range(n):
+            num = 1.0
+            den = 1.0
+            ti = times[i]
+            for j in range(n):
+                if i == j:
+                    continue
+                tj = times[j]
+                if ti == tj:
+                    return None
+                num *= target_time - tj
+                den *= ti - tj
+            if den == 0.0:
+                return None
+            coeff = num / den
+            if not math.isfinite(coeff):
+                return None
+            weights.append(coeff)
+        num_outputs = len(history[0][1])
+        out: list[torch.Tensor] = []
+        for k in range(num_outputs):
+            acc = torch.zeros_like(history[-1][1][k], dtype=torch.float32)
+            for w, (_t, preds) in zip(weights, history, strict=True):
+                acc.add_(preds[k].float(), alpha=w)
+            if not bool(torch.isfinite(acc).all()):
+                return None
+            casted = acc.to(dtype=history[-1][1][k].dtype)
+            if not bool(torch.isfinite(casted).all()):
+                return None
+            out.append(casted)
+        return tuple(out)
 
     def lookup(self, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...] | None:
         self._visits += 1
@@ -207,14 +263,28 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
                 return None
             interval = self._anchor_time - self._previous_time
             ratio = (time - self._anchor_time) / interval if interval else 0.0
-            reuse = reuse and 0.0 < ratio <= 1.0
+            last_time = self._anchor_time if self._last_time is None else self._last_time
+            step_ratio = (time - last_time) / interval if interval else 0.0
+            reuse = reuse and 0.0 < ratio <= 1.0 + 1e-6 and step_ratio > 0.0
         if not reuse:
             return None
+        if self._linear and self._forecast_order > 1:
+            extrap = self._lagrange_extrapolate(self._history, time)
+            if extrap is None:
+                return None
+            self._span += 1
+            self.reused += 1
+            if self._high:
+                self._inputs = tuple(x.detach().clone() for x in inputs)
+            self._last_time = time
+            self._forecasts += 1
+            return extrap
         self._span += 1
         self.reused += 1
         if self._high:
             self._inputs = tuple(x.detach().clone() for x in inputs)
         if self._linear and self._previous is not None:
+            self._last_time = time
             self._forecasts += 1
             return tuple(
                 torch.lerp(now.float(), before.float(), -ratio).to(now.dtype)
@@ -233,9 +303,24 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
                 )
             ):
                 self._prediction = None
+                self._history.clear()
             self._previous = self._prediction
             self._previous_time = self._anchor_time
             self._anchor_time = float(inputs[-1].item())
+            self._last_time = self._anchor_time
+            if self._forecast_order > 1:
+                cloned = tuple(v.detach().clone() for v in prediction)
+                if self._history and len(self._history) >= 2:
+                    prev_dir = self._history[-1][0] - self._history[-2][0]
+                    cur_dir = self._anchor_time - self._history[-1][0]
+                    if cur_dir == 0.0 or (prev_dir > 0.0) != (cur_dir > 0.0):
+                        self._history.clear()
+                elif self._history and self._anchor_time == self._history[-1][0]:
+                    self._history.clear()
+                self._history.append((self._anchor_time, cloned))
+                max_len = self._forecast_order + 1
+                if len(self._history) > max_len:
+                    self._history = self._history[-max_len:]
         super().store(inputs, prediction)
         self._drift = 0.0
 

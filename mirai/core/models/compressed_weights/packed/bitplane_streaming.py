@@ -207,8 +207,14 @@ def validate_prefix_spec(spec: Mapping[str, Any], source: Mapping[str, Any]) -> 
 _PREFIX_VALIDATION_SEAL = object()
 
 
+def _tensor_version(tensor: torch.Tensor) -> int:
+    if tensor.is_inference():
+        return -1
+    return int(getattr(tensor, "_version", 0))
+
+
 def _tensor_versions(planes: tuple[torch.Tensor, ...], codebook: torch.Tensor) -> tuple[int, ...]:
-    return tuple(int(getattr(t, "_version", 0)) for t in (*planes, codebook))
+    return tuple(_tensor_version(t) for t in (*planes, codebook))
 
 
 @dataclass(frozen=True)
@@ -221,7 +227,18 @@ class PrefixSlice:
     _validated_versions: tuple[int, ...] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
+    def lut_dtype(self) -> str:
+        dtype_map = {
+            torch.float32: "fp32",
+            torch.float16: "fp16",
+            torch.bfloat16: "bf16",
+        }
+        return dtype_map.get(self.codebook.dtype, str(self.codebook.dtype))
+
+    @property
     def validated(self) -> bool:
+        if any(t.is_inference() for t in (*self.planes, self.codebook)):
+            return False
         return (
             self._validation_seal is _PREFIX_VALIDATION_SEAL
             and self._validated_versions is not None

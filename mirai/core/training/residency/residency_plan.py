@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import math
 from typing import Mapping, Sequence
 
 BLOCK_RESIDENCY_PLANNERS = ("uniform", "phase_aware")
@@ -90,6 +91,97 @@ def block_scores_from_router_loads(
         idx = int(match.group(1))
         scores[idx] = max(scores.get(idx, 0.0), herfindahl)
     return scores or None
+
+
+@dataclass(frozen=True)
+class ModelPayloadEstimate:
+    """Itemized raw payload and host overhead estimate for residency planning."""
+
+    raw_payload_bytes: int
+    metadata_bytes: int
+    scales_bytes: int
+    padding_bytes: int
+    staging_bytes: int
+    os_headroom_bytes: int
+    bits_per_weight: float
+
+    @property
+    def host_required_bytes(self) -> int:
+        return (
+            self.raw_payload_bytes
+            + self.metadata_bytes
+            + self.scales_bytes
+            + self.padding_bytes
+            + self.staging_bytes
+            + self.os_headroom_bytes
+        )
+
+
+def estimate_model_payload_bytes(
+    *,
+    num_parameters: int,
+    bits_per_weight: float,
+    metadata_bytes: int = 0,
+    scales_bytes: int = 0,
+    padding_bytes: int = 0,
+    staging_bytes: int = 0,
+    os_headroom_bytes: int = 0,
+) -> ModelPayloadEstimate:
+    """Estimate ideal raw payload bytes separately from host memory overhead."""
+    if type(num_parameters) is not int or num_parameters <= 0:
+        raise ValueError("num_parameters must be a positive integer.")
+    if not isinstance(bits_per_weight, (int, float)) or not math.isfinite(float(bits_per_weight)) or float(bits_per_weight) <= 0.0:
+        raise ValueError("bits_per_weight must be finite and positive.")
+    for name, value in (
+        ("metadata_bytes", metadata_bytes),
+        ("scales_bytes", scales_bytes),
+        ("padding_bytes", padding_bytes),
+        ("staging_bytes", staging_bytes),
+        ("os_headroom_bytes", os_headroom_bytes),
+    ):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer.")
+    raw_payload_bytes = math.ceil((num_parameters * float(bits_per_weight)) / 8.0)
+    return ModelPayloadEstimate(
+        raw_payload_bytes=int(raw_payload_bytes),
+        metadata_bytes=metadata_bytes,
+        scales_bytes=scales_bytes,
+        padding_bytes=padding_bytes,
+        staging_bytes=staging_bytes,
+        os_headroom_bytes=os_headroom_bytes,
+        bits_per_weight=float(bits_per_weight),
+    )
+
+
+def validate_host_ram_budget(
+    estimate: ModelPayloadEstimate,
+    *,
+    available_host_ram_bytes: int,
+    packed_state_preload: str,
+    require_disk_streaming_budget: bool = False,
+) -> dict[str, int | str | bool]:
+    """Validate host RAM fit independently of VRAM; never silently enable disk streaming."""
+    if not isinstance(estimate, ModelPayloadEstimate):
+        raise ValueError("estimate must be a ModelPayloadEstimate.")
+    if type(available_host_ram_bytes) is not int or available_host_ram_bytes < 0:
+        raise ValueError("available_host_ram_bytes must be a non-negative integer.")
+    preload = str(packed_state_preload).strip().lower()
+    fits_host_ram = estimate.host_required_bytes <= available_host_ram_bytes
+    if require_disk_streaming_budget and preload in {"ram", "pinned"} and not fits_host_ram:
+        deficit = estimate.host_required_bytes - available_host_ram_bytes
+        raise ValueError(
+            f"Host RAM preload exceeds available host RAM independently of VRAM "
+            f"(required={estimate.host_required_bytes} B, available={available_host_ram_bytes} B, "
+            f"deficit={deficit} B). Explicit disk streaming is required."
+        )
+    return {
+        "raw_payload_bytes": estimate.raw_payload_bytes,
+        "host_required_bytes": estimate.host_required_bytes,
+        "available_host_ram_bytes": available_host_ram_bytes,
+        "packed_state_preload": preload,
+        "fits_host_ram": fits_host_ram,
+        "requires_disk_streaming": not fits_host_ram,
+    }
 
 
 @dataclass(frozen=True)

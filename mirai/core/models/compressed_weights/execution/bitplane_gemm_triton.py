@@ -113,6 +113,78 @@ def routed_prefix_linear(
     return output
 
 
+def routed_prefix_linear_cuda(
+    x: torch.Tensor,
+    scores: torch.Tensor,
+    experts: torch.Tensor,
+    source: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    *,
+    step: int,
+    steps: int,
+    lut_dtype: str = "fp32",
+    adapters: Mapping[int, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
+) -> torch.Tensor:
+    """Inference-only CUDA routed prefix linear grouped by (expert, depth)."""
+    if torch.is_grad_enabled():
+        raise RuntimeError("routed_prefix_linear_cuda is inference-only and requires grad disabled.")
+    if x.device.type != "cuda" or scores.device != x.device or experts.device != x.device:
+        raise ValueError("routed_prefix_linear_cuda requires co-located CUDA tensors.")
+    if x.ndim != 2 or scores.ndim != 2 or scores.shape != experts.shape or scores.shape[0] != x.shape[0]:
+        raise ValueError("Routed prefix inputs must have [tokens, width] and matching [tokens, top_k] routes.")
+    if not scores.is_floating_point() or experts.dtype not in {torch.int32, torch.int64}:
+        raise ValueError("Routed prefix scores and indices have invalid dtypes.")
+    shape = spec.get("shape")
+    if not isinstance(shape, (list, tuple)) or len(shape) != 3:
+        raise ValueError("Routed prefix projection has invalid shape.")
+    if not torch.cuda.is_available():
+        raise RuntimeError("routed_prefix_linear_cuda requires an available CUDA device.")
+    from . import bitplane_cuda_triton
+
+    target_book_dtype = bitplane_cuda_triton.resolve_lut_dtype(lut_dtype)
+    output = x.new_zeros((x.shape[0], int(shape[1])))
+    if x.shape[0] == 0 or scores.shape[1] == 0:
+        return output
+    # Transfer route metadata once per call instead of per-(token, slot) sync.
+    scores_host = scores.detach().cpu().tolist()
+    experts_host = experts.detach().cpu().tolist()
+    requests: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for token, (row_experts, row_scores) in enumerate(zip(experts_host, scores_host, strict=True)):
+        for slot, (raw_expert, raw_score) in enumerate(zip(row_experts, row_scores, strict=True)):
+            expert = int(raw_expert)
+            if not 0 <= expert < int(shape[0]):
+                raise ValueError("Routed prefix expert index is out of range.")
+            depth = precision_for_route(float(raw_score), step, steps)
+            requests.setdefault((expert, depth), []).append((token, slot))
+    geometry = validate_prefix_spec(spec, source)
+    stream = torch.cuda.current_stream(x.device)
+    current_expert: int | None = None
+    reader: _ExpertPrefixReader | None = None
+    for (expert, depth), rows in sorted(requests.items()):
+        if not rows:
+            continue
+        if expert != current_expert:
+            reader = _ExpertPrefixReader(source, spec, expert, geometry=geometry)
+            current_expert = expert
+        assert reader is not None
+        token_indices = torch.tensor([row[0] for row in rows], dtype=torch.long, device=x.device)
+        route_slots = torch.tensor([row[1] for row in rows], dtype=torch.long, device=x.device)
+        selected = x.index_select(0, token_indices).contiguous()
+        cpu_payload = reader.read(depth)
+        cuda_planes = tuple(p.to(device=x.device, non_blocking=True).contiguous() for p in cpu_payload.planes)
+        cuda_book = cpu_payload.codebook.to(device=x.device, dtype=target_book_dtype, non_blocking=True).contiguous()
+        for t in (selected, *cuda_planes, cuda_book):
+            t.record_stream(stream)
+        cuda_payload = PrefixSlice(cpu_payload.geometry, cpu_payload.depth, cuda_planes, cuda_book)
+        value = bitplane_cuda_triton.linear(selected, cuda_payload, lut_dtype=lut_dtype)
+        if adapters and expert in adapters:
+            a, b, scale = adapters[expert]
+            value = value + F.linear(F.linear(selected, a.to(x.device)), b.to(x.device)) * float(scale)
+        route_weights = scores[token_indices, route_slots].unsqueeze(-1)
+        output = output.index_add(0, token_indices, (value * route_weights).to(dtype=output.dtype))
+    return output
+
+
 def require_bitplane_cuda_provider(
     *, device: torch.device, geometry: PrefixGeometry, depth: int,
 ) -> BitplaneCudaProvider:

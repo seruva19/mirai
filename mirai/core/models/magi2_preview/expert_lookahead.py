@@ -374,3 +374,87 @@ def attach_magi2_training_prefetch(
         transformer, oracle_depth=oracle_depth, timestep_bins=timestep_bins, online_rank=online_rank,
         oracle_bytes=oracle_bytes, contextual=contextual,
     )
+
+
+class ResidualExpertLookaheadCorrector(torch.nn.Module):
+    """Sparse-only residual corrector: (h_L @ W^T) + alpha * MLP(h_L)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        num_experts: int,
+        *,
+        hidden_dim: int = 64,
+        alpha: float = 0.0,
+        max_active_expert_ratio: float = 0.35,
+        refresh_interval: int = 8,
+        near_zero_init: bool = False,
+    ) -> None:
+        super().__init__()
+        if type(in_features) is not int or in_features < 1 or type(num_experts) is not int or num_experts < 1:
+            raise ValueError("in_features and num_experts must be positive integers.")
+        if type(hidden_dim) is not int or hidden_dim < 1:
+            raise ValueError("hidden_dim must be a positive integer.")
+        if not 0.0 < float(max_active_expert_ratio) <= 1.0:
+            raise ValueError("max_active_expert_ratio must be in (0, 1].")
+        if type(refresh_interval) is not int or refresh_interval < 1:
+            raise ValueError("refresh_interval must be a positive integer.")
+        self.in_features = in_features
+        self.num_experts = num_experts
+        self.alpha = float(alpha)
+        self.max_active_expert_ratio = float(max_active_expert_ratio)
+        self.refresh_interval = refresh_interval
+        self.linear = torch.nn.Linear(in_features, num_experts, bias=False)
+        self.fc1 = torch.nn.Linear(in_features, hidden_dim)
+        self.fc2 = torch.nn.Linear(hidden_dim, num_experts)
+        if near_zero_init:
+            with torch.no_grad():
+                self.fc2.weight.mul_(0.05)
+                self.fc2.bias.zero_()
+        self.dense_batch_skips: int = 0
+        self._step_count: int = 0
+        self._cached_eviction_scores: torch.Tensor | None = None
+
+    def should_suppress_prefetch(self, active_expert_ids: torch.Tensor) -> bool:
+        """Suppress speculative lookahead when active expert ratio exceeds threshold."""
+        if active_expert_ids.numel() == 0:
+            return False
+        unique_active = int(torch.unique(active_expert_ids).numel())
+        ratio = unique_active / float(self.num_experts)
+        if ratio > self.max_active_expert_ratio:
+            self.dense_batch_skips += 1
+            return True
+        return False
+
+    def forward(self, hidden: torch.Tensor, *, alpha_override: float | None = None) -> torch.Tensor:
+        base = self.linear(hidden)
+        scale = self.alpha if alpha_override is None else float(alpha_override)
+        if scale == 0.0:
+            return base
+        return base + scale * self.fc2(torch.nn.functional.gelu(self.fc1(hidden)))
+
+    def loss(
+        self,
+        logits: torch.Tensor,
+        target_logits: torch.Tensor,
+        target_mask: torch.Tensor,
+        *,
+        bce_weight: float = 1.0,
+        pos_weight: float = 2.0,
+    ) -> torch.Tensor:
+        """Combined KL + WeightedBCE objective for residual lookahead fitting."""
+        log_p = torch.nn.functional.log_softmax(logits.float(), dim=-1)
+        q = torch.nn.functional.softmax(target_logits.float(), dim=-1)
+        kl = torch.nn.functional.kl_div(log_p, q, reduction="batchmean")
+        pw = torch.tensor(float(pos_weight), device=logits.device, dtype=torch.float32)
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            logits.float(), target_mask.float(), pos_weight=pw
+        )
+        return kl + float(bce_weight) * bce
+
+    def refresh_eviction_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        """Amortize eviction score recomputation over refresh_interval calls."""
+        if self._cached_eviction_scores is None or (self._step_count % self.refresh_interval) == 0:
+            self._cached_eviction_scores = logits.detach().float().mean(dim=0)
+        self._step_count += 1
+        return self._cached_eviction_scores

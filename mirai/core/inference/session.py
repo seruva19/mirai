@@ -1154,6 +1154,7 @@ class InferenceSession:
                     threshold=cache_threshold, max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
                     steps=steps, stable_threshold=high, linear_forecast=forecast,
                     stability_delta=getattr(self.cfg.inference, "diffusion_cache_stability_delta", 0.0),
+                    forecast_order=int(getattr(self.cfg.inference, "diffusion_cache_forecast_order", 1)),
                 )
             else:
                 diffusion_cache = DiffusionPredictionCache(
@@ -1546,6 +1547,48 @@ class InferenceSession:
                 cecar_binding = (self.pipeline.cecar_execution(
                     device=self._compute_device, scope=cecar_scope, artifact_path=cecar_path
                 ) if cecar_path else nullcontext(None))
+                if getattr(self.cfg.inference, "picard_k2_enabled", False):
+                    raise NotImplementedError(
+                        "inference.picard_k2_enabled is not wired into the native session denoise loop; "
+                        "use PicardBatchPolicy explicitly or disable picard_k2_enabled."
+                    )
+                if getattr(self.cfg.inference, "hybrid_relay_enabled", False):
+                    raise NotImplementedError(
+                        "inference.hybrid_relay_enabled is not wired into the native session denoise loop; "
+                        "use HybridRelayPolicy explicitly with validated draft/corrector providers or disable hybrid_relay_enabled."
+                    )
+                if getattr(self.cfg.inference, "multi_seed_layer_reuse", False):
+                    raise NotImplementedError(
+                        "inference.multi_seed_layer_reuse is not wired into the native session denoise loop; "
+                        "use MultiSeedLayerReusePolicy explicitly or disable multi_seed_layer_reuse."
+                    )
+                if getattr(self.cfg.inference, "resident_first_enabled", False):
+                    raise NotImplementedError(
+                        "inference.resident_first_enabled is not wired into the native session denoise loop; "
+                        "use ResidentFirstRouterPolicy explicitly or disable resident_first_enabled."
+                    )
+                if getattr(self.cfg.inference, "lookahead_residual_mlp", False):
+                    raise NotImplementedError(
+                        "inference.lookahead_residual_mlp is not wired into the native session denoise loop; "
+                        "use ResidualLookaheadCorrector explicitly or disable lookahead_residual_mlp."
+                    )
+                mem_cfg = getattr(self.cfg, "memory", None)
+                if mem_cfg is not None:
+                    _unwired_mem_flags = (
+                        ("bitplane_routed_cuda", bool(getattr(mem_cfg, "bitplane_routed_cuda", False))),
+                        ("bitplane_lut_dtype", str(getattr(mem_cfg, "bitplane_lut_dtype", "fp32")).strip().lower() != "fp32"),
+                        ("require_disk_streaming_budget", bool(getattr(mem_cfg, "require_disk_streaming_budget", False))),
+                        ("packed_stream_per_layer_slot_quotas_path", bool(str(getattr(mem_cfg, "packed_stream_per_layer_slot_quotas_path", "")).strip())),
+                        ("packed_stream_readv_slot_bank", bool(getattr(mem_cfg, "packed_stream_readv_slot_bank", False))),
+                        ("packed_stream_native_victim_select", bool(getattr(mem_cfg, "packed_stream_native_victim_select", False))),
+                        ("packed_stream_caller_worker", bool(getattr(mem_cfg, "packed_stream_caller_worker", False))),
+                    )
+                    for _flag_name, _enabled in _unwired_mem_flags:
+                        if _enabled:
+                            raise NotImplementedError(
+                                f"memory.{_flag_name} is not wired into the native InferenceSession runtime; "
+                                "use its standalone API explicitly or leave it at its default."
+                            )
                 with temporal_binding as temporal_run, block_binding as block_run, cecar_binding as cecar_run:
                     try:
                         pred, _denoise_stats = run_native_denoise_loop(

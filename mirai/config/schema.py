@@ -434,6 +434,20 @@ class InferenceConfig:
     diffusion_cache_stable_threshold: float = 0.0
     diffusion_cache_stability_delta: float = 0.0
     diffusion_cache_linear_forecast: bool = False
+    diffusion_cache_forecast_order: int = 1
+    resident_first_enabled: bool = False
+    resident_first_max_dropped_mass: float = 0.0
+    resident_first_min_score_ratio: float = 0.0
+    picard_k2_enabled: bool = False
+    picard_k2_tol: float = 1e-3
+    picard_k2_max_iters: int = 8
+    multi_seed_layer_reuse: bool = False
+    hybrid_relay_enabled: bool = False
+    hybrid_relay_sigma_switch: float = 0.5
+    hybrid_relay_draft_provider: str = ""
+    lookahead_residual_mlp: bool = False
+    lookahead_residual_max_active_ratio: float = 0.35
+    lookahead_residual_refresh_interval: int = 8
     sparse_attention_mode: str = "dense"
     hva_anchor_backend: str = "torch"
     sparse_attention_density: float = 0.5
@@ -506,6 +520,71 @@ class InferenceConfig:
                 raise ConfigError("Adaptive caching and forecasting require positive diffusion_cache_threshold.")
             if self.sparse_cache_coupling != "off":
                 raise ConfigError("Adaptive caching and forecasting require sparse_cache_coupling='off'.")
+        if type(self.diffusion_cache_forecast_order) is not int or self.diffusion_cache_forecast_order not in (1, 2, 3):
+            raise ConfigError("inference.diffusion_cache_forecast_order must be 1, 2, or 3.")
+        if self.diffusion_cache_forecast_order > 1 and (
+            not self.diffusion_cache_linear_forecast or not self.diffusion_cache_threshold
+        ):
+            raise ConfigError(
+                "Higher-order diffusion forecasting requires diffusion_cache_linear_forecast=true "
+                "and positive diffusion_cache_threshold."
+            )
+        if type(self.resident_first_enabled) is not bool:
+            raise ConfigError("inference.resident_first_enabled must be a boolean.")
+        for rf_key, rf_val in (
+            ("resident_first_max_dropped_mass", self.resident_first_max_dropped_mass),
+            ("resident_first_min_score_ratio", self.resident_first_min_score_ratio),
+        ):
+            if type(rf_val) not in (int, float) or not math.isfinite(float(rf_val)) or not 0.0 <= float(rf_val) <= 1.0:
+                raise ConfigError(f"inference.{rf_key} must be finite and in [0, 1].")
+        if type(self.picard_k2_enabled) is not bool:
+            raise ConfigError("inference.picard_k2_enabled must be a boolean.")
+        if (
+            type(self.picard_k2_tol) not in (int, float)
+            or not math.isfinite(float(self.picard_k2_tol))
+            or float(self.picard_k2_tol) <= 0.0
+        ):
+            raise ConfigError("inference.picard_k2_tol must be finite and positive.")
+        if type(self.picard_k2_max_iters) is not int or self.picard_k2_max_iters < 1:
+            raise ConfigError("inference.picard_k2_max_iters must be a positive integer.")
+        if type(self.multi_seed_layer_reuse) is not bool:
+            raise ConfigError("inference.multi_seed_layer_reuse must be a boolean.")
+        if type(self.hybrid_relay_enabled) is not bool:
+            raise ConfigError("inference.hybrid_relay_enabled must be a boolean.")
+        if (
+            type(self.hybrid_relay_sigma_switch) not in (int, float)
+            or not math.isfinite(float(self.hybrid_relay_sigma_switch))
+            or not 0.0 < float(self.hybrid_relay_sigma_switch) < 1.0
+        ):
+            raise ConfigError("inference.hybrid_relay_sigma_switch must be finite and strictly in (0, 1).")
+        if not isinstance(self.hybrid_relay_draft_provider, str):
+            raise ConfigError("inference.hybrid_relay_draft_provider must be a string.")
+        if self.hybrid_relay_enabled and not self.hybrid_relay_draft_provider.strip():
+            raise ConfigError("inference.hybrid_relay_enabled requires a non-empty hybrid_relay_draft_provider.")
+        competing_policies = [
+            name
+            for name, active in (
+                ("diffusion_cache", self.diffusion_cache_threshold > 0.0),
+                ("picard_k2", self.picard_k2_enabled),
+                ("multi_seed_layer_reuse", self.multi_seed_layer_reuse),
+                ("hybrid_relay", self.hybrid_relay_enabled),
+            )
+            if active
+        ]
+        if len(competing_policies) > 1:
+            raise ConfigError(
+                f"Inference policies are mutually exclusive; cannot enable {competing_policies} together."
+            )
+        if type(self.lookahead_residual_mlp) is not bool:
+            raise ConfigError("inference.lookahead_residual_mlp must be a boolean.")
+        if (
+            type(self.lookahead_residual_max_active_ratio) not in (int, float)
+            or not math.isfinite(float(self.lookahead_residual_max_active_ratio))
+            or not 0.0 < float(self.lookahead_residual_max_active_ratio) <= 1.0
+        ):
+            raise ConfigError("inference.lookahead_residual_max_active_ratio must be finite and in (0, 1].")
+        if type(self.lookahead_residual_refresh_interval) is not int or self.lookahead_residual_refresh_interval < 1:
+            raise ConfigError("inference.lookahead_residual_refresh_interval must be a positive integer.")
         if type(self.preserve_input_audio) is not bool:
             raise ConfigError("inference.preserve_input_audio must be a boolean.")
         reference_images = self.reference_images
@@ -996,6 +1075,13 @@ class MemoryConfig:
     packed_stream_timestep_warmup_bins: int = 0
     packed_stream_online_lookahead_rank: int = 0
     packed_bitplane_streaming: bool = False
+    bitplane_routed_cuda: bool = False
+    bitplane_lut_dtype: str = "fp32"
+    require_disk_streaming_budget: bool = False
+    packed_stream_per_layer_slot_quotas_path: str = ""
+    packed_stream_readv_slot_bank: bool = False
+    packed_stream_native_victim_select: bool = False
+    packed_stream_caller_worker: bool = False
     moe_device_group_offsets: bool = False
     # MoE kernel and dispatch selection. Config values are the public control
     # surface; execution owners validate backend availability.
@@ -1133,11 +1219,26 @@ class MemoryConfig:
                 "packed_stream_backend='direct_io' or 'io_uring'."
             )
         eviction = str(self.packed_stream_cache_eviction).strip().lower()
-        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales"}:
+        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo"}:
             raise ConfigError(
-                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt, hot_scales or scan_resistant."
+                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt, hot_scales, scan_resistant or s3_fifo."
             )
         self.packed_stream_cache_eviction = eviction
+        lut_dtype = str(self.bitplane_lut_dtype).strip().lower()
+        if lut_dtype not in {"fp32", "fp16", "bf16"}:
+            raise ConfigError("memory.bitplane_lut_dtype must be fp32, fp16, or bf16.")
+        self.bitplane_lut_dtype = lut_dtype
+        for bool_name in (
+            "bitplane_routed_cuda",
+            "require_disk_streaming_budget",
+            "packed_stream_readv_slot_bank",
+            "packed_stream_native_victim_select",
+            "packed_stream_caller_worker",
+        ):
+            if type(getattr(self, bool_name)) is not bool:
+                raise ConfigError(f"memory.{bool_name} must be a boolean.")
+        if not isinstance(self.packed_stream_per_layer_slot_quotas_path, str):
+            raise ConfigError("memory.packed_stream_per_layer_slot_quotas_path must be a string path.")
         if type(self.packed_stream_share_host_runs) is not bool or (
             self.packed_stream_share_host_runs and (
                 backend == "gds" or str(self.weight_residency_strategy).strip().lower() != "stream_disk"
@@ -1321,6 +1422,20 @@ class TrainingConfig:
                 "diffusion_cache_stable_threshold",
                 "diffusion_cache_stability_delta",
                 "diffusion_cache_linear_forecast",
+                "diffusion_cache_forecast_order",
+                "resident_first_enabled",
+                "resident_first_max_dropped_mass",
+                "resident_first_min_score_ratio",
+                "picard_k2_enabled",
+                "picard_k2_tol",
+                "picard_k2_max_iters",
+                "multi_seed_layer_reuse",
+                "hybrid_relay_enabled",
+                "hybrid_relay_sigma_switch",
+                "hybrid_relay_draft_provider",
+                "lookahead_residual_mlp",
+                "lookahead_residual_max_active_ratio",
+                "lookahead_residual_refresh_interval",
                 "sparse_attention_mode",
                 "hva_anchor_backend",
                 "sparse_attention_density",
@@ -2789,6 +2904,13 @@ class TrainingConfig:
             "block_swap_adaptive_target_free_gib",
             "residency_exclusive_vram_ram",
             "residency_unified_boundary_budget",
+            "bitplane_routed_cuda",
+            "bitplane_lut_dtype",
+            "require_disk_streaming_budget",
+            "packed_stream_per_layer_slot_quotas_path",
+            "packed_stream_readv_slot_bank",
+            "packed_stream_native_victim_select",
+            "packed_stream_caller_worker",
         }
         _forbid_unknown("memory", memory_table, memory_allowed)
 
@@ -5149,6 +5271,15 @@ class TrainingConfig:
             packed_stream_persistent_wave_arena=memory_table.get("packed_stream_persistent_wave_arena", False),
             packed_stream_zero_copy_reads=memory_table.get("packed_stream_zero_copy_reads", False),
             packed_stream_cache_eviction=memory_table.get("packed_stream_cache_eviction", "lru"),
+            bitplane_routed_cuda=memory_table.get("bitplane_routed_cuda", False),
+            bitplane_lut_dtype=memory_table.get("bitplane_lut_dtype", "fp32"),
+            require_disk_streaming_budget=memory_table.get("require_disk_streaming_budget", False),
+            packed_stream_per_layer_slot_quotas_path=memory_table.get(
+                "packed_stream_per_layer_slot_quotas_path", ""
+            ),
+            packed_stream_readv_slot_bank=memory_table.get("packed_stream_readv_slot_bank", False),
+            packed_stream_native_victim_select=memory_table.get("packed_stream_native_victim_select", False),
+            packed_stream_caller_worker=memory_table.get("packed_stream_caller_worker", False),
             packed_stream_cache_pinned_fraction=memory_table.get("packed_stream_cache_pinned_fraction", 0.0),
             packed_stream_lossless_pages=memory_table.get("packed_stream_lossless_pages", False),
             packed_stream_prefetch_depth=int(memory_table.get("packed_stream_prefetch_depth", 0)),
@@ -5828,6 +5959,24 @@ class TrainingConfig:
                 diffusion_cache_stable_threshold=inference_table.get("diffusion_cache_stable_threshold", 0.0),
                 diffusion_cache_stability_delta=inference_table.get("diffusion_cache_stability_delta", 0.0),
                 diffusion_cache_linear_forecast=inference_table.get("diffusion_cache_linear_forecast", False),
+                diffusion_cache_forecast_order=inference_table.get("diffusion_cache_forecast_order", 1),
+                resident_first_enabled=inference_table.get("resident_first_enabled", False),
+                resident_first_max_dropped_mass=inference_table.get("resident_first_max_dropped_mass", 0.0),
+                resident_first_min_score_ratio=inference_table.get("resident_first_min_score_ratio", 0.0),
+                picard_k2_enabled=inference_table.get("picard_k2_enabled", False),
+                picard_k2_tol=inference_table.get("picard_k2_tol", 1e-3),
+                picard_k2_max_iters=inference_table.get("picard_k2_max_iters", 8),
+                multi_seed_layer_reuse=inference_table.get("multi_seed_layer_reuse", False),
+                hybrid_relay_enabled=inference_table.get("hybrid_relay_enabled", False),
+                hybrid_relay_sigma_switch=inference_table.get("hybrid_relay_sigma_switch", 0.5),
+                hybrid_relay_draft_provider=inference_table.get("hybrid_relay_draft_provider", ""),
+                lookahead_residual_mlp=inference_table.get("lookahead_residual_mlp", False),
+                lookahead_residual_max_active_ratio=inference_table.get(
+                    "lookahead_residual_max_active_ratio", 0.35
+                ),
+                lookahead_residual_refresh_interval=inference_table.get(
+                    "lookahead_residual_refresh_interval", 8
+                ),
                 sparse_attention_mode=sparse_mode,
                 hva_anchor_backend=hva_anchor_backend,
                 sparse_attention_density=float(sparse_density),

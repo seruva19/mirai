@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <liburing.h>
+#include <limits.h>
 #include <linux/mman.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -45,6 +46,8 @@ struct mirai_ring {
     uint32_t registered_fd_count;
     uint32_t active_opt_flags;
     int deferred_enable;
+    uint64_t inflight_ops;
+    uint64_t readv_seq;
 };
 
 struct mirai_uring_read_op {
@@ -466,6 +469,8 @@ int mirai_uring_submit_batch(
     if (rc < 0) {
         io_uring_queue_exit(&state->ring);
         state->ready = 0;
+    } else {
+        state->inflight_ops += count;
     }
     return rc;
 }
@@ -491,10 +496,14 @@ int mirai_uring_finish_batch(void *handle, struct mirai_uring_read_op *ops, uint
         if (index >= count) {
             int result = completion->res;
             io_uring_cqe_seen(&state->ring, completion);
+            if (state->inflight_ops > 0)
+                state->inflight_ops--;
             return result < 0 ? result : -EIO;
         }
         ops[index].result = completion->res;
         io_uring_cqe_seen(&state->ring, completion);
+        if (state->inflight_ops > 0)
+            state->inflight_ops--;
     }
     return (int)count;
 }
@@ -716,7 +725,10 @@ int mirai_uring_submit_rolling(void *handle, const struct mirai_uring_rolling_op
         if (op->ioprio)
             sqe->ioprio = packed_ioprio(op->ioprio);
     }
-    return flush_prepared(state, count);
+    int rc = flush_prepared(state, count);
+    if (rc >= 0)
+        state->inflight_ops += count;
+    return rc;
 }
 
 int mirai_uring_submit_one(
@@ -772,6 +784,8 @@ int mirai_uring_reap_cqes(
         out[reaped].result = cqe->res;
         out[reaped].flags = cqe->flags;
         io_uring_cqe_seen(&state->ring, cqe);
+        if (state->inflight_ops > 0)
+            state->inflight_ops--;
         reaped++;
     }
     while (reaped < max_count) {
@@ -787,6 +801,8 @@ int mirai_uring_reap_cqes(
         out[reaped].result = cqe->res;
         out[reaped].flags = cqe->flags;
         io_uring_cqe_seen(&state->ring, cqe);
+        if (state->inflight_ops > 0)
+            state->inflight_ops--;
         reaped++;
     }
     return (int)reaped;
@@ -833,6 +849,186 @@ int mirai_uring_dispatch(
     if (accepted >= 0)
         *stale = (uint32_t)(count - accepted);
     return accepted;
+}
+
+int mirai_uring_readv_contiguous(
+    void *handle, int fd, const struct iovec *iov, int iovcnt, uint64_t offset)
+{
+    if (fd < 0 || !iov || iovcnt <= 0)
+        return -EINVAL;
+    size_t expected = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (!iov[i].iov_base && iov[i].iov_len > 0)
+            return -EINVAL;
+        if (iov[i].iov_len > SIZE_MAX - expected)
+            return -EOVERFLOW;
+        expected += iov[i].iov_len;
+    }
+    if (expected > (size_t)INT_MAX)
+        return -EOVERFLOW;
+    if (expected == 0)
+        return 0;
+
+    /* Issue IORING_OP_READV only when the ring is quiescent so CQEs cannot collide with batch ops. */
+    struct mirai_ring *state = handle;
+    if (state != NULL && state->ready && state->inflight_ops == 0
+            && io_uring_cq_ready(&state->ring) == 0 && io_uring_sq_ready(&state->ring) == 0
+            && io_uring_sq_space_left(&state->ring) > 0) {
+        struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
+        if (sqe != NULL) {
+            const uint64_t readv_tag = UINT64_C(0x5245414456000000) | ((++state->readv_seq) & 0xFFFFFFU);
+            io_uring_prep_readv(sqe, fd, iov, (unsigned)iovcnt, offset);
+            sqe->user_data = readv_tag;
+            int sub = flush_prepared(state, 1);
+            if (sub < 0) {
+                /* Tear down ring synchronously so no stranded SQE can touch caller buffers after return. */
+                if (state->registered_fd_count > 0) {
+                    io_uring_unregister_files(&state->ring);
+                    state->registered_fd_count = 0;
+                }
+                if (state->buffers_registered) {
+                    io_uring_unregister_buffers(&state->ring);
+                    state->buffers_registered = 0;
+                }
+                io_uring_queue_exit(&state->ring);
+                state->ready = 0;
+                state->inflight_ops = 0;
+                return sub;
+            }
+            for (;;) {
+                struct io_uring_cqe *cqe = NULL;
+                int ret = io_uring_wait_cqe(&state->ring, &cqe);
+                if (ret == -EINTR)
+                    continue;
+                if (ret < 0 || cqe == NULL || cqe->user_data != readv_tag) {
+                    int err = (ret < 0) ? ret : ((cqe == NULL) ? -EIO : -EPROTO);
+                    /* Attempt async cancel + drain for readv_tag; if anything fails, teardown ring
+                       synchronously (close(ring_fd) waits for all kernel buffer refs to complete). */
+                    int drained = 0;
+                    struct io_uring_sqe *cancel_sqe = io_uring_get_sqe(&state->ring);
+                    if (cancel_sqe != NULL) {
+                        const uint64_t cancel_tag = readv_tag ^ UINT64_C(0x00FF000000000000);
+                        io_uring_prep_cancel(cancel_sqe, (void *)(uintptr_t)readv_tag, 0);
+                        cancel_sqe->user_data = cancel_tag;
+                        if (flush_prepared(state, 1) >= 0) {
+                            for (int drain_iter = 0; drain_iter < 64; ++drain_iter) {
+                                struct io_uring_cqe *dcqe = NULL;
+                                int dret = io_uring_wait_cqe(&state->ring, &dcqe);
+                                if (dret == -EINTR)
+                                    continue;
+                                if (dret < 0 || dcqe == NULL)
+                                    break;
+                                uint64_t dtag = dcqe->user_data;
+                                if (dtag == readv_tag) {
+                                    io_uring_cqe_seen(&state->ring, dcqe);
+                                    drained = 1;
+                                    break;
+                                }
+                                if (dtag == cancel_tag) {
+                                    io_uring_cqe_seen(&state->ring, dcqe);
+                                    continue;
+                                }
+                                /* Foreign CQE remains unconsumed; abort drain and tear down ring safely. */
+                                break;
+                            }
+                        }
+                    }
+                    if (!drained) {
+                        if (state->registered_fd_count > 0) {
+                            io_uring_unregister_files(&state->ring);
+                            state->registered_fd_count = 0;
+                        }
+                        if (state->buffers_registered) {
+                            io_uring_unregister_buffers(&state->ring);
+                            state->buffers_registered = 0;
+                        }
+                        io_uring_queue_exit(&state->ring);
+                        state->ready = 0;
+                        state->inflight_ops = 0;
+                    }
+                    return err;
+                }
+                int res = cqe->res;
+                io_uring_cqe_seen(&state->ring, cqe);
+                if (res == (int)expected)
+                    return res;
+                if (res < 0 && res != -EINTR && res != -EOPNOTSUPP && res != -EINVAL)
+                    return res;
+                break;
+            }
+        }
+    }
+
+    /* Fallback to bounded preadv loop advancing iovec cursor on partial reads or EINTR. */
+    struct iovec stack_iov[64];
+    struct iovec *work = (iovcnt <= 64) ? stack_iov : malloc((size_t)iovcnt * sizeof(*work));
+    if (!work)
+        return -ENOMEM;
+    for (int i = 0; i < iovcnt; ++i)
+        work[i] = iov[i];
+
+    int cur_idx = 0;
+    size_t done = 0;
+    int retries = 0;
+    int status = 0;
+    while (done < expected && retries < 8) {
+        ssize_t n = preadv(fd, work + cur_idx, iovcnt - cur_idx, (off_t)(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                retries++;
+                continue;
+            }
+            status = -errno;
+            break;
+        }
+        if (n == 0) {
+            status = -EIO;
+            break;
+        }
+        size_t adv = (size_t)n;
+        done += adv;
+        while (adv > 0 && cur_idx < iovcnt) {
+            if (adv >= work[cur_idx].iov_len) {
+                adv -= work[cur_idx].iov_len;
+                cur_idx++;
+            } else {
+                work[cur_idx].iov_base = (char *)work[cur_idx].iov_base + adv;
+                work[cur_idx].iov_len -= adv;
+                adv = 0;
+            }
+        }
+    }
+    if (work != stack_iov)
+        free(work);
+    if (status < 0)
+        return status;
+    return (done == expected) ? (int)done : -EIO;
+}
+
+int mirai_select_victim(
+    const uint32_t *ring_order,
+    const uint8_t *pinned,
+    uint8_t *freq,
+    uint32_t slot_count,
+    int is_s3_fifo)
+{
+    if (!ring_order || !pinned || slot_count == 0 || slot_count > (uint32_t)INT_MAX)
+        return -EINVAL;
+    uint32_t passes = (is_s3_fifo && freq != NULL) ? 4U : 1U;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        for (uint32_t i = 0; i < slot_count; ++i) {
+            uint32_t slot = ring_order[i];
+            if (slot >= slot_count || pinned[slot])
+                continue;
+            if (is_s3_fifo && freq != NULL && freq[slot] > 0) {
+                uint8_t clamped = freq[slot] > 3U ? 3U : freq[slot];
+                freq[slot] = (uint8_t)(clamped - 1U);
+                continue;
+            }
+            return (int)slot;
+        }
+    }
+    return -1;
 }
 
 void mirai_uring_close(void *handle)

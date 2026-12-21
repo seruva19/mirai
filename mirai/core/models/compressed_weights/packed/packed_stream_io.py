@@ -2278,6 +2278,211 @@ def pin_budget_bytes() -> int:
     return max(0, int(gib * (1024**3)))
 
 
+@dataclass(frozen=True)
+class ReadExtent:
+    """Validated file extent mapped into one destination slot segment."""
+
+    name: str
+    file_offset: int
+    byte_len: int
+
+
+@dataclass(frozen=True)
+class ContiguousReadRun:
+    """One contiguous file range satisfied by a single READV operation."""
+
+    file_offset: int
+    total_bytes: int
+    extents: tuple[ReadExtent, ...]
+
+
+def split_contiguous_read_runs(
+    extents: Sequence[ReadExtent],
+    *,
+    file_size: int | None = None,
+) -> list[ContiguousReadRun]:
+    """Group non-overlapping adjacent extents into contiguous file ranges."""
+    if not extents:
+        return []
+    ordered = sorted(extents, key=lambda e: (e.file_offset, e.byte_len))
+    for ext in ordered:
+        if type(ext.file_offset) is not int or type(ext.byte_len) is not int:
+            raise ValueError("ReadExtent offset and length must be integers.")
+        if ext.file_offset < 0 or ext.byte_len <= 0:
+            raise ValueError(f"Invalid ReadExtent {ext.name!r}: offset={ext.file_offset}, len={ext.byte_len}.")
+        if file_size is not None and ext.file_offset + ext.byte_len > file_size:
+            raise ValueError(f"ReadExtent {ext.name!r} exceeds file size {file_size}.")
+    runs: list[ContiguousReadRun] = []
+    current_group: list[ReadExtent] = [ordered[0]]
+    run_start = ordered[0].file_offset
+    run_end = ordered[0].file_offset + ordered[0].byte_len
+    for ext in ordered[1:]:
+        if ext.file_offset < run_end:
+            raise ValueError(f"Overlapping ReadExtent {ext.name!r} at offset {ext.file_offset}.")
+        if ext.file_offset == run_end:
+            current_group.append(ext)
+            run_end += ext.byte_len
+        else:
+            runs.append(ContiguousReadRun(run_start, run_end - run_start, tuple(current_group)))
+            current_group = [ext]
+            run_start = ext.file_offset
+            run_end = ext.file_offset + ext.byte_len
+    runs.append(ContiguousReadRun(run_start, run_end - run_start, tuple(current_group)))
+    return runs
+
+
+class SlotState:
+    """Explicit lifetime states preventing premature reuse or partial publication."""
+
+    FREE = "FREE"
+    FILLING_IO = "FILLING_IO"
+    READY = "READY"
+    IN_USE_H2D = "IN_USE_H2D"
+    CANCELLED = "CANCELLED"
+    ERROR = "ERROR"
+
+
+class PinnedSlotBank:
+    """Preallocated slot bank enforcing FREE -> FILLING_IO -> READY -> IN_USE_H2D -> FREE."""
+
+    def __init__(self, slot_count: int, slot_bytes: int) -> None:
+        if type(slot_count) is not int or slot_count < 1:
+            raise ValueError("slot_count must be a positive integer.")
+        if type(slot_bytes) is not int or slot_bytes < 1:
+            raise ValueError("slot_bytes must be a positive integer.")
+        self.slot_count = slot_count
+        self.slot_bytes = slot_bytes
+        self._states: list[str] = [SlotState.FREE] * slot_count
+        self._buffers: list[bytearray] = [bytearray(slot_bytes) for _ in range(slot_count)]
+        self._generations: list[int] = [0] * slot_count
+
+    def state(self, slot_idx: int) -> str:
+        if not 0 <= slot_idx < self.slot_count:
+            raise IndexError(f"slot_idx {slot_idx} out of range.")
+        return self._states[slot_idx]
+
+    def buffer(self, slot_idx: int) -> memoryview:
+        if not 0 <= slot_idx < self.slot_count:
+            raise IndexError(f"slot_idx {slot_idx} out of range.")
+        return memoryview(self._buffers[slot_idx])
+
+    def acquire_for_io(self) -> int:
+        for i, st in enumerate(self._states):
+            if st == SlotState.FREE:
+                self._states[i] = SlotState.FILLING_IO
+                self._generations[i] += 1
+                return i
+        raise RuntimeError("No free slot available in PinnedSlotBank.")
+
+    def mark_ready(
+        self,
+        slot_idx: int,
+        *,
+        bytes_read: int,
+        expected_bytes: int,
+        expected_generation: int | None = None,
+    ) -> None:
+        cur = self.state(slot_idx)
+        if expected_generation is not None and self._generations[slot_idx] != expected_generation:
+            raise RuntimeError(
+                f"Stale completion for slot {slot_idx}: got generation {expected_generation}, "
+                f"current is {self._generations[slot_idx]}."
+            )
+        if cur != SlotState.FILLING_IO:
+            raise RuntimeError(f"Slot {slot_idx} cannot become READY from state {cur}.")
+        if bytes_read != expected_bytes:
+            self._states[slot_idx] = SlotState.FREE
+            raise OSError(f"Short read into slot {slot_idx}: got {bytes_read}, expected {expected_bytes}.")
+        self._states[slot_idx] = SlotState.READY
+
+    def begin_h2d(self, slot_idx: int) -> memoryview:
+        if self.state(slot_idx) != SlotState.READY:
+            raise RuntimeError(f"Slot {slot_idx} must be READY before H2D copy, got {self._states[slot_idx]}.")
+        self._states[slot_idx] = SlotState.IN_USE_H2D
+        return memoryview(self._buffers[slot_idx])
+
+    def release(self, slot_idx: int) -> None:
+        if self.state(slot_idx) not in (SlotState.IN_USE_H2D, SlotState.READY, SlotState.CANCELLED, SlotState.ERROR):
+            raise RuntimeError(f"Cannot release slot {slot_idx} from state {self._states[slot_idx]}.")
+        self._states[slot_idx] = SlotState.FREE
+
+    def cancel_or_fail(self, slot_idx: int, *, cancelled: bool = False, io_done: bool = False) -> None:
+        cur = self.state(slot_idx)
+        if cur == SlotState.FREE:
+            return
+        if cur == SlotState.IN_USE_H2D:
+            raise RuntimeError(
+                f"Cannot cancel or reclaim slot {slot_idx} while H2D copy is in flight; "
+                "call release() after H2D completion."
+            )
+        self._states[slot_idx] = SlotState.CANCELLED if cancelled else SlotState.ERROR
+        # Only reclaim immediately when already READY or once I/O is confirmed done;
+        # keep FILLING_IO / CANCELLED / ERROR deferred until io_done=True or release().
+        if cur == SlotState.READY or io_done:
+            self._states[slot_idx] = SlotState.FREE
+
+    def read_runs_fallback(
+        self,
+        fd: int,
+        slot_idx: int,
+        runs: Sequence[ContiguousReadRun],
+    ) -> int:
+        """Explicit Python fallback performing contiguous pread-style reads into the slot."""
+        if self.state(slot_idx) != SlotState.FILLING_IO:
+            raise RuntimeError(f"Slot {slot_idx} must be in FILLING_IO before reading.")
+        gen = self._generations[slot_idx]
+        total_expected = sum(run.total_bytes for run in runs)
+        if total_expected > self.slot_bytes:
+            self.cancel_or_fail(slot_idx, io_done=True)
+            raise ValueError(f"Combined run size {total_expected} exceeds slot capacity {self.slot_bytes}.")
+        view = memoryview(self._buffers[slot_idx])
+        cursor = 0
+        try:
+            for run in runs:
+                data = os.pread(fd, run.total_bytes, run.file_offset) if hasattr(os, "pread") else _pread_seek(fd, run.total_bytes, run.file_offset)
+                if len(data) != run.total_bytes:
+                    raise OSError(f"Short read at offset {run.file_offset}: {len(data)} != {run.total_bytes}.")
+                view[cursor:cursor + run.total_bytes] = data
+                cursor += run.total_bytes
+        except Exception:
+            self.cancel_or_fail(slot_idx, io_done=True)
+            raise
+        self.mark_ready(
+            slot_idx,
+            bytes_read=cursor,
+            expected_bytes=total_expected,
+            expected_generation=gen,
+        )
+        return cursor
+
+
+_PREAD_SEEK_LOCKS_GUARD = threading.Lock()
+_PREAD_SEEK_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_fd_lock(fd: int) -> threading.Lock:
+    with _PREAD_SEEK_LOCKS_GUARD:
+        lock = _PREAD_SEEK_LOCKS.get(fd)
+        if lock is None:
+            lock = threading.Lock()
+            _PREAD_SEEK_LOCKS[fd] = lock
+        return lock
+
+
+def _pread_seek(fd: int, count: int, offset: int) -> bytes:
+    with _get_fd_lock(fd):
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+
 def open_read_only(path: Path) -> tuple[io.FileIO, bool]:
     """Open a shard without access-time writes when the platform permits it."""
 

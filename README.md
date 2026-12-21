@@ -210,6 +210,16 @@ configuration and compatibility rules are documented in
 - **CFG scheduling and unconditional reuse** — Active guidance interval and unconditional prediction refresh cadence controls (experimental).
 - **Diffusion timestep caching** — Whole-prediction reuse for compatible native denoisers within a configurable drift bound (experimental).
 - **Adaptive prediction caching** — Optional accumulated drift thresholds and first-order forecasts for scalar solver times (experimental). [ACID](https://arxiv.org/abs/2607.12358) · [TaylorSeer](https://arxiv.org/abs/2503.06923)
+- **Higher-order diffusion prediction forecasting** — Opt-in quadratic and cubic Lagrange extrapolation (`inference.diffusion_cache_forecast_order=2|3`) on monotonic scalar solver grids (experimental).
+- **Picard step-batching inference policy** — Opt-in K=2 fixed-point Picard solver batching for single-step ODE and rectified-flow samplers with explicit convergence fallbacks (experimental).
+- **Multi-seed layer-reuse inference policy** — Opt-in unioned expert-layer scheduling across batched inference seeds sharing identical step geometry (experimental).
+- **Hybrid draft-to-target relay inference** — Opt-in sigma-switched draft-to-target provider handoff with compatibility fingerprint validation (experimental).
+- **Deterministic resident-first inference routing** — Default-off inference-only substitution of evicted low-weight routed slots with resident experts under dropped-mass and score-ratio bounds (experimental).
+- **Routed CUDA bit-plane prefix execution** — Opt-in CUDA routed prefix linear execution with configurable FP32/FP16/BF16 lookup-table dtype and separated quantization error diagnostics (experimental).
+- **Streaming mixed-precision expert calibration** — Shard-by-shard offline calibration helper and strict disk-streaming budget guard for mixed-precision expert storage (experimental).
+- **S3-FIFO eviction and per-layer slot quotas** — Opt-in S3-FIFO host cache eviction with ghost tracking, Belady OPT offline simulator, and JSON per-layer floor/cap slot quotas (experimental).
+- **Scatter-gather pinned host slot bank** — Opt-in `io_uring READV` / `preadv` scatter-gather reads into preallocated pinned host slots with optional native victim selection and caller-thread worker mode (experimental).
+- **Sparse-only residual expert lookahead** — Opt-in zero-initialized residual MLP corrector for expert lookahead with an active-expert ratio guard that suppresses prefetching on dense batches (experimental).
 - **Packed expert read merging** — Coalesces nearby host-backed demand reads within a byte budget (experimental). [MoE-CORE](https://arxiv.org/abs/2610.01950) · [DuoServe-MoE](https://arxiv.org/abs/2509.07379)
 - **Distribution-aware routed GEMM** — Schedules Triton projection tiles from device-side expert counts (experimental). [DA-MoE](https://arxiv.org/abs/2607.23099)
 - **LoSA and RECAP attention caching** — Retained-mass attention and prediction refinement for sequential inference on supported providers (experimental). [(LoSA)](https://arxiv.org/abs/2608.12032) [(RECAP)](https://arxiv.org/abs/2610.26244)

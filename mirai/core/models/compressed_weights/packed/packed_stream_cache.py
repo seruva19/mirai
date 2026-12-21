@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import heapq
+import re
 import threading
 import time
 from bisect import bisect_right
 from collections import Counter, OrderedDict, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -248,16 +249,30 @@ class PackedStreamHostCache:
         adaptive_backward: bool = False,
         share_runs: bool = False,
         scale_fields: Sequence[str] = (),
+        layer_slot_quotas: Mapping[int, tuple[int, int]] | None = None,
     ) -> None:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Packed stream cache capacity must be >= 0 bytes.")
-        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales"}:
+        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo"}:
             raise ValueError(f"Unknown packed stream cache eviction policy {eviction_policy!r}.")
         self._pinned_fraction = float(pinned_fraction)
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
+        self._s3_small: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._s3_main: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._s3_ghost: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._s3_freq: dict[PackedStreamCacheKey, int] = {}
+        self._layer_slot_quotas: dict[int, tuple[int, int]] = {}
+        if layer_slot_quotas is not None:
+            for raw_lid, bounds in layer_slot_quotas.items():
+                lid = int(raw_lid)
+                floor, cap = int(bounds[0]), int(bounds[1])
+                if lid < 0 or floor < 0 or cap < floor:
+                    raise ValueError(f"Invalid layer slot quota ({lid}: {floor}, {cap}).")
+                self._layer_slot_quotas[lid] = (floor, cap)
+        self._layer_occupancy: Counter[int] = Counter()
         self._hot = None
         if eviction_policy == "hot_scales":
             if not capacity or not self._pinned_fraction or not scale_fields:
@@ -522,6 +537,7 @@ class PackedStreamHostCache:
                 for key in victims:
                     self._record_displacement(key, self._entries[key][1])
                     _, size = self._entries.pop(key)
+                    self._dec_layer_occupancy(key)
                     self._forget(key)
                     self._resident_bytes -= size
                     self._evicted_bytes += size
@@ -577,6 +593,7 @@ class PackedStreamHostCache:
         if entry is None:
             return False
         evicted_bytes = int(entry[1])
+        self._dec_layer_occupancy(key)
         self._forget(key)
         self._resident_bytes -= evicted_bytes
         if key in self._pinned_keys:
@@ -726,6 +743,9 @@ class PackedStreamHostCache:
             self._feedback.discard(key)
         self._unpinned.pop(key, None)
         self._versions.pop(key, None)
+        self._s3_small.pop(key, None)
+        self._s3_main.pop(key, None)
+        self._s3_freq.pop(key, None)
 
     def _index_deadline(self, key: PackedStreamCacheKey) -> None:
         self._serial += 1
@@ -924,12 +944,13 @@ class PackedStreamHostCache:
 
         if self._slabs and victims:
             self._compact_slabs(victims)
-        use_forget = policy == "hot_scales" or is_schedule_opt
+        use_forget = policy in {"hot_scales", "s3_fifo"} or is_schedule_opt
         feedback = self._feedback
         for victim in victims:
             evicted_bytes = int(entries[victim][1])
             self._record_displacement(victim, evicted_bytes)
             entries.pop(victim)
+            self._dec_layer_occupancy(victim)
             if use_forget:
                 self._forget(victim)
             elif feedback is not None:
@@ -952,6 +973,8 @@ class PackedStreamHostCache:
             can_share = (
                 self.enabled
                 and len(keys) > 1
+                and not self._layer_slot_quotas
+                and self._eviction_policy != "s3_fifo"
                 and total <= self._capacity_bytes
                 and rows.is_contiguous()
                 and rows.untyped_storage().nbytes() == total
@@ -1287,6 +1310,8 @@ class PackedStreamHostCache:
                 stats["miss_bytes"] += max(0, int(miss_bytes))
                 return None
             self._entries.move_to_end(key)
+            if self._eviction_policy == "s3_fifo":
+                self._s3_freq[key] = min(3, self._s3_freq.get(key, 0) + 1)
             if self._hot is None or not self._prefetching.get():
                 self._touch(key)
             tensors, nbytes = entry
@@ -1352,6 +1377,8 @@ class PackedStreamHostCache:
                     self._scan_rejections += 1
                     return False
                 del self._ghost_history[key]
+            if self._eviction_policy == "s3_fifo":
+                return self._put_s3_fifo_complete(key, value, nbytes, speculative=speculative)
             if self._eviction_policy in {"pinned_fraction", "hot_scales"} or (
                 self._eviction_policy == "schedule_opt" and (self._explicit_schedule or self._layer_schedule)
             ):
@@ -1378,35 +1405,129 @@ class PackedStreamHostCache:
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._resident_bytes -= int(previous[1])
+                self._dec_layer_occupancy(key)
+            incoming_layer = self._infer_layer_id(key) if self._layer_slot_quotas else None
+            incoming_cap = (
+                self._layer_slot_quotas[incoming_layer][1]
+                if incoming_layer is not None and incoming_layer in self._layer_slot_quotas
+                else None
+            )
+            if previous is None and incoming_cap == 0:
+                self._reservation_skips += 1
+                return False
+            if self._layer_slot_quotas and not self._preflight_quota_admission_locked(
+                key,
+                is_replacement=previous is not None,
+                incoming_layer=incoming_layer,
+                incoming_cap=incoming_cap,
+                speculative=speculative,
+                needed_bytes=max(0, self._resident_bytes + nbytes - self._capacity_bytes),
+            ):
+                if previous is not None:
+                    self._entries[key] = previous
+                    self._resident_bytes += int(previous[1])
+                    self._inc_layer_occupancy(key)
+                self._reservation_skips += 1
+                return False
+            incoming_credit_available = previous is None
+            lru_evicted_backup: list[tuple[PackedStreamCacheKey, tuple[PackedStreamCacheValue, int]]] = []
+            # Enforce incoming layer soft_cap before touching unrelated layers for byte eviction.
+            if incoming_cap is not None and incoming_layer is not None:
+                while self._layer_occupancy.get(incoming_layer, 0) >= incoming_cap:
+                    cap_victim = self._pick_quota_aware_victim(
+                        (
+                            c
+                            for c in self._prefer_device_copies(self._entries, speculative=speculative)
+                            if self._infer_layer_id(c) == incoming_layer
+                        ),
+                        incoming_layer=incoming_layer,
+                        speculative=speculative,
+                        allow_incoming_credit=incoming_credit_available,
+                    )
+                    if cap_victim is None:
+                        for bkey, bentry in reversed(lru_evicted_backup):
+                            self._entries[bkey] = bentry
+                            self._resident_bytes += int(bentry[1])
+                            self._inc_layer_occupancy(bkey)
+                        if previous is not None:
+                            self._entries[key] = previous
+                            self._resident_bytes += int(previous[1])
+                            self._inc_layer_occupancy(key)
+                        self._reservation_skips += 1
+                        return False
+                    if incoming_credit_available and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]:
+                        incoming_credit_available = False
+                    if self._slabs and cap_victim in self._slabs:
+                        self._compact_slabs((cap_victim,))
+                    entry_backup = self._entries[cap_victim]
+                    if self._layer_slot_quotas:
+                        lru_evicted_backup.append((cap_victim, entry_backup))
+                    self._record_displacement(cap_victim, entry_backup[1])
+                    evicted_bytes = int(self._entries.pop(cap_victim)[1])
+                    self._dec_layer_occupancy(cap_victim)
+                    if self._feedback is not None:
+                        self._feedback.discard(cap_victim)
+                    self._resident_bytes -= evicted_bytes
+                    self._evictions += 1
+                    self._evicted_bytes += evicted_bytes
+                    self._record_churn_eviction(cap_victim)
+                    if self._scan_resistant:
+                        self._record_ghost(cap_victim)
             while self._resident_bytes + nbytes > self._capacity_bytes:
-                victim = next(
-                    (
-                        candidate
-                        for candidate in self._prefer_device_copies(self._entries, speculative=speculative)
-                        if self._reserved_counts.get(candidate, 0) == 0
-                        and candidate not in self._tail_protected_keys
-                    ),
-                    None,
-                )
-                if victim is None:
+                if self._layer_slot_quotas:
+                    victim = self._pick_quota_aware_victim(
+                        self._prefer_device_copies(self._entries, speculative=speculative),
+                        incoming_layer=incoming_layer,
+                        speculative=speculative,
+                        allow_incoming_credit=incoming_credit_available,
+                    )
+                    if (
+                        victim is not None
+                        and incoming_credit_available
+                        and incoming_layer is not None
+                        and incoming_layer in self._layer_slot_quotas
+                        and self._infer_layer_id(victim) == incoming_layer
+                        and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                    ):
+                        incoming_credit_available = False
+                else:
                     victim = next(
                         (
                             candidate
-                            for candidate in self._entries
+                            for candidate in self._prefer_device_copies(self._entries, speculative=speculative)
                             if self._reserved_counts.get(candidate, 0) == 0
+                            and candidate not in self._tail_protected_keys
                         ),
                         None,
                     )
+                    if victim is None:
+                        victim = next(
+                            (
+                                candidate
+                                for candidate in self._entries
+                                if self._reserved_counts.get(candidate, 0) == 0
+                            ),
+                            None,
+                        )
                 if victim is None:
+                    for bkey, bentry in reversed(lru_evicted_backup):
+                        self._entries[bkey] = bentry
+                        self._resident_bytes += int(bentry[1])
+                        self._inc_layer_occupancy(bkey)
                     if previous is not None:
                         self._entries[key] = previous
                         self._resident_bytes += int(previous[1])
+                        self._inc_layer_occupancy(key)
                     self._reservation_skips += 1
                     return False
                 if self._slabs and victim in self._slabs:
                     self._compact_slabs((victim,))
-                self._record_displacement(victim, self._entries[victim][1])
+                entry_backup = self._entries[victim]
+                if self._layer_slot_quotas:
+                    lru_evicted_backup.append((victim, entry_backup))
+                self._record_displacement(victim, entry_backup[1])
                 evicted_bytes = int(self._entries.pop(victim)[1])
+                self._dec_layer_occupancy(victim)
                 if self._feedback is not None:
                     self._feedback.discard(victim)
                 self._resident_bytes -= evicted_bytes
@@ -1416,6 +1537,7 @@ class PackedStreamHostCache:
                 if self._scan_resistant:
                     self._record_ghost(victim)
             self._entries[key] = (value, nbytes)
+            self._inc_layer_occupancy(key)
             self._track_admission(key, speculative, nbytes)
             self._resident_bytes += nbytes
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
@@ -1480,6 +1602,7 @@ class PackedStreamHostCache:
         for victim in victims:
             self._record_displacement(victim, self._entries[victim][1])
             evicted_bytes = self._entries.pop(victim)[1]
+            self._dec_layer_occupancy(victim)
             self._forget(victim)
             self._resident_bytes -= evicted_bytes
             self._evictions += 1
@@ -1498,6 +1621,8 @@ class PackedStreamHostCache:
         ):
             self._pinned_keys.add(key)
             self._pinned_bytes += nbytes
+        if previous is None:
+            self._inc_layer_occupancy(key)
         self._entries[key] = (value, nbytes)
         self._entries.move_to_end(key)
         self._touch(key, demand=not speculative)
@@ -1549,6 +1674,11 @@ class PackedStreamHostCache:
                     flight.set_exception(RuntimeError("Packed cache invalidated during row read."))
             self._loading.clear()
             self._entries.clear()
+            self._s3_small.clear()
+            self._s3_main.clear()
+            self._s3_ghost.clear()
+            self._s3_freq.clear()
+            self._layer_occupancy.clear()
             if self._slabs:
                 self._slabs.clear()
             self._unpinned.clear()
@@ -1672,9 +1802,433 @@ class PackedStreamHostCache:
                     cache_scan_rejections=int(self._scan_rejections),
                     cache_ghost_entries=len(self._ghost_history),
                 )
+            if self._eviction_policy == "s3_fifo":
+                stats.update(
+                    cache_s3_small_entries=len(self._s3_small),
+                    cache_s3_main_entries=len(self._s3_main),
+                    cache_s3_ghost_entries=len(self._s3_ghost),
+                )
+            if self._layer_slot_quotas:
+                stats["cache_layer_quotas_active"] = len(self._layer_slot_quotas)
             if self._tail_protected_keys:
                 stats["cache_tail_protected_keys"] = len(self._tail_protected_keys)
             return stats
+
+    _LAYER_KEY_RE = re.compile(r"(?:^|[._/])(?:layers|blocks|layer|block)[._/]?(\d+)(?:$|[._/])")
+
+    @classmethod
+    def _infer_layer_id(cls, key: PackedStreamCacheKey) -> int | None:
+        match = cls._LAYER_KEY_RE.search(str(key[1]))
+        if match is None:
+            return None
+        return int(match.group(1))
+
+    def _inc_layer_occupancy(self, key: PackedStreamCacheKey) -> None:
+        if not self._layer_slot_quotas:
+            return
+        lid = self._infer_layer_id(key)
+        if lid is not None:
+            self._layer_occupancy[lid] += 1
+
+    def _dec_layer_occupancy(self, key: PackedStreamCacheKey) -> None:
+        if not self._layer_slot_quotas:
+            return
+        lid = self._infer_layer_id(key)
+        if lid is None:
+            return
+        remaining = self._layer_occupancy.get(lid, 0) - 1
+        if remaining > 0:
+            self._layer_occupancy[lid] = remaining
+        else:
+            self._layer_occupancy.pop(lid, None)
+
+    def _pick_quota_aware_victim(
+        self,
+        candidates: Iterable[PackedStreamCacheKey],
+        *,
+        incoming_layer: int | None = None,
+        speculative: bool = False,
+        allow_incoming_credit: bool = True,
+    ) -> PackedStreamCacheKey | None:
+        over_cap_victim: PackedStreamCacheKey | None = None
+        normal_victim: PackedStreamCacheKey | None = None
+        same_layer_victim: PackedStreamCacheKey | None = None
+        protected_fallback: PackedStreamCacheKey | None = None
+        for candidate in candidates:
+            if self._reserved_counts.get(candidate, 0) > 0:
+                continue
+            if speculative and self._active_fields and candidate[1] in self._active_fields:
+                continue
+            lid = self._infer_layer_id(candidate)
+            at_floor = False
+            over_cap = False
+            if lid is not None and lid in self._layer_slot_quotas:
+                floor, cap = self._layer_slot_quotas[lid]
+                occ = self._layer_occupancy.get(lid, 0)
+                over_cap = occ > cap
+                at_floor = occ <= floor
+            if at_floor:
+                if (
+                    allow_incoming_credit
+                    and candidate not in self._tail_protected_keys
+                    and incoming_layer is not None
+                    and lid == incoming_layer
+                    and same_layer_victim is None
+                ):
+                    same_layer_victim = candidate
+                continue
+            if candidate in self._tail_protected_keys:
+                if protected_fallback is None:
+                    protected_fallback = candidate
+                continue
+            if over_cap and over_cap_victim is None:
+                over_cap_victim = candidate
+            if normal_victim is None:
+                normal_victim = candidate
+        if over_cap_victim is not None:
+            return over_cap_victim
+        if normal_victim is not None:
+            return normal_victim
+        if same_layer_victim is not None:
+            return same_layer_victim
+        return protected_fallback
+
+    def _s3_fifo_admit_and_evict_locked(
+        self,
+        key: PackedStreamCacheKey,
+        nbytes: int,
+        *,
+        speculative: bool = False,
+    ) -> bool:
+        previous = self._entries.get(key)
+        previous_bytes = int(previous[1]) if previous is not None else 0
+        needed = self._resident_bytes - previous_bytes + nbytes - self._capacity_bytes
+        incoming_layer = self._infer_layer_id(key) if self._layer_slot_quotas else None
+        incoming_cap = (
+            self._layer_slot_quotas[incoming_layer][1]
+            if incoming_layer is not None and incoming_layer in self._layer_slot_quotas
+            else None
+        )
+        if needed <= 0 and (previous is not None or incoming_cap is None or self._layer_occupancy.get(incoming_layer, 0) < incoming_cap):
+            return True
+
+        small_budget = max(1, int(self._capacity_bytes * 0.1))
+        small_bytes = sum(int(self._entries[k][1]) for k in self._s3_small if k in self._entries)
+
+        s3_evicted_backup: list[tuple[PackedStreamCacheKey, tuple[PackedStreamCacheValue, int], bool, int]] = []
+
+        def _evict_one(victim: PackedStreamCacheKey) -> int:
+            if self._slabs and victim in self._slabs:
+                self._compact_slabs((victim,))
+            entry = self._entries.pop(victim)
+            if self._layer_slot_quotas:
+                s3_evicted_backup.append(
+                    (victim, entry, victim in self._s3_small, int(self._s3_freq.get(victim, 0)))
+                )
+            evicted_bytes = int(entry[1])
+            self._dec_layer_occupancy(victim)
+            self._record_displacement(victim, evicted_bytes)
+            self._forget(victim)
+            self._resident_bytes -= evicted_bytes
+            self._evictions += 1
+            self._evicted_bytes += evicted_bytes
+            self._record_churn_eviction(victim)
+            if self._scan_resistant:
+                self._record_ghost(victim)
+            return evicted_bytes
+
+        def _restore_s3_evictions() -> None:
+            for bkey, bentry, was_small, old_freq in reversed(s3_evicted_backup):
+                self._entries[bkey] = bentry
+                self._resident_bytes += int(bentry[1])
+                self._inc_layer_occupancy(bkey)
+                self._s3_freq[bkey] = old_freq
+                if was_small:
+                    self._s3_small[bkey] = None
+                else:
+                    self._s3_main[bkey] = None
+
+        # Preflight quota & byte admissibility before mutating any cache or layer state.
+        if self._layer_slot_quotas and not self._preflight_quota_admission_locked(
+            key,
+            is_replacement=previous is not None,
+            incoming_layer=incoming_layer,
+            incoming_cap=incoming_cap,
+            speculative=speculative,
+            needed_bytes=max(0, needed),
+        ):
+            self._reservation_skips += 1
+            return False
+
+        # Enforce incoming layer's soft_cap even when byte capacity has headroom.
+        incoming_credit_available = previous is None
+        if previous is None and incoming_cap is not None and incoming_layer is not None:
+            if incoming_cap == 0:
+                self._reservation_skips += 1
+                return False
+            while self._layer_occupancy.get(incoming_layer, 0) >= incoming_cap:
+                cap_victim = self._pick_quota_aware_victim(
+                    (k for k in self._entries if k != key and self._infer_layer_id(k) == incoming_layer),
+                    incoming_layer=incoming_layer,
+                    speculative=speculative,
+                    allow_incoming_credit=incoming_credit_available,
+                )
+                if cap_victim is None:
+                    _restore_s3_evictions()
+                    self._reservation_skips += 1
+                    return False
+                if (
+                    incoming_credit_available
+                    and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                ):
+                    incoming_credit_available = False
+                was_in_small = cap_victim in self._s3_small
+                freed = _evict_one(cap_victim)
+                if was_in_small:
+                    small_bytes = max(0, small_bytes - freed)
+                needed -= freed
+            if needed <= 0:
+                return True
+
+        def _record_s3_ghost(victim: PackedStreamCacheKey) -> None:
+            self._s3_ghost[victim] = None
+            self._s3_ghost.move_to_end(victim)
+            while len(self._s3_ghost) > self._ghost_capacity:
+                self._s3_ghost.popitem(last=False)
+
+        def _quota_blocks(victim: PackedStreamCacheKey) -> bool:
+            if not self._layer_slot_quotas:
+                return False
+            lid = self._infer_layer_id(victim)
+            if lid is None or lid not in self._layer_slot_quotas:
+                return False
+            floor, _cap = self._layer_slot_quotas[lid]
+            if self._layer_occupancy.get(lid, 0) <= floor:
+                return not (incoming_credit_available and lid == incoming_layer)
+            return False
+
+        # First pass: if any layer exceeds its slot cap, shed it immediately.
+        if self._layer_slot_quotas and needed > 0:
+            for candidate in list(self._entries):
+                if needed <= 0:
+                    break
+                if candidate == key or self._reserved_counts.get(candidate, 0) > 0:
+                    continue
+                if speculative and self._active_fields and candidate[1] in self._active_fields:
+                    continue
+                lid = self._infer_layer_id(candidate)
+                if lid is None or lid not in self._layer_slot_quotas:
+                    continue
+                _floor, cap = self._layer_slot_quotas[lid]
+                if self._layer_occupancy.get(lid, 0) > cap:
+                    was_in_small = candidate in self._s3_small
+                    freed = _evict_one(candidate)
+                    if was_in_small:
+                        small_bytes = max(0, small_bytes - freed)
+                    needed -= freed
+
+        max_scans = max(16, (len(self._s3_small) + len(self._s3_main) + len(self._entries)) * 4 + 8)
+        scans = 0
+        while needed > 0 and scans < max_scans:
+            scans += 1
+            if self._s3_small and (small_bytes >= small_budget or not self._s3_main):
+                cand, _ = self._s3_small.popitem(last=False)
+                if cand not in self._entries:
+                    self._s3_freq.pop(cand, None)
+                    continue
+                if cand == key or self._reserved_counts.get(cand, 0) > 0 or (
+                    speculative and cand[1] in self._active_fields
+                ):
+                    self._s3_small[cand] = None
+                    continue
+                if _quota_blocks(cand):
+                    self._s3_small[cand] = None
+                    continue
+                freq = self._s3_freq.get(cand, 0)
+                if freq > 1:
+                    self._s3_freq[cand] = 0
+                    self._s3_main[cand] = None
+                    small_bytes = max(0, small_bytes - int(self._entries[cand][1]))
+                    continue
+                if (
+                    incoming_credit_available
+                    and incoming_layer is not None
+                    and incoming_layer in self._layer_slot_quotas
+                    and self._infer_layer_id(cand) == incoming_layer
+                    and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                ):
+                    incoming_credit_available = False
+                freed = _evict_one(cand)
+                small_bytes = max(0, small_bytes - freed)
+                _record_s3_ghost(cand)
+                needed -= freed
+            elif self._s3_main:
+                cand, _ = self._s3_main.popitem(last=False)
+                if cand not in self._entries:
+                    self._s3_freq.pop(cand, None)
+                    continue
+                if cand == key or self._reserved_counts.get(cand, 0) > 0 or (
+                    speculative and cand[1] in self._active_fields
+                ):
+                    self._s3_main[cand] = None
+                    continue
+                if _quota_blocks(cand):
+                    self._s3_main[cand] = None
+                    continue
+                freq = self._s3_freq.get(cand, 0)
+                if freq > 0:
+                    self._s3_freq[cand] = freq - 1
+                    self._s3_main[cand] = None
+                    continue
+                if (
+                    incoming_credit_available
+                    and incoming_layer is not None
+                    and incoming_layer in self._layer_slot_quotas
+                    and self._infer_layer_id(cand) == incoming_layer
+                    and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                ):
+                    incoming_credit_available = False
+                freed = _evict_one(cand)
+                needed -= freed
+            else:
+                victim = self._pick_quota_aware_victim(
+                    self._entries,
+                    incoming_layer=incoming_layer,
+                    speculative=speculative,
+                    allow_incoming_credit=incoming_credit_available,
+                )
+                if victim is None or victim == key:
+                    break
+                if (
+                    incoming_credit_available
+                    and incoming_layer is not None
+                    and incoming_layer in self._layer_slot_quotas
+                    and self._infer_layer_id(victim) == incoming_layer
+                    and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                ):
+                    incoming_credit_available = False
+                freed = _evict_one(victim)
+                needed -= freed
+
+        if needed > 0:
+            victim = self._pick_quota_aware_victim(
+                (k for k in self._entries if k != key),
+                incoming_layer=incoming_layer,
+                speculative=speculative,
+                allow_incoming_credit=incoming_credit_available,
+            )
+            while needed > 0 and victim is not None:
+                if (
+                    incoming_credit_available
+                    and incoming_layer is not None
+                    and incoming_layer in self._layer_slot_quotas
+                    and self._infer_layer_id(victim) == incoming_layer
+                    and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
+                ):
+                    incoming_credit_available = False
+                freed = _evict_one(victim)
+                needed -= freed
+                if needed > 0:
+                    victim = self._pick_quota_aware_victim(
+                        (k for k in self._entries if k != key),
+                        incoming_layer=incoming_layer,
+                        speculative=speculative,
+                        allow_incoming_credit=incoming_credit_available,
+                    )
+        if needed > 0:
+            _restore_s3_evictions()
+            self._reservation_skips += 1
+            return False
+        return True
+
+    def _preflight_quota_admission_locked(
+        self,
+        key: PackedStreamCacheKey,
+        *,
+        is_replacement: bool,
+        incoming_layer: int | None,
+        incoming_cap: int | None,
+        speculative: bool,
+        needed_bytes: int,
+    ) -> bool:
+        """Check whether quota floors, incoming cap, and byte budget can all be satisfied."""
+        if not is_replacement and incoming_cap is not None and incoming_cap == 0:
+            return False
+        sizes_by_layer: dict[int | None, list[int]] = {}
+        for cand, entry in self._entries.items():
+            if cand == key or self._reserved_counts.get(cand, 0) > 0:
+                continue
+            if speculative and self._active_fields and cand[1] in self._active_fields:
+                continue
+            lid = self._infer_layer_id(cand)
+            sizes_by_layer.setdefault(lid, []).append(int(entry[1]))
+        max_evict_by_layer: dict[int | None, int] = {}
+        for lid, sizes in sizes_by_layer.items():
+            if lid is None or lid not in self._layer_slot_quotas:
+                max_evict_by_layer[lid] = len(sizes)
+                continue
+            floor, _cap = self._layer_slot_quotas[lid]
+            if floor <= 0:
+                max_evict_by_layer[lid] = len(sizes)
+                continue
+            occ = self._layer_occupancy.get(lid, 0)
+            above_floor = max(0, occ - floor)
+            credit = 1 if (not is_replacement and lid == incoming_layer) else 0
+            max_evict_by_layer[lid] = min(len(sizes), above_floor + credit)
+        if not is_replacement and incoming_cap is not None and incoming_layer is not None:
+            need_cap = max(0, self._layer_occupancy.get(incoming_layer, 0) - (incoming_cap - 1))
+            if need_cap > 0 and max_evict_by_layer.get(incoming_layer, 0) < need_cap:
+                return False
+        if needed_bytes > 0:
+            evictable_bytes = 0
+            for lid, sizes in sizes_by_layer.items():
+                limit = max_evict_by_layer.get(lid, 0)
+                if limit <= 0:
+                    continue
+                if limit >= len(sizes):
+                    evictable_bytes += sum(sizes)
+                else:
+                    evictable_bytes += sum(sorted(sizes, reverse=True)[:limit])
+            if evictable_bytes < needed_bytes:
+                return False
+        return True
+
+    def _put_s3_fifo_complete(
+        self,
+        key: PackedStreamCacheKey,
+        value: PackedStreamCacheValue,
+        nbytes: int,
+        *,
+        speculative: bool = False,
+    ) -> bool:
+        if not self._s3_fifo_admit_and_evict_locked(key, nbytes, speculative=speculative):
+            return False
+        if self._slabs and key in self._entries and key in self._slabs:
+            self._compact_slabs((key,))
+        previous = self._entries.get(key)
+        previous_bytes = int(previous[1]) if previous is not None else 0
+        if previous is not None:
+            self._entries[key] = (value, nbytes)
+            self._entries.move_to_end(key)
+            self._s3_freq[key] = min(3, self._s3_freq.get(key, 0) + 1)
+            self._resident_bytes += nbytes - previous_bytes
+            self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+            return True
+
+        in_ghost = key in self._s3_ghost
+        if in_ghost:
+            del self._s3_ghost[key]
+            self._s3_main[key] = None
+        else:
+            self._s3_small[key] = None
+        self._s3_freq[key] = 0
+        self._entries[key] = (value, nbytes)
+        self._entries.move_to_end(key)
+        self._inc_layer_occupancy(key)
+        self._track_admission(key, speculative, nbytes)
+        self._resident_bytes += nbytes
+        self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+        return True
 
 
 def packed_stream_cache_key(

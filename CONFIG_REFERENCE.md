@@ -2531,6 +2531,104 @@ sparse cache coupling, respect the reuse limit and recompute the final step.
 Compare fixed-seed video and audio, compute counts, latency and peak memory
 against caching disabled. Both modes can change the output.
 
+### `diffusion_cache_forecast_order`
+
+- **Type:** int (`1`, `2`, or `3`)
+- **Default:** `1`
+
+Optional Lagrange extrapolation order for `AdaptivePredictionCache`. Values above `1` require `diffusion_cache_linear_forecast=true` and a positive `diffusion_cache_threshold`. Strictly monotonic solver times are required; non-monotonic grids or non-finite extrapolations fall back to full evaluation ([`diffusion_cache.py`](mirai/core/inference/diffusion_cache.py)).
+
+### `resident_first_enabled`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables deterministic, inference-only substitution of evicted low-weight routed expert slots with already-resident experts using `ResidentFirstRouterPolicy` ([`cache_aware_router.py`](mirai/core/moe/adaptation/cache_aware_router.py)). Disabled by default and never applied during training. Exposed as a standalone policy API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `resident_first_max_dropped_mass`
+
+- **Type:** float in `[0.0, 1.0]`
+- **Default:** `0.0`
+
+Per-token ceiling on routed probability mass that `ResidentFirstRouterPolicy` may redirect from evicted experts to resident candidates. A value of `0.0` leaves routes unchanged.
+
+### `resident_first_min_score_ratio`
+
+- **Type:** float in `[0.0, 1.0]`
+- **Default:** `0.0`
+
+Minimum ratio of a resident candidate's router score to the evicted expert's score required before `ResidentFirstRouterPolicy` permits substitution.
+
+### `picard_k2_enabled`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables fixed-point K=2 Picard step-batching for compatible single-step ODE/flow solvers ([`picard.py`](mirai/core/inference/policies/picard.py)). Mutually exclusive with `diffusion_cache_threshold > 0`, `multi_seed_layer_reuse`, and `hybrid_relay_enabled`. Exposed as a standalone policy API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `picard_k2_tol`
+
+- **Type:** positive float
+- **Default:** `0.001`
+
+Absolute `L_inf` convergence tolerance for K=2 Picard step-batching before falling back to sequential evaluation.
+
+### `picard_k2_max_iters`
+
+- **Type:** positive integer
+- **Default:** `8`
+
+Maximum Picard iterations per batched step pair before falling back to sequential evaluation.
+
+### `multi_seed_layer_reuse`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables unioned expert-layer execution planning across multiple inference seeds sharing layer topology ([`multi_seed_reuse.py`](mirai/core/inference/policies/multi_seed_reuse.py)). Mutually exclusive with other inference acceleration policies. Exposed as a standalone policy API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `hybrid_relay_enabled`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables sigma-switched draft-to-target provider handoff with compatibility fingerprint validation ([`hybrid_relay.py`](mirai/core/inference/policies/hybrid_relay.py)). Requires a non-empty `hybrid_relay_draft_provider` and is mutually exclusive with other inference acceleration policies. Exposed as a standalone policy API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `hybrid_relay_sigma_switch`
+
+- **Type:** float strictly in `(0.0, 1.0)`
+- **Default:** `0.5`
+
+Noise-level threshold at which `HybridRelayPolicy` switches execution from the draft provider to the target provider.
+
+### `hybrid_relay_draft_provider`
+
+- **Type:** str
+- **Default:** `""`
+
+Draft provider identifier used when `hybrid_relay_enabled=true`. Must be non-empty when hybrid relay is enabled.
+
+### `lookahead_residual_mlp`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables the opt-in residual MLP corrector for cross-layer expert lookahead ([`expert_lookahead.py`](mirai/core/models/magi2_preview/expert_lookahead.py)). Automatically suppressed whenever active expert ratio exceeds `lookahead_residual_max_active_ratio`. Exposed as a standalone API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `lookahead_residual_max_active_ratio`
+
+- **Type:** float in `(0.0, 1.0]`
+- **Default:** `0.35`
+
+Maximum fraction of active experts in a batch for which speculative residual lookahead is permitted. Dense batches exceeding this ratio skip lookahead to avoid amplifying storage traffic.
+
+### `lookahead_residual_refresh_interval`
+
+- **Type:** positive integer
+- **Default:** `8`
+
+Step interval between eviction-scoring refreshes for the residual lookahead corrector.
+
 ### `diffusion_cache_max_reuse`
 
 - **Type:** positive integer
@@ -7910,7 +8008,12 @@ Opt-in batched H2D submission via CUDA `cuMemcpyBatchAsync` when available on th
 
 - **Type:** str
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`, `hot_scales`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`, `hot_scales`, `s3_fifo`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+`s3_fifo` partitions the host cache into small and main FIFO queues with a
+bounded ghost queue to resist one-hit scans without global LRU lock contention.
+Offline Belady OPT comparison and per-layer miss-curve optimization live in
+[`eviction_simulator.py`](mirai/core/models/compressed_weights/packed/eviction_simulator.py).
 
 `hot_scales` protects frequently used MAGI-2 Preview quantization metadata
 against scans of larger weight tensors. It requires separately stored scale
@@ -7937,6 +8040,55 @@ demand reads. `cache_joined_rows` counts rows served through another
 request's in-flight result, including rows too large for cache admission.
 Read errors propagate to waiting consumers. Invalidating the cache rejects
 outstanding results from the previous generation.
+
+### `bitplane_routed_cuda`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables the opt-in CUDA routed bit-plane prefix linear path ([`bitplane_gemm_triton.py`](mirai/core/models/compressed_weights/execution/bitplane_gemm_triton.py)). `false` preserves the existing CPU/reference dispatch. Exposed as a standalone API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `bitplane_lut_dtype`
+
+- **Type:** str (`"fp32"`, `"fp16"`, or `"bf16"`)
+- **Default:** `"fp32"`
+
+Lookup-table precision used for bit-plane prefix decoding and separated quantization-error diagnostics ([`bitplane_cuda_triton.py`](mirai/core/models/compressed_weights/execution/bitplane_cuda_triton.py)). Non-default values raise `NotImplementedError` if enabled in `InferenceSession`.
+
+### `require_disk_streaming_budget`
+
+- **Type:** bool
+- **Default:** `false`
+
+Requires an explicit disk-streaming memory budget during streaming mixed-precision calibration and execution validation ([`precision.py`](mirai/core/moe/calibration/precision.py)). Exposed as a standalone API (raises `NotImplementedError` if enabled in `InferenceSession`).
+
+### `packed_stream_per_layer_slot_quotas_path`
+
+- **Type:** str
+- **Default:** `""`
+
+Optional path to a JSON manifest specifying per-layer `(floor, cap)` slot quotas for the host packed-stream cache ([`eviction_simulator.py`](mirai/core/models/compressed_weights/packed/eviction_simulator.py)). An empty string leaves slot allocation unconstrained across layers. Exposed as a standalone API (raises `NotImplementedError` if set in `InferenceSession`).
+
+### `packed_stream_readv_slot_bank`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables opt-in scatter-gather reads (`io_uring READV` / `preadv` fallback) directly into a preallocated pinned host slot bank ([`packed_stream_io.py`](mirai/core/models/compressed_weights/packed/packed_stream_io.py)).
+
+### `packed_stream_native_victim_select`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enables the optional C ring-index victim selector in `packed_io_uring.c` for low-overhead eviction decisions without Python allocations.
+
+### `packed_stream_caller_worker`
+
+- **Type:** bool
+- **Default:** `false`
+
+Allows the caller thread to participate as worker `#0` during scatter-gather slot bank submissions when supported by the backend.
 
 ### `packed_stream_lossless_pages`
 

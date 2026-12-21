@@ -240,3 +240,20 @@ def load_predictor(path: str | Path, *, lineage: dict[str, Any], device: torch.d
             or not bool(torch.isfinite(weight).all()) or not bool(torch.isfinite(bias).all())):
         raise ValueError("Cross-step predictor tensors are invalid.")
     return weight.to(device=device, dtype=torch.float32), bias.to(device=device, dtype=torch.float32)
+
+
+def should_suppress_dense_lookahead(
+    active_expert_ids: torch.Tensor,
+    num_experts: int,
+    *,
+    max_active_expert_ratio: float = 0.35,
+) -> bool:
+    """Return True when active-expert density exceeds the sparse lookahead budget."""
+    if num_experts < 1:
+        raise ValueError("num_experts must be a positive integer.")
+    if not 0.0 < float(max_active_expert_ratio) <= 1.0:
+        raise ValueError("max_active_expert_ratio must be in (0, 1].")
+    if active_expert_ids.numel() == 0:
+        return False
+    unique_active = int(torch.unique(active_expert_ids).numel())
+    return (unique_active / float(num_experts)) > float(max_active_expert_ratio)

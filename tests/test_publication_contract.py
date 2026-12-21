@@ -288,6 +288,7 @@ class PublicationContractTests(unittest.TestCase):
                 "calibrate_routing_agreement.py",
                 "calibrate_routing_batches.py",
                 "calibrate_spec_prefetch.py",
+                "calibrate_streaming_precision.py",
                 "calibrate_west.py",
                 "capture_spec_prefetch.py",
                 "check_comfyui_lora_load.py",
@@ -319,6 +320,7 @@ class PublicationContractTests(unittest.TestCase):
                 "repair_router_kd.py",
                 "router_health_report.py",
                 "router_quantization_agreement.py",
+                "simulate_cache_policy.py",
                 "upcycle_experts.py",
             },
         )

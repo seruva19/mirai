@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 _FORMAT_BITS = {
@@ -634,9 +634,99 @@ def load_precision_plan(
     raise ValueError(f"Unsupported expert precision plan version {version}.")
 
 
+_STREAMING_ALLOWED_FORMATS = ("nvfp4", "gguf_iq3", "gguf_iq2")
+
+
+class StreamingPrecisionCalibrator:
+    """Layer-by-layer precision evidence collector with bounded single-layer RAM."""
+
+    def __init__(
+        self,
+        *,
+        formats: Sequence[str] = _STREAMING_ALLOWED_FORMATS,
+        dataset_snapshot_id: str = "",
+        model_snapshot_id: str = "",
+        config_snapshot_id: str = "",
+        source_weight_fingerprint: str = "",
+    ) -> None:
+        normalized = tuple(str(fmt).strip().lower() for fmt in formats)
+        if not normalized:
+            raise ValueError("StreamingPrecisionCalibrator requires at least one format.")
+        unknown = [fmt for fmt in normalized if fmt not in _STREAMING_ALLOWED_FORMATS]
+        if unknown:
+            raise ValueError(
+                f"Unsupported streaming precision format(s): {unknown}. "
+                f"Expected subset of {_STREAMING_ALLOWED_FORMATS}."
+            )
+        self.formats = normalized
+        self.dataset_snapshot_id = str(dataset_snapshot_id)
+        self.model_snapshot_id = str(model_snapshot_id)
+        self.config_snapshot_id = str(config_snapshot_id)
+        self.source_weight_fingerprint = str(source_weight_fingerprint)
+        self._records: list[TensorPrecisionEvidence] = []
+        self._layers_seen: int = 0
+
+    @property
+    def layers_seen(self) -> int:
+        return self._layers_seen
+
+    def add_layer_evidence(
+        self,
+        evidence_rows: Sequence[TensorPrecisionEvidence],
+    ) -> int:
+        """Validate and append one layer's evidence without retaining source tensors."""
+        if not evidence_rows:
+            raise ValueError("Layer evidence must be non-empty.")
+        count = 0
+        for row in evidence_rows:
+            if not isinstance(row, TensorPrecisionEvidence):
+                raise ValueError("StreamingPrecisionCalibrator expects TensorPrecisionEvidence rows.")
+            row.validate(self.formats)
+            self._records.append(row)
+            count += 1
+        self._layers_seen += 1
+        return count
+
+    def calibrate_shards(
+        self,
+        shard_paths: Sequence[str | Path],
+        layer_evaluator: Any,
+    ) -> list[TensorPrecisionEvidence]:
+        """Iterate shards sequentially, dropping each shard's state before the next."""
+        if not shard_paths:
+            raise ValueError("StreamingPrecisionCalibrator requires at least one shard.")
+        for raw_path in shard_paths:
+            path = Path(raw_path)
+            rows = layer_evaluator(path, self.formats)
+            self.add_layer_evidence(rows)
+            del rows
+        return list(self._records)
+
+    def build_plan(self, *, budget_bytes: int) -> TensorPrecisionPlan:
+        """Allocate and validate a versioned TensorPrecisionPlan within budget_bytes."""
+        if not self._records:
+            raise ValueError("No layer evidence has been collected.")
+        if type(budget_bytes) is not int or budget_bytes <= 0:
+            raise ValueError("budget_bytes must be a positive integer.")
+        return allocate_tensor_precision(
+            self._records,
+            budget_bytes=budget_bytes,
+            allowed_formats=self.formats,
+            dataset_snapshot_id=self.dataset_snapshot_id,
+            model_snapshot_id=self.model_snapshot_id,
+            config_snapshot_id=self.config_snapshot_id,
+            source_weight_fingerprint=self.source_weight_fingerprint,
+        )
+
+    def save_plan(self, path: str | Path, *, budget_bytes: int) -> Path:
+        plan = self.build_plan(budget_bytes=budget_bytes)
+        return plan.save(path)
+
+
 __all__ = [
     "ExpertPrecisionEvidence",
     "ExpertPrecisionPlan",
+    "StreamingPrecisionCalibrator",
     "TensorPrecisionAssignment",
     "TensorPrecisionEvidence",
     "TensorPrecisionPlan",

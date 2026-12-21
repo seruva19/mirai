@@ -809,6 +809,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "bitplane_routed_cuda",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/bitplane_gemm_triton.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "routed_prefix_linear_cuda"
+      ],
+      "config_keys": [
+        "memory.bitplane_routed_cuda",
+        "memory.bitplane_lut_dtype"
+      ],
+      "disabled_config": {
+        "memory.bitplane_routed_cuda": false,
+        "memory.bitplane_lut_dtype": "fp32"
+      },
+      "contract_paths": [
+        "tests/test_bitplane_cuda_routed.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Routed CUDA bit-plane prefix execution",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "block_residency_planning",
       "kind": "residency",
       "owner": "mirai/core/training/residency/block_swap.py",
@@ -1749,6 +1785,39 @@
       "readme_claim": "Diffusion-aware decoupled routing",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2604.12163",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "diffusion_cache_higher_order_forecast",
+      "kind": "inference",
+      "owner": "mirai/core/inference/diffusion_cache.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "AdaptivePredictionCache"
+      ],
+      "config_keys": [
+        "inference.diffusion_cache_forecast_order"
+      ],
+      "disabled_config": {
+        "inference.diffusion_cache_forecast_order": 1
+      },
+      "contract_paths": [
+        "tests/test_inference_policies_taylor_picard.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Higher-order diffusion prediction forecasting",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -3994,6 +4063,43 @@
       "readme_claim": "Triton HVA anchor assignment",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2607.03012",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "hybrid_relay_inference",
+      "kind": "inference",
+      "owner": "mirai/core/inference/policies/hybrid_relay.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "HybridRelayPolicy"
+      ],
+      "config_keys": [
+        "inference.hybrid_relay_enabled",
+        "inference.hybrid_relay_sigma_switch",
+        "inference.hybrid_relay_draft_provider"
+      ],
+      "disabled_config": {
+        "inference.hybrid_relay_enabled": false,
+        "inference.hybrid_relay_sigma_switch": 0.5,
+        "inference.hybrid_relay_draft_provider": ""
+      },
+      "contract_paths": [
+        "tests/test_inference_policies_multiseed_relay.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Hybrid draft-to-target relay inference",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -6364,6 +6470,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "multi_seed_layer_reuse",
+      "kind": "inference",
+      "owner": "mirai/core/inference/policies/multi_seed_reuse.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "MultiSeedLayerReusePolicy"
+      ],
+      "config_keys": [
+        "inference.multi_seed_layer_reuse"
+      ],
+      "disabled_config": {
+        "inference.multi_seed_layer_reuse": false
+      },
+      "contract_paths": [
+        "tests/test_inference_policies_multiseed_relay.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Multi-seed layer-reuse inference policy",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "mxfp4_sequence_v_triton_fused",
       "kind": "inference",
       "owner": "mirai/core/models/lowbit_dit_attention.py",
@@ -7329,6 +7468,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "picard_k2_step_batching",
+      "kind": "inference",
+      "owner": "mirai/core/inference/policies/picard.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "PicardBatchPolicy"
+      ],
+      "config_keys": [
+        "inference.picard_k2_enabled",
+        "inference.picard_k2_tol",
+        "inference.picard_k2_max_iters"
+      ],
+      "disabled_config": {
+        "inference.picard_k2_enabled": false,
+        "inference.picard_k2_tol": 0.001,
+        "inference.picard_k2_max_iters": 8
+      },
+      "contract_paths": [
+        "tests/test_inference_policies_taylor_picard.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Picard step-batching inference policy",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "post_compression_router_kd_repair",
       "kind": "artifact_transform",
       "owner": "mirai/core/moe/calibration/router_repair.py",
@@ -7633,6 +7809,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "readv_pinned_slot_bank",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PinnedSlotBank"
+      ],
+      "config_keys": [
+        "memory.packed_stream_readv_slot_bank",
+        "memory.packed_stream_native_victim_select",
+        "memory.packed_stream_caller_worker"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_readv_slot_bank": false,
+        "memory.packed_stream_native_victim_select": false,
+        "memory.packed_stream_caller_worker": false
+      },
+      "contract_paths": [
+        "tests/test_readv_slot_bank.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Scatter-gather pinned host slot bank",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "rectified_flow_timestep_sampling",
       "kind": "generic",
       "owner": "mirai/core/training/objectives/sampling.py",
@@ -7737,6 +7950,44 @@
       "readme_claim": "Per-expert relay recomputation",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2610.07333",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "resident_first_routing",
+      "kind": "routing_topology",
+      "owner": "mirai/core/moe/adaptation/cache_aware_router.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "ResidentFirstRouterPolicy"
+      ],
+      "config_keys": [
+        "inference.resident_first_enabled",
+        "inference.resident_first_max_dropped_mass",
+        "inference.resident_first_min_score_ratio"
+      ],
+      "disabled_config": {
+        "inference.resident_first_enabled": false,
+        "inference.resident_first_max_dropped_mass": 0.0,
+        "inference.resident_first_min_score_ratio": 0.0
+      },
+      "contract_paths": [
+        "tests/test_resident_first_routing.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Deterministic resident-first inference routing",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -8402,6 +8653,41 @@
       "optimized": false,
       "reference_path": "",
       "readme_claim": "Routing quantization agreement reports",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "s3_fifo_eviction_and_layer_quotas",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/eviction_simulator.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "simulate_s3_fifo",
+        "optimize_per_layer_slots"
+      ],
+      "config_keys": [
+        "memory.packed_stream_per_layer_slot_quotas_path"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_per_layer_slot_quotas_path": ""
+      },
+      "contract_paths": [
+        "tests/test_s3_fifo_and_belady_opt.py",
+        "tests/test_per_layer_slot_quotas.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "S3-FIFO eviction and per-layer slot quotas",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -9426,6 +9712,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sparse_residual_expert_lookahead",
+      "kind": "residency",
+      "owner": "mirai/core/models/magi2_preview/expert_lookahead.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ResidualExpertLookaheadCorrector"
+      ],
+      "config_keys": [
+        "inference.lookahead_residual_mlp",
+        "inference.lookahead_residual_max_active_ratio",
+        "inference.lookahead_residual_refresh_interval"
+      ],
+      "disabled_config": {
+        "inference.lookahead_residual_mlp": false,
+        "inference.lookahead_residual_max_active_ratio": 0.35,
+        "inference.lookahead_residual_refresh_interval": 8
+      },
+      "contract_paths": [
+        "tests/test_residual_lookahead.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Sparse-only residual expert lookahead",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "spatiotemporal_routing_consistency",
       "kind": "routing_objective",
       "owner": "mirai/core/moe/adaptation/spatiotemporal.py",
@@ -9612,6 +9935,40 @@
       "optimized": true,
       "reference_path": "mirai/core/training/residency/tensor_residency.py",
       "readme_claim": "Direct shard disk residency",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "streaming_mixed_precision_calibration",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/calibration/precision.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "StreamingPrecisionCalibrator"
+      ],
+      "config_keys": [
+        "memory.require_disk_streaming_budget"
+      ],
+      "disabled_config": {
+        "memory.require_disk_streaming_budget": false
+      },
+      "contract_paths": [
+        "tests/test_streaming_mixed_precision.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Streaming mixed-precision expert calibration",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""

@@ -125,6 +125,168 @@ def require_same_generation(before: CacheAvailability, after: CacheAvailability)
 
 
 @dataclass(frozen=True)
+class ResidentFirstRouterPolicy:
+    """Deterministic inference-only resident-first route substitution without wall-clock timing."""
+
+    max_dropped_mass: float
+    min_score_ratio: float = 0.0
+    eps: float = 1e-8
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(v) not in (int, float) for v in (self.max_dropped_mass, self.min_score_ratio, self.eps))
+            or not math.isfinite(float(self.max_dropped_mass))
+            or not 0.0 <= float(self.max_dropped_mass) <= 1.0
+            or not math.isfinite(float(self.min_score_ratio))
+            or not 0.0 <= float(self.min_score_ratio) <= 1.0
+            or not math.isfinite(float(self.eps))
+            or float(self.eps) <= 0.0
+        ):
+            raise ValueError(
+                "ResidentFirstRouterPolicy requires finite max_dropped_mass and min_score_ratio in [0, 1]."
+            )
+
+    def substitute(
+        self,
+        scores: torch.Tensor,
+        native_indices: torch.Tensor,
+        native_weights: torch.Tensor,
+        availability: CacheAvailability,
+        *,
+        after_availability: CacheAvailability | None = None,
+    ) -> tuple[CacheAwareRoutes, dict[str, float]]:
+        """Replace evicted low-weight native slots with resident candidates within strict bounds."""
+        if not torch.is_inference_mode_enabled():
+            raise RuntimeError("ResidentFirstRouterPolicy is inference-only and requires inference_mode.")
+        if after_availability is not None:
+            require_same_generation(availability, after_availability)
+        if scores.ndim != 2 or native_indices.ndim != 2 or native_weights.shape != native_indices.shape:
+            raise ValueError("Resident-first routing expects [tokens, experts] scores and [tokens, top_k] routes.")
+        if scores.shape[0] != native_indices.shape[0]:
+            raise ValueError("Scores and native routes must have matching token counts.")
+        if native_indices.dtype not in {torch.int32, torch.int64}:
+            raise ValueError("Native route indices must be integer tensors.")
+        residency = availability.logical_residency()
+        tokens, num_experts = scores.shape
+        if len(residency) != num_experts:
+            raise ValueError("CacheAvailability layout expert count does not match router score width.")
+        top_k = native_indices.shape[1]
+        if (
+            tokens == 0
+            or top_k == 0
+            or float(self.max_dropped_mass) == 0.0
+            or not any(residency)
+            or not bool(torch.isfinite(scores).all())
+            or not bool(torch.isfinite(native_weights).all())
+        ):
+            metrics = {
+                "evicted_extents_saved": 0.0,
+                "dropped_mass_p95": 0.0,
+                "route_kl_div": 0.0,
+                "jaccard_overlap": 1.0,
+            }
+            return CacheAwareRoutes(native_indices.clone(), native_weights.clone()), metrics
+
+        resident_mask = torch.tensor(residency, dtype=torch.bool, device="cpu")
+        scores_cpu = scores.detach().cpu().tolist()
+        idx_cpu = native_indices.detach().long().cpu().tolist()
+        w_cpu = native_weights.detach().cpu().tolist()
+
+        out_indices = [list(row) for row in idx_cpu]
+        out_weights = [list(row) for row in w_cpu]
+        evicted_saved = 0
+        dropped_masses: list[float] = []
+        jaccards: list[float] = []
+        kls: list[float] = []
+        eps = float(self.eps)
+
+        for t in range(tokens):
+            native_row = idx_cpu[t]
+            w_row = w_cpu[t]
+            s_row = scores_cpu[t]
+            total_mass = sum(max(0.0, float(v)) for v in w_row)
+            if total_mass <= 0.0 or not math.isfinite(total_mass):
+                dropped_masses.append(0.0)
+                jaccards.append(1.0)
+                kls.append(0.0)
+                continue
+            selected = set(native_row)
+            evicted_slots = [
+                slot for slot, e in enumerate(native_row) if not bool(resident_mask[e])
+            ]
+            # Process lowest native weight first; break ties by descending expert index.
+            evicted_slots.sort(key=lambda slot: (float(w_row[slot]), -int(native_row[slot])))
+            dropped_mass = 0.0
+            for slot in evicted_slots:
+                j = int(native_row[slot])
+                slot_mass = max(0.0, float(w_row[slot])) / total_mass
+                if dropped_mass + slot_mass > float(self.max_dropped_mass):
+                    continue
+                evicted_score = float(s_row[j])
+                floor = float(self.min_score_ratio) * evicted_score
+                best_e: int | None = None
+                best_score = -math.inf
+                for e in range(num_experts):
+                    if not bool(resident_mask[e]) or e in selected:
+                        continue
+                    cand_score = float(s_row[e])
+                    if not math.isfinite(cand_score) or cand_score < floor:
+                        continue
+                    # Deterministic lowest-index tie-break.
+                    if cand_score > best_score:
+                        best_score = cand_score
+                        best_e = e
+                if best_e is None:
+                    continue
+                selected.remove(j)
+                selected.add(best_e)
+                out_indices[t][slot] = best_e
+                dropped_mass += slot_mass
+                evicted_saved += 1
+            row_sum = sum(out_weights[t])
+            if row_sum != 0.0 and math.isfinite(row_sum):
+                scale = sum(w_row) / row_sum
+                out_weights[t] = [v * scale for v in out_weights[t]]
+            else:
+                out_indices[t] = list(native_row)
+                out_weights[t] = list(w_row)
+                dropped_mass = 0.0
+            dropped_masses.append(dropped_mass)
+            nat_set = set(native_row)
+            mod_set = set(out_indices[t])
+            union = len(nat_set | mod_set)
+            jaccards.append(len(nat_set & mod_set) / union if union else 1.0)
+            # Smoothed finite KL divergence over the union support.
+            support = sorted(nat_set | mod_set)
+            p_raw = {e: 0.0 for e in support}
+            q_raw = {e: 0.0 for e in support}
+            for e, w in zip(native_row, w_row, strict=True):
+                p_raw[e] += max(0.0, float(w))
+            for e, w in zip(out_indices[t], out_weights[t], strict=True):
+                q_raw[e] += max(0.0, float(w))
+            p_tot = sum(p_raw[e] + eps for e in support)
+            q_tot = sum(q_raw[e] + eps for e in support)
+            kl = 0.0
+            for e in support:
+                p = (p_raw[e] + eps) / p_tot
+                q = (q_raw[e] + eps) / q_tot
+                kl += p * math.log(p / q)
+            kls.append(max(0.0, kl))
+
+        dropped_sorted = sorted(dropped_masses)
+        p95_idx = min(len(dropped_sorted) - 1, int(math.ceil(0.95 * len(dropped_sorted))) - 1)
+        metrics = {
+            "evicted_extents_saved": float(evicted_saved),
+            "dropped_mass_p95": float(dropped_sorted[p95_idx]),
+            "route_kl_div": float(sum(kls) / len(kls)),
+            "jaccard_overlap": float(sum(jaccards) / len(jaccards)),
+        }
+        res_indices = torch.tensor(out_indices, dtype=native_indices.dtype, device=native_indices.device)
+        res_weights = torch.tensor(out_weights, dtype=native_weights.dtype, device=native_weights.device)
+        return CacheAwareRoutes(res_indices, res_weights), metrics
+
+
+@dataclass(frozen=True)
 class CacheAwareRoutes:
     indices: torch.Tensor
     weights: torch.Tensor
