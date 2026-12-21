@@ -77,9 +77,15 @@ def finalize_training_artifacts(
     final_path = checkpoint_root / "last.pt"
     adapter_path = output_root / "adapter.pt"
     mixed_roles = bool(getattr(config.adapter, "selected_expert_mixed_roles", False))
-    adapter_safetensors_path = None if mixed_roles else output_root / "adapter.safetensors"
+    ladder_side_enabled = bool(getattr(config.adapter, "ladder_side_enabled", False))
+    skip_portable_safetensors = mixed_roles or ladder_side_enabled
+    adapter_safetensors_path = (
+        None if skip_portable_safetensors else output_root / "adapter.safetensors"
+    )
     adapter_ema_safetensors_path = (
-        output_root / "adapter_ema.safetensors" if config.training.ema_enabled and not mixed_roles else None
+        output_root / "adapter_ema.safetensors"
+        if config.training.ema_enabled and not skip_portable_safetensors
+        else None
     )
     adapter_type = str(config.adapter.type).strip().lower()
     adapter_lycoris_path = ""

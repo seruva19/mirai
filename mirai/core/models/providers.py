@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import importlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 
 from mirai.core.registry import Registry
 from mirai.core.moe.runtime.specs import ExpertMLPExecutionSpec
@@ -28,6 +29,20 @@ if TYPE_CHECKING:
     from mirai.core.moe.calibration.whitening import ExpertWhiteningCalibrationTarget
     from mirai.core.moe.calibration.imatrix import ExpertImportanceCalibrationTarget
     from mirai.core.moe.monitoring.agreement import RoutingSelectionTarget
+
+
+@dataclass(frozen=True)
+class FlowConvention:
+    """Velocity and timestep coordinate convention for a model family.
+
+    Velocity is defined strictly as ``dx_t / dt`` in this family's own
+    coordinate convention.
+    """
+
+    t_convention: Literal["noise_at_1", "noise_at_0"]
+    v_sign: Literal[1, -1]
+    flow_shift: float
+    timestep_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -161,6 +176,7 @@ class ModelFamilyProvider:
     domain_expert_specialization: bool = False
     esft_expert_selection: bool = False
     perft_e_adapter: bool = False
+    ladder_side_tuning: bool = False
     expert_pruning_calibration: bool = False
     diet_calibration_dense_source: bool = False
     prototype_calibration_dense_source: bool = False
@@ -691,6 +707,42 @@ class ModelFamilyProvider:
         _ = pipeline
         return {}
 
+    def supports_ladder_side_tuning(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        _ = cfg
+        return bool(self.ladder_side_tuning)
+
+    def adapter_disable_is_exact(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        _ = cfg
+        return False
+
+    def supports_feature_tap(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        _ = cfg
+        return False
+
+    def flow_convention(self) -> FlowConvention | None:
+        return None
+
+    def vae_signature(self) -> Any | None:
+        return None
+
+    def supports_paired_batches(
+        self, cfg: "TrainingConfig | None" = None
+    ) -> bool:
+        _ = cfg
+        return False
+
+    def video_modality_slice(
+        self, tensor_or_meta: Any = None
+    ) -> slice | tuple[slice, ...] | None:
+        _ = tensor_or_meta
+        return None
+
     def allows_asset_free_cache_encoding(self, cfg: "TrainingConfig | None" = None) -> bool:
         _ = cfg
         return bool(self.asset_free_cache_encoding)
@@ -807,3 +859,45 @@ def build_native_cache_encoder(config: NativeCacheEncoderConfig) -> Any | None:
     if provider is None:
         return None
     return provider.build_native_cache_encoder(config)
+
+
+@contextmanager
+def adapter_toggle(
+    pipeline: Any, cfg: "TrainingConfig | None" = None
+) -> Iterator[None]:
+    """Context manager to temporarily disable an adapter when exactness is guaranteed."""
+    provider = getattr(pipeline, "provider", None)
+    if provider is None or not callable(
+        getattr(provider, "adapter_disable_is_exact", None)
+    ):
+        raise ValueError(
+            "adapter_toggle requires a pipeline with a provider implementing adapter_disable_is_exact()."
+        )
+    if not bool(provider.adapter_disable_is_exact(cfg)):
+        raise ValueError(
+            "adapter_toggle refused: disabling the active adapter is not exact for this configuration."
+        )
+    if cfg is not None and bool(
+        getattr(getattr(cfg, "adapter", None), "ladder_side_enabled", False)
+    ):
+        raise ValueError(
+            "adapter_toggle refused: Ladder Side-Tuning is not supported for exact adapter toggle."
+        )
+    transformer = getattr(pipeline, "transformer", None)
+    block = getattr(transformer, "block", None) if transformer is not None else None
+    if block is not None and getattr(block, "_mirai_ladder_side", None) is not None:
+        raise ValueError(
+            "adapter_toggle refused: pipeline has an attached Ladder Side-Tuning branch."
+        )
+    get_scale = getattr(pipeline, "get_lora_scale", None)
+    set_scale = getattr(pipeline, "set_lora_scale", None)
+    if not callable(get_scale) or not callable(set_scale):
+        raise ValueError(
+            "adapter_toggle requires pipeline.get_lora_scale() and pipeline.set_lora_scale()."
+        )
+    prev_scale = float(get_scale())
+    try:
+        set_scale(0.0)
+        yield
+    finally:
+        set_scale(prev_scale)

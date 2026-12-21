@@ -1222,11 +1222,19 @@
     },
     {
       "path": "mirai/core/models/compressed_weights/packed/packed_pages.py",
-      "checks": ["compressed_weights", "residency", "static"]
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
     },
     {
       "path": "mirai/core/models/compressed_weights/packed/packed_trace.py",
-      "checks": ["compressed_weights", "residency", "static"]
+      "checks": [
+        "compressed_weights",
+        "residency",
+        "static"
+      ]
     },
     {
       "path": "mirai/core/models/compressed_weights/packed/packed_stream.py",
@@ -1290,7 +1298,11 @@
     },
     {
       "path": "mirai/core/training/optim/async_adamw.py",
-      "checks": ["static", "training_optim", "training_lifecycle"]
+      "checks": [
+        "static",
+        "training_optim",
+        "training_lifecycle"
+      ]
     },
     {
       "path": "mirai/core/training/optim/optimizer.py",
@@ -2266,7 +2278,9 @@
         "tests/test_magi2_packed_reuse.py",
         "tests/test_tape_sac_moe_act_and_loss_spike.py",
         "tests/test_maskdit_token_masking.py",
-        "tests/test_stratified_adaptive_timestep_curriculum.py"
+        "tests/test_stratified_adaptive_timestep_curriculum.py",
+        "scripts/dump_offline_cache.py",
+        "scripts/dump_velocity_diff.py"
       ],
       "commands": [
         "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
@@ -2289,7 +2303,8 @@
         "python -m pytest tests/test_logging_callbacks_contract.py -q",
         "python -m pytest tests/test_cache_registration_lineage.py -q",
         "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_magi2_packed_reuse.py tests/test_tape_sac_moe_act_and_loss_spike.py -q",
-        "python -m pytest tests/test_vidu_s3_qlora.py tests/test_vidu_s3_qlora_module.py tests/test_vidu_s3_w4a8_backward.py -q"
+        "python -m pytest tests/test_vidu_s3_qlora.py tests/test_vidu_s3_qlora_module.py tests/test_vidu_s3_w4a8_backward.py -q",
+        "python -m pytest tests/test_ladder_side_tuning.py tests/test_offline_teacher_cache.py tests/test_dpo_offline_objective.py tests/test_offline_distill_and_videorepa.py tests/test_velocity_diff_artifact.py tests/test_velocity_diff_consumer.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",

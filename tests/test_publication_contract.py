@@ -238,6 +238,8 @@ class PublicationContractTests(unittest.TestCase):
             {
                 "cache.py",
                 "download.py",
+                "dump_offline_cache.py",
+                "dump_velocity_diff.py",
                 "eval.py",
                 "export_adapter.py",
                 "infer.py",

@@ -592,6 +592,18 @@ class TrainingSection:
     max_steps: int = 100
     loss_function: str = "mse"
     objective: str = "flow_matching"
+    offline_cache_path: str = ""
+    dpo_beta: float = 100.0
+    videorepa_weight: float = 0.0
+    videorepa_layer_index: int = -1
+    videorepa_projector_dim: int = 0
+    velocity_diff_manifest: str = ""
+    velocity_diff_ref_mode: str = "precompute"
+    velocity_diff_ref_cache_path: str = ""
+    velocity_diff_alpha: float = 1.0
+    velocity_diff_alpha_schedule: str = "constant"
+    velocity_diff_delta_clip_norm: float = 0.0
+    velocity_diff_modality_mask: str = "all"
     contrastive_flow_weight: float = 0.0
     latent_wavelet_loss_weight: float = 0.0
     loss_weighting: str = "uniform"
@@ -760,6 +772,11 @@ class AdapterConfig:
     perft_e_experts: int = 0
     perft_e_top_k: int = 1
     perft_e_rank: int = 16
+    ladder_side_enabled: bool = False
+    ladder_side_mode: str = "standalone"
+    ladder_side_dim: int = 256
+    ladder_side_stride: int = 1
+    ladder_side_dropout: float = 0.0
     # Condenser LoRA guardrail (ExpertCondenser, arXiv 2604.23036): a shared
     # always-on low-rank term (rank ~2-4) per routed-expert tensor key, NEVER
     # masked by expert_selection / expert-subset. Default 0 disables the feature.
@@ -1993,6 +2010,18 @@ class TrainingConfig:
             "max_steps",
             "loss_function",
             "objective",
+            "offline_cache_path",
+            "dpo_beta",
+            "videorepa_weight",
+            "videorepa_layer_index",
+            "videorepa_projector_dim",
+            "velocity_diff_manifest",
+            "velocity_diff_ref_mode",
+            "velocity_diff_ref_cache_path",
+            "velocity_diff_alpha",
+            "velocity_diff_alpha_schedule",
+            "velocity_diff_delta_clip_norm",
+            "velocity_diff_modality_mask",
             "contrastive_flow_weight",
             "latent_wavelet_loss_weight",
             "loss_weighting",
@@ -2453,6 +2482,11 @@ class TrainingConfig:
             "perft_e_experts",
             "perft_e_top_k",
             "perft_e_rank",
+            "ladder_side_enabled",
+            "ladder_side_mode",
+            "ladder_side_dim",
+            "ladder_side_stride",
+            "ladder_side_dropout",
             "sparse_expert_export",
             "sparse_delta_density",
             "sparse_delta_selection",
@@ -2478,6 +2512,8 @@ class TrainingConfig:
         _forbid_unknown("adapter", adapter_table, adapter_allowed)
         if type(adapter_table.get("perft_e_enabled", False)) is not bool:
             raise ConfigError("adapter.perft_e_enabled must be a boolean.")
+        if type(adapter_table.get("ladder_side_enabled", False)) is not bool:
+            raise ConfigError("adapter.ladder_side_enabled must be a boolean.")
         if not isinstance(adapter_table.get("selected_expert_mixed_roles", False), bool):
             raise ConfigError("adapter.selected_expert_mixed_roles must be a boolean.")
         if not isinstance(adapter_table.get("pact_nvfp4_dataflow", False), bool):
@@ -4142,6 +4178,28 @@ class TrainingConfig:
             max_steps=int(training_table.get("max_steps", 100)),
             loss_function=str(training_table.get("loss_function", "mse")),
             objective=str(training_table.get("objective", "flow_matching")),
+            offline_cache_path=str(training_table.get("offline_cache_path", "")),
+            dpo_beta=float(training_table.get("dpo_beta", 100.0)),
+            videorepa_weight=float(training_table.get("videorepa_weight", 0.0)),
+            videorepa_layer_index=int(training_table.get("videorepa_layer_index", -1)),
+            videorepa_projector_dim=int(training_table.get("videorepa_projector_dim", 0)),
+            velocity_diff_manifest=str(training_table.get("velocity_diff_manifest", "")),
+            velocity_diff_ref_mode=str(
+                training_table.get("velocity_diff_ref_mode", "precompute")
+            ).strip().lower(),
+            velocity_diff_ref_cache_path=str(
+                training_table.get("velocity_diff_ref_cache_path", "")
+            ),
+            velocity_diff_alpha=float(training_table.get("velocity_diff_alpha", 1.0)),
+            velocity_diff_alpha_schedule=str(
+                training_table.get("velocity_diff_alpha_schedule", "constant")
+            ).strip().lower(),
+            velocity_diff_delta_clip_norm=float(
+                training_table.get("velocity_diff_delta_clip_norm", 0.0)
+            ),
+            velocity_diff_modality_mask=str(
+                training_table.get("velocity_diff_modality_mask", "all")
+            ).strip().lower(),
             contrastive_flow_weight=float(
                 training_table.get("contrastive_flow_weight", 0.0)
             ),
@@ -4475,6 +4533,13 @@ class TrainingConfig:
             perft_e_experts=int(adapter_table.get("perft_e_experts", 0)),
             perft_e_top_k=int(adapter_table.get("perft_e_top_k", 1)),
             perft_e_rank=int(adapter_table.get("perft_e_rank", 16)),
+            ladder_side_enabled=adapter_table.get("ladder_side_enabled", False),
+            ladder_side_mode=str(
+                adapter_table.get("ladder_side_mode", "standalone")
+            ).strip().lower(),
+            ladder_side_dim=int(adapter_table.get("ladder_side_dim", 256)),
+            ladder_side_stride=int(adapter_table.get("ladder_side_stride", 1)),
+            ladder_side_dropout=float(adapter_table.get("ladder_side_dropout", 0.0)),
             sparse_expert_export=bool(
                 adapter_table.get("sparse_expert_export", False)
             ),
@@ -4620,6 +4685,143 @@ class TrainingConfig:
                 raise ConfigError("adapter.perft_e_top_k must be <= adapter.perft_e_experts.")
             if str(adapter.type).strip().lower() != "lora":
                 raise ConfigError("adapter.perft_e_enabled=true requires adapter.type='lora'.")
+        if not adapter.ladder_side_enabled:
+            if (
+                adapter.ladder_side_mode != "standalone"
+                or adapter.ladder_side_dim != 256
+                or adapter.ladder_side_stride != 1
+                or adapter.ladder_side_dropout != 0.0
+            ):
+                raise ConfigError(
+                    "Non-default adapter.ladder_side_* fields require adapter.ladder_side_enabled=true."
+                )
+        else:
+            if adapter.ladder_side_mode not in {"standalone", "combined"}:
+                raise ConfigError(
+                    "adapter.ladder_side_mode must be 'standalone' or 'combined'."
+                )
+            if adapter.ladder_side_dim < 1:
+                raise ConfigError("adapter.ladder_side_dim must be >= 1.")
+            if adapter.ladder_side_stride < 1:
+                raise ConfigError("adapter.ladder_side_stride must be >= 1.")
+            if not math.isfinite(adapter.ladder_side_dropout) or not (
+                0.0 <= adapter.ladder_side_dropout < 1.0
+            ):
+                raise ConfigError("adapter.ladder_side_dropout must be finite and in [0, 1).")
+            if str(adapter.type).strip().lower() != "lora":
+                raise ConfigError("adapter.ladder_side_enabled=true requires adapter.type='lora'.")
+            if bool(adapter.perft_e_enabled):
+                raise ConfigError("adapter.ladder_side_enabled=true is incompatible with adapter.perft_e_enabled=true.")
+            if str(adapter.expert_selection).strip().lower() != "all":
+                raise ConfigError("adapter.ladder_side_enabled=true is incompatible with selected_expert LoRA.")
+            if bool(getattr(adapter, "use_dora", False)):
+                raise ConfigError("adapter.ladder_side_enabled=true is incompatible with DoRA.")
+            if str(training.objective).strip().lower() == "videorepa" and adapter.ladder_side_mode == "standalone":
+                raise ConfigError(
+                    "Standalone Ladder Side-Tuning is incompatible with training.objective='videorepa'."
+                )
+            if (
+                bool(training.activation_compression)
+                or bool(optimizer.in_backward_expert_step)
+                or training.fp4_training_recipe != "off"
+            ):
+                raise ConfigError(
+                    "adapter.ladder_side_enabled=true is incompatible with activation_compression, "
+                    "in_backward_expert_step, or fp4_training_recipe."
+                )
+        obj_name = str(training.objective).strip().lower()
+        offline_objs = {"dpo_offline", "offline_teacher_distill", "videorepa"}
+        if obj_name != "dpo_offline" and training.dpo_beta != 100.0:
+            raise ConfigError("training.dpo_beta requires training.objective='dpo_offline'.")
+        if not math.isfinite(training.dpo_beta) or training.dpo_beta <= 0.0:
+            raise ConfigError("training.dpo_beta must be finite and > 0.")
+        if obj_name != "videorepa" and (
+            training.videorepa_weight != 0.0
+            or training.videorepa_layer_index != -1
+            or training.videorepa_projector_dim != 0
+        ):
+            raise ConfigError(
+                "training.videorepa_* fields require training.objective='videorepa'."
+            )
+        if obj_name == "videorepa":
+            if not math.isfinite(training.videorepa_weight) or training.videorepa_weight <= 0.0:
+                raise ConfigError(
+                    "training.objective='videorepa' requires training.videorepa_weight > 0."
+                )
+            if training.videorepa_projector_dim < 0:
+                raise ConfigError("training.videorepa_projector_dim must be >= 0.")
+            if training.videorepa_layer_index < -1:
+                raise ConfigError("training.videorepa_layer_index must be >= -1.")
+        if obj_name != "velocity_diff" and (
+            training.velocity_diff_manifest != ""
+            or training.velocity_diff_ref_mode != "precompute"
+            or training.velocity_diff_ref_cache_path != ""
+            or training.velocity_diff_alpha != 1.0
+            or training.velocity_diff_alpha_schedule != "constant"
+            or training.velocity_diff_delta_clip_norm != 0.0
+            or training.velocity_diff_modality_mask != "all"
+        ):
+            raise ConfigError(
+                "training.velocity_diff_* fields require training.objective='velocity_diff'."
+            )
+        if obj_name == "velocity_diff":
+            if not training.velocity_diff_manifest.strip():
+                raise ConfigError(
+                    "training.objective='velocity_diff' requires training.velocity_diff_manifest."
+                )
+            if training.velocity_diff_ref_mode not in {"precompute", "adapter_toggle"}:
+                raise ConfigError(
+                    "training.velocity_diff_ref_mode must be 'precompute' or 'adapter_toggle'."
+                )
+            if (
+                training.velocity_diff_ref_mode == "precompute"
+                and not training.velocity_diff_ref_cache_path.strip()
+            ):
+                raise ConfigError(
+                    "training.velocity_diff_ref_mode='precompute' requires training.velocity_diff_ref_cache_path."
+                )
+            if (
+                training.velocity_diff_ref_mode == "adapter_toggle"
+                and training.velocity_diff_ref_cache_path.strip()
+            ):
+                raise ConfigError(
+                    "training.velocity_diff_ref_mode='adapter_toggle' forbids training.velocity_diff_ref_cache_path."
+                )
+            if training.velocity_diff_alpha_schedule not in {
+                "constant",
+                "linear_t",
+                "cosine_high_t",
+                "bandpass",
+            }:
+                raise ConfigError(
+                    "training.velocity_diff_alpha_schedule must be constant, linear_t, cosine_high_t, or bandpass."
+                )
+            if training.velocity_diff_modality_mask not in {"all", "video_only"}:
+                raise ConfigError(
+                    "training.velocity_diff_modality_mask must be 'all' or 'video_only'."
+                )
+            if (
+                not math.isfinite(training.velocity_diff_alpha)
+            ):
+                raise ConfigError(
+                    "training.velocity_diff_alpha must be finite."
+                )
+            if (
+                not math.isfinite(training.velocity_diff_delta_clip_norm)
+                or training.velocity_diff_delta_clip_norm < 0.0
+            ):
+                raise ConfigError(
+                    "training.velocity_diff_delta_clip_norm must be finite and >= 0."
+                )
+        if obj_name in offline_objs and not training.offline_cache_path.strip():
+            raise ConfigError(
+                f"training.objective='{obj_name}' requires training.offline_cache_path."
+            )
+        if obj_name not in offline_objs and training.offline_cache_path.strip():
+            raise ConfigError(
+                "training.offline_cache_path requires training.objective in "
+                "('dpo_offline', 'offline_teacher_distill', 'videorepa')."
+            )
         if adapter.timestep_rank_schedule not in {"none", "tlora", "tc_gate"}:
             raise ConfigError(
                 "adapter.timestep_rank_schedule must be 'none', 'tlora' or "
@@ -5231,6 +5433,7 @@ class TrainingConfig:
             layerwise_incompatibilities = {
                 "adapter.type='selected_expert'": str(adapter.type).strip().lower() == "selected_expert",
                 "adapter.perft_e_enabled=true": bool(adapter.perft_e_enabled),
+                "adapter.ladder_side_enabled=true": bool(adapter.ladder_side_enabled),
                 "optimizer.in_backward_expert_step=true": bool(optimizer.in_backward_expert_step),
                 "training.gradient_cpu_offload=true": bool(training.gradient_cpu_offload),
                 "training.fp4_training_recipe!='off'": training.fp4_training_recipe != "off",

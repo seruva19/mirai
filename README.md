@@ -171,6 +171,11 @@ configuration and compatibility rules are documented in
 - **Loss controls** — Masks, prior preservation, noise offset, and bucket normalization.
 - **Frozen-reference representation preservation** — Cosine objective comparing LoRA predictions against a resident frozen-base forward on identical inputs (experimental). [(paper)](https://arxiv.org/abs/2608.17402)
 - **SAGE CFG alignment** — Training-time MoE write alignment for supported providers (experimental). [(paper)](https://arxiv.org/abs/2609.34525)
+- **Sharded offline teacher and reference cache (offline_teacher_cache)** — Lineage-bound safetensors shard writer/reader foundation with `manifest_sha256`, `eps_sha256`, and `realization_id` integrity checks.
+- **Offline Diffusion-DPO objective (dpo_offline)** — Loss/contract foundation for preference optimization over precomputed `dpo_pi_ref` MSE pairs (fail-closed until trainer and real-model dumper wiring land).
+- **Offline teacher velocity distillation (offline_teacher_distill)** — Loss/contract foundation for `teacher_velocity` distillation (fail-closed until trainer and real-model dumper wiring land).
+- **Offline VideoREPA cosine alignment (videorepa_alignment)** — Auxiliary cosine alignment loss and projector foundation for cached `videorepa` teacher features (fail-closed until trainer and real-model dumper wiring land).
+- **Velocity-Diff Transfer objective (velocity_diff_transfer)** — Carrier artifact, alignment math, and target foundation for velocity-delta transfer (fail-closed until trainer and real-model dumper wiring land).
 
 #### Adapters & Optimizers
 
@@ -185,6 +190,7 @@ configuration and compatibility rules are documented in
 - **Momentum-anchored gradient projection** — Opt-in MAOP removing globally antagonistic components from accumulated gradients using the AdamW first moment. [(paper)](https://arxiv.org/abs/2607.00293)
 - **Gauge-invariant spectral LoRA optimization (LoRA-Muon)** — Matrix-sign updates on whitened factor momentum with split weight decay and optional gauge rebalancing. [(paper)](https://arxiv.org/abs/2606.12921)
 - **Hybrid vectorized LoRA-Muon optimizer (lora_muon_hybrid)** — Batched `bmm` LoRA-Muon across standard LoRA, `PerftEAdapter`, and packed low-rank adapters combined with built-in AdamW and `optimizer.router_lr_scale` for routers and residual parameters.
+- **Ladder-Side Tuning adapter (ladder_side_tuning)** — Opt-in side network attached to frozen transformer trunk taps (`standalone` or `combined`) with zero-initialized output projection; zero trunk backward graph traversal applies to `standalone` mode only (`combined` keeps base adapter gradients).
 - **Provider-owned MaskDiT token masking (maskdit_token_masking)** — Default-off `training.maskdit_mask_ratio` visual patch masking with synchronous RoPE, varlen, and `valid_token_mask` rebuilding on supported model families, protected conditioning visibility, unmasked tail recovery, and unreduced loss normalization strictly over supervised kept tokens.
 - **Stratified and adaptive timestep sampling with progress curriculum** — Opt-in `training.timestep_stratified`, progress-/loss-adaptive `training.timestep_schedule` (`high_to_low`, `low_to_high`, `adaptive`), and progress-fraction curriculum schedules (`progress_resolution_schedule`, `progress_frame_schedule`) with fail-closed conflict and bucket validation.
 - **Structured LoRA parameter dropout** — Independent Bernoulli masks over A input columns and B output rows while preserving the rank axis. [(paper)](https://arxiv.org/abs/2404.09610)

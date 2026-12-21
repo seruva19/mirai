@@ -2256,6 +2256,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     def set_adapter_config(self, adapter_config: Any) -> None:
         if str(getattr(adapter_config, "type", "lora")).strip().lower() != "lora":
             raise ValueError("MAGI-2 Preview currently supports adapter.type='lora'.")
+        ladder_side_enabled = bool(getattr(adapter_config, "ladder_side_enabled", False))
+        ladder_side_mode = str(getattr(adapter_config, "ladder_side_mode", "standalone")).strip().lower()
+        if ladder_side_enabled:
+            if ladder_side_mode not in {"standalone", "combined"}:
+                raise ValueError(
+                    f"MAGI-2 adapter.ladder_side_mode must be 'standalone' or 'combined', got {ladder_side_mode!r}."
+                )
+            if bool(getattr(adapter_config, "perft_e_enabled", False)):
+                raise ValueError("MAGI-2 Ladder Side-Tuning cannot be combined with PERFT-E.")
+            if str(getattr(adapter_config, "expert_selection", "all")).strip().lower() != "all":
+                raise ValueError("MAGI-2 Ladder Side-Tuning cannot be combined with selected_expert LoRA.")
+            if ladder_side_mode == "standalone" and bool(getattr(adapter_config, "sparse_expert_export", False)):
+                raise ValueError("MAGI-2 standalone Ladder Side-Tuning cannot be combined with sparse_expert_export.")
         preset = str(getattr(adapter_config, "target_preset", "attn_only")).strip()
         if (
             getattr(self, "_expert_pruning_plan_path", "")
@@ -2303,42 +2316,44 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             parameter.requires_grad_(False)
         targets = MAGI2_TARGET_PRESETS[preset]
         matched: list[str] = []
-        for name, module in self.transformer.named_modules():
-            for tensor_name, parameter in tuple(module._parameters.items()):
-                if parameter is None:
-                    continue
-                full_name = f"{name}.{tensor_name}" if name else tensor_name
-                owner_name = f".{name}" if name else ""
-                if not any(
-                    (tensor_name == "weight" and owner_name.endswith(target)) or full_name.endswith(target)
-                    for target in targets
-                ):
-                    continue
-                if parametrize.is_parametrized(module, tensor_name):
-                    continue
-                packed_linear = tensor_name == "weight" and hasattr(module, "_mirai_companion_projections")
-                packed_router = tensor_name == "gate" and hasattr(module, "_mirai_router_weight_int8")
-                if packed_linear:
-                    shape = (module.num_experts * module.out_features, module.in_features)
-                elif packed_router:
-                    shape = tuple(module._mirai_router_weight_int8.shape)
-                else:
-                    shape = tuple(parameter.shape)
-                parameter.requires_grad_(False)
-                parametrize.register_parametrization(
-                    module,
-                    tensor_name,
-                    LowRankWeight(shape, rank=rank, alpha=alpha),
-                    unsafe=packed_linear or packed_router,
-                )
-                module.parametrizations[tensor_name].original.requires_grad_(False)
-                from mirai.core.models.magi2_preview.lora_execution import (
-                    attach_magi2_lora_executor,
-                )
+        skip_base_lora = ladder_side_enabled and ladder_side_mode == "standalone"
+        if not skip_base_lora:
+            for name, module in self.transformer.named_modules():
+                for tensor_name, parameter in tuple(module._parameters.items()):
+                    if parameter is None:
+                        continue
+                    full_name = f"{name}.{tensor_name}" if name else tensor_name
+                    owner_name = f".{name}" if name else ""
+                    if not any(
+                        (tensor_name == "weight" and owner_name.endswith(target)) or full_name.endswith(target)
+                        for target in targets
+                    ):
+                        continue
+                    if parametrize.is_parametrized(module, tensor_name):
+                        continue
+                    packed_linear = tensor_name == "weight" and hasattr(module, "_mirai_companion_projections")
+                    packed_router = tensor_name == "gate" and hasattr(module, "_mirai_router_weight_int8")
+                    if packed_linear:
+                        shape = (module.num_experts * module.out_features, module.in_features)
+                    elif packed_router:
+                        shape = tuple(module._mirai_router_weight_int8.shape)
+                    else:
+                        shape = tuple(parameter.shape)
+                    parameter.requires_grad_(False)
+                    parametrize.register_parametrization(
+                        module,
+                        tensor_name,
+                        LowRankWeight(shape, rank=rank, alpha=alpha),
+                        unsafe=packed_linear or packed_router,
+                    )
+                    module.parametrizations[tensor_name].original.requires_grad_(False)
+                    from mirai.core.models.magi2_preview.lora_execution import (
+                        attach_magi2_lora_executor,
+                    )
 
-                attach_magi2_lora_executor(module, tensor_name)
-                matched.append(full_name)
-        if expert_targets:
+                    attach_magi2_lora_executor(module, tensor_name)
+                    matched.append(full_name)
+        if expert_targets and not skip_base_lora:
             from mirai.core.models.magi2_preview.expert_lora import Magi2ExpertLoRA
 
             for name, module in iter_magi2_moe_layers(self.transformer):
@@ -2373,6 +2388,40 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     dtype=dtype,
                 )
                 matched.append(f"{name}._mirai_perft_e")
+        if ladder_side_enabled:
+            from mirai.core.moe.adaptation.ladder_side import (
+                LadderSideConfig,
+                LadderSideNetwork,
+            )
+
+            block = getattr(self.transformer, "block", None)
+            if block is None or not hasattr(block, "layers"):
+                raise ValueError("MAGI-2 transformer does not expose block.layers for Ladder Side-Tuning.")
+            arch = self.runtime_config.arch_config
+            raw_hidden = getattr(arch, "hidden_size", None)
+            hidden_size = int(
+                raw_hidden
+                if raw_hidden is not None
+                else arch.num_heads * arch.d_head
+            )
+            side_cfg = LadderSideConfig(
+                num_layers=len(block.layers),
+                hidden_size=hidden_size,
+                side_dim=int(getattr(adapter_config, "ladder_side_dim", 256)),
+                stride=int(getattr(adapter_config, "ladder_side_stride", 1)),
+                dropout=float(getattr(adapter_config, "ladder_side_dropout", 0.0)),
+            )
+            side_net = LadderSideNetwork(side_cfg)
+            device = torch.device("cpu")
+            for tensor in (*tuple(block.parameters()), *tuple(block.buffers())):
+                if tensor.device.type != "meta":
+                    device = tensor.device
+                    break
+            side_net.to(device=device, dtype=torch.float32)
+            block._mirai_ladder_side = side_net
+            block._mirai_ladder_side_mode = ladder_side_mode
+            self._ladder_side_mode = ladder_side_mode
+            matched.append("block._mirai_ladder_side")
         if not matched:
             raise ValueError(f"MAGI-2 LoRA preset '{preset}' matched no parameters.")
         self._sparse_expert_export = sparse_export
@@ -2505,6 +2554,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             perft_e = getattr(module, "_mirai_perft_e", None)
             if perft_e is not None:
                 perft_e.set_lora_scale(value)
+            side_net = getattr(module, "_mirai_ladder_side", None)
+            if side_net is not None:
+                side_net.set_lora_scale(value)
             for parametrizations in module.parametrizations.values() if parametrize.is_parametrized(module) else ():
                 for item in parametrizations:
                     if isinstance(item, LowRankWeight):
@@ -4037,6 +4089,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         digest = getattr(self, "_expert_pruning_digest", None)
         if digest is not None:
             adapter["__mirai_magi2_pruning_digest__"] = torch.tensor(list(digest), dtype=torch.uint8)
+        block = getattr(self.transformer, "block", None)
+        side_net = getattr(block, "_mirai_ladder_side", None) if block is not None else None
+        if side_net is not None:
+            adapter.update(side_net.export_structural_state())
         return adapter
 
     def load_state_dict(self, state: dict[str, Any], strict: bool = True):
@@ -4105,9 +4161,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 )
         result = self.transformer.load_state_dict(
             {key: value for key, value in state.items()
-             if key not in compact_keys and key != "__mirai_magi2_pruning_digest__"},
+             if key not in compact_keys
+             and key != "__mirai_magi2_pruning_digest__"
+             and not str(key).startswith("ladder_side.")},
             strict=False,
         )
+        block = getattr(self.transformer, "block", None)
+        side_net = getattr(block, "_mirai_ladder_side", None) if block is not None else None
+        side_state = {key: value for key, value in state.items() if str(key).startswith("ladder_side.")}
+        if side_net is not None:
+            side_net.load_structural_state(side_state, strict=strict)
+        elif side_state:
+            raise ValueError(
+                "Checkpoint contains ladder_side.* structural adapter state, "
+                "but this pipeline has no attached ladder side network."
+            )
         with torch.no_grad():
             for name, module in compact_modules.items():
                 load_compact_expert_adapter(module, name, state)
@@ -4199,6 +4267,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             expert_precision_calibration=True,
             esft_expert_selection=True,
             perft_e_adapter=True,
+            ladder_side_tuning=True,
             # Raw media is encoded by the family-owned Qwen3.5/Wan2.2 encoder
             # returned from build_native_cache_encoder(); no generic pixel
             # projection is a valid MAGI-2 latent.
@@ -4219,6 +4288,37 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
     def supports_token_masking(self, cfg: Any = None) -> bool:
         _ = cfg
         return True
+
+    def adapter_disable_is_exact(self, cfg: Any = None) -> bool:
+        if cfg is None:
+            return False
+        adapter = getattr(cfg, "adapter", None)
+        if adapter is None:
+            return False
+        adapter_type = str(getattr(adapter, "type", "lora")).strip().lower()
+        if adapter_type != "lora":
+            return False
+        if bool(getattr(adapter, "perft_e_enabled", False)):
+            return False
+        if str(getattr(adapter, "expert_selection", "all")).strip().lower() != "all":
+            return False
+        if bool(getattr(adapter, "use_dora", False)):
+            return False
+        if str(getattr(adapter, "timestep_rank_schedule", "none")).strip().lower() != "none":
+            return False
+        if int(getattr(adapter, "condenser_rank", 0)) > 0:
+            return False
+        if bool(getattr(adapter, "ladder_side_enabled", False)):
+            return False
+        return True
+
+    def supports_feature_tap(self, cfg: Any = None) -> bool:
+        _ = cfg
+        return False
+
+    def supports_paired_batches(self, cfg: Any = None) -> bool:
+        _ = cfg
+        return False
 
     def build_esft_calibration_targets(self, pipeline: Any) -> dict[str, Any]:
         from mirai.core.moe.calibration.esft import ESFTCalibrationTarget

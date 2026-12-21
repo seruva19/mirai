@@ -89,6 +89,17 @@ class Trainer:
                 f"pipeline construction:\n{joined}"
             )
         validate_native_backend_availability(config, entrypoint="trainer")
+        _obj_name = str(getattr(config.training, "objective", "flow_matching")).strip().lower()
+        if _obj_name in {
+            "dpo_offline",
+            "offline_teacher_distill",
+            "videorepa",
+            "velocity_diff",
+        }:
+            raise ValueError(
+                f"training.objective='{_obj_name}' is not yet wired into the runtime trainer "
+                "or real-model cache dumpers; fail-closed."
+            )
         model_cls = provider.require_pipeline_type()
         strategy_cls = StrategyRegistry.get(config.strategy.type)
         self.loss_fn = LossRegistry.get(config.training.loss_function)

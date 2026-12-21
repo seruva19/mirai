@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 try:
@@ -11,25 +12,32 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 
 _LINEAGE_KEYS = ("__mirai_adapter_lineage__", "__mirai_magi2_pruning_digest__")
+_STRUCTURAL_META_SUFFIXES = (".schema_version", ".topology")
 
 
-def init_ema_state(state: dict[str, Any]) -> dict[str, torch.Tensor]:
-    out: dict[str, torch.Tensor] = {}
+def _is_structural_meta_key(key: Any) -> bool:
+    return isinstance(key, str) and key.endswith(_STRUCTURAL_META_SUFFIXES)
+
+
+def init_ema_state(state: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     for key, value in state.items():
         if isinstance(value, torch.Tensor) and torch.is_floating_point(value):
             out[key] = value.detach().cpu().float().clone()
         elif key in _LINEAGE_KEYS and isinstance(value, torch.Tensor):
             out[key] = value.detach().cpu().clone()
+        elif _is_structural_meta_key(key):
+            out[key] = deepcopy(value)
     return out
 
 
 def update_ema_state(
-    ema_state: dict[str, torch.Tensor],
+    ema_state: dict[str, Any],
     live_state: dict[str, Any],
     *,
     decay: float,
-) -> dict[str, torch.Tensor]:
-    out: dict[str, torch.Tensor] = dict(ema_state)
+) -> dict[str, Any]:
+    out: dict[str, Any] = dict(ema_state)
     for key in _LINEAGE_KEYS:
         previous = ema_state.get(key)
         current = live_state.get(key)
@@ -41,6 +49,13 @@ def update_ema_state(
                 or previous.shape != current.shape
                 or not torch.equal(previous.cpu(), current.detach().cpu())):
             raise ValueError("Adapter lineage changed during EMA tracking.")
+    structural_keys = {
+        key for key in (*ema_state.keys(), *live_state.keys()) if _is_structural_meta_key(key)
+    }
+    for key in structural_keys:
+        if key not in ema_state or key not in live_state or ema_state[key] != live_state[key]:
+            raise ValueError(f"Adapter structural metadata changed during EMA tracking: {key!r}.")
+        out[key] = deepcopy(live_state[key])
     decay = float(decay)
     one_minus = 1.0 - decay
     for key, value in live_state.items():

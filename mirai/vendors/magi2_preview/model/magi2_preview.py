@@ -3739,7 +3739,24 @@ class TransformerBlock(nn.Module):
     ) -> torch.Tensor:
         x = x.to(torch.bfloat16)
         x = modality_dispatcher._permute(x)
+        side_net = getattr(self, "_mirai_ladder_side", None)
+        side_mode = str(getattr(self, "_mirai_ladder_side_mode", "standalone"))
+        side_standalone = side_net is not None and side_mode == "standalone"
+        side_grad_enabled = bool(torch.is_grad_enabled())
+        side_state = side_net.init_state(x) if side_net is not None else None
+        side_tap_map = (
+            {layer_idx: tap_i for tap_i, layer_idx in enumerate(side_net.config.tapped_layer_indices())}
+            if side_net is not None
+            else None
+        )
+        side_taps: list[torch.Tensor] | None = (
+            [] if (side_net is not None and not side_standalone) else None
+        )
         lookahead = getattr(self, "_mirai_expert_lookahead", None)
+        if side_net is not None and residual_replay is not None:
+            raise ValueError(
+                "block_residual_cache (residual_replay) is not supported with Ladder Side-Tuning."
+            )
         skip_until = 0
         for index, layer in enumerate(self.layers):
             if residual_replay is not None:
@@ -3753,7 +3770,10 @@ class TransformerBlock(nn.Module):
                     continue
             if lookahead is not None:
                 lookahead(index, x)
-            if self.gradient_checkpointing and torch.is_grad_enabled():
+            if side_standalone:
+                with torch.no_grad():
+                    x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            elif self.gradient_checkpointing and torch.is_grad_enabled():
                 # Non-reentrant checkpointing supports the non-Tensor native
                 # routing helpers captured by this closure and recomputes each
                 # resident layer during backward before its swap hook releases it.
@@ -3765,8 +3785,29 @@ class TransformerBlock(nn.Module):
                 x = checkpoint(run, x, use_reentrant=False)
             else:
                 x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            if side_net is not None and side_tap_map is not None and index in side_tap_map:
+                tap_idx = side_tap_map[index]
+                if side_standalone:
+                    if side_grad_enabled:
+                        with torch.enable_grad():
+                            side_state = side_net.step(tap_idx, x, side_state)
+                    else:
+                        side_state = side_net.step(tap_idx, x, side_state)
+                elif not torch.is_grad_enabled():
+                    side_state = side_net.step(tap_idx, x, side_state)
+                elif side_taps is not None:
+                    if len(side_taps) <= tap_idx:
+                        side_taps.extend([None] * (tap_idx + 1 - len(side_taps)))
+                    side_taps[tap_idx] = x.detach()
             if residual_replay is not None and index + 1 == residual_replay.stop:
                 residual_replay.finish(x)
+        if side_net is not None:
+            if not side_standalone and side_taps is not None:
+                for tap_idx, tap_hidden in enumerate(side_taps):
+                    if tap_hidden is not None:
+                        side_state = side_net.step(tap_idx, tap_hidden, side_state)
+            delta = side_net.finalize(side_state, target_dtype=x.dtype)
+            x = x + delta
         x = modality_dispatcher._inv_permute(x)
         return x
 

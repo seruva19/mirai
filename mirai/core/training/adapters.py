@@ -52,6 +52,9 @@ _DECOUPLED_ROUTING_TOPOLOGY_METADATA = "mirai_decoupled_routing_topology"
 _CHAIN_OF_EXPERTS_PREFIX = "chain_of_experts."
 _CHAIN_OF_EXPERTS_SCHEMA_METADATA = "mirai_chain_of_experts_schema_version"
 _CHAIN_OF_EXPERTS_TOPOLOGY_METADATA = "mirai_chain_of_experts_topology"
+_LADDER_SIDE_PREFIX = "ladder_side."
+_LADDER_SIDE_SCHEMA_METADATA = "mirai_ladder_side_schema_version"
+_LADDER_SIDE_TOPOLOGY_METADATA = "mirai_ladder_side_topology"
 _STRUCTURAL_ADAPTER_EXTENSIONS = (
     (
         _LIGHTWEIGHT_EXPERT_PREFIX,
@@ -67,6 +70,11 @@ _STRUCTURAL_ADAPTER_EXTENSIONS = (
         _CHAIN_OF_EXPERTS_PREFIX,
         _CHAIN_OF_EXPERTS_SCHEMA_METADATA,
         _CHAIN_OF_EXPERTS_TOPOLOGY_METADATA,
+    ),
+    (
+        _LADDER_SIDE_PREFIX,
+        _LADDER_SIDE_SCHEMA_METADATA,
+        _LADDER_SIDE_TOPOLOGY_METADATA,
     ),
 )
 
@@ -271,6 +279,10 @@ def save_kohya_adapter_safetensors(
 
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if any(str(k).startswith(_LADDER_SIDE_PREFIX) for k in adapter_state):
+        raise ValueError(
+            "Portable kohya export does not support ladder_side structural adapter keys."
+        )
     portable_state = _portable_adapter_state(adapter_state)
     tensors = adapter_state_to_kohya(
         {key: value for key, value in portable_state.items() if key != "vsqa_training"},
@@ -309,6 +321,10 @@ def save_diffusers_adapter_safetensors(
 
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if any(str(k).startswith(_LADDER_SIDE_PREFIX) for k in adapter_state):
+        raise ValueError(
+            "Portable diffusers export does not support ladder_side structural adapter keys."
+        )
     portable_state = _portable_adapter_state(adapter_state)
     tensors = adapter_state_to_diffusers(
         {key: value for key, value in portable_state.items() if key != "vsqa_training"},
@@ -348,6 +364,10 @@ def save_lycoris_adapter_safetensors(
 
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if any(str(k).startswith(_LADDER_SIDE_PREFIX) for k in adapter_state):
+        raise ValueError(
+            "Portable lycoris export does not support ladder_side structural adapter keys."
+        )
     tensors = adapter_state_to_lycoris(
         _portable_adapter_state(adapter_state), adapter_type=adapter_type
     )

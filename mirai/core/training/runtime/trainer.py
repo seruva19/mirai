@@ -74,6 +74,17 @@ def resolve_weight_residency_strategy(config: TrainingConfig) -> str:
 
 
 def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> TrainerRuntimeSetup:
+    _obj_name = str(getattr(getattr(config, "training", None), "objective", "flow_matching")).strip().lower()
+    if _obj_name in {
+        "dpo_offline",
+        "offline_teacher_distill",
+        "videorepa",
+        "velocity_diff",
+    }:
+        raise ValueError(
+            f"training.objective='{_obj_name}' is not yet wired into the runtime trainer "
+            "or real-model cache dumpers; fail-closed."
+        )
     runtime_policy_notes = list(
         apply_runtime_policy(
             config,

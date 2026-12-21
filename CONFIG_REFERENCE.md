@@ -4083,6 +4083,102 @@ Opt-in provider-owned MaskDiT visual token masking fraction (`0.0` disables mask
 
 Fraction of final training progress (`progress >= 1.0 - maskdit_unmasked_tail_fraction`) during which MaskDiT automatically turns off (`effective_ratio = 0.0`) to finish training on unmasked full token grids. See [`masking.py`](mirai/core/training/masking.py).
 
+### `offline_cache_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** path to a finalized sharded offline teacher/reference cache directory containing `manifest.json`
+
+Reserved directory path for `dpo_offline`, `offline_teacher_distill`, and `videorepa` (`repa_cosine`) objectives (currently fail-closed until trainer and real-model dumper wiring land). Empty string disables offline cache loading. See [`offline_teacher_cache.py`](mirai/core/persistence/offline_teacher_cache.py).
+
+### `dpo_beta`
+
+- **Type:** float
+- **Default:** `100.0`
+- **Allowed / range:** `> 0`
+
+Inverse temperature scaling factor for offline Diffusion-DPO (`training.objective = "dpo_offline"`). See [`dpo_offline.py`](mirai/core/training/objectives/dpo_offline.py).
+
+### `videorepa_weight`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** `>= 0`
+
+Scalar loss weight for offline VideoREPA cosine representation alignment (`repa_cosine`). Zero disables the auxiliary term. See [`videorepa.py`](mirai/core/training/objectives/videorepa.py).
+
+### `videorepa_layer_index`
+
+- **Type:** int
+- **Default:** `-1`
+- **Allowed / range:** `-1` (disabled) or `>= 0`
+
+Transformer block index tapped for VideoREPA alignment features. See [`videorepa.py`](mirai/core/training/objectives/videorepa.py).
+
+### `videorepa_projector_dim`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `>= 0`
+
+Hidden dimension of the trainable 2-layer MLP projector matching student hidden states to cached teacher features (`0` uses a single linear projection directly to the teacher dimension). See [`videorepa.py`](mirai/core/training/objectives/videorepa.py).
+
+### `velocity_diff_manifest`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** path to a finalized Velocity-Diff artifact directory containing `manifest.json`
+
+Directory path for the carrier artifact consumed by `training.objective = "velocity_diff"`. See [`velocity_diff_artifact.py`](mirai/core/training/objectives/velocity_diff_artifact.py).
+
+### `velocity_diff_ref_mode`
+
+- **Type:** str
+- **Default:** `"precompute"`
+- **Allowed / range:** `precompute`, `adapter_toggle`
+
+Source for the immutable recipient base velocity `v_ref` during Velocity-Diff transfer (`precompute` loads from `velocity_diff_ref_cache_path`; `adapter_toggle` requires exact reversible adapter disabling). See [`velocity_diff.py`](mirai/core/training/objectives/velocity_diff.py).
+
+### `velocity_diff_ref_cache_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** path to a finalized `teacher_velocity` offline cache linked by `source_realization_id`
+
+Recipient `v_ref` cache directory used when `velocity_diff_ref_mode = "precompute"`. See [`velocity_diff.py`](mirai/core/training/objectives/velocity_diff.py).
+
+### `velocity_diff_alpha`
+
+- **Type:** float
+- **Default:** `1.0`
+- **Allowed / range:** finite float
+
+Scalar transfer weight applied to aligned source velocity deltas `dv_source`. See [`velocity_diff.py`](mirai/core/training/objectives/velocity_diff.py).
+
+### `velocity_diff_alpha_schedule`
+
+- **Type:** str
+- **Default:** `"constant"`
+- **Allowed / range:** `constant`, `linear_t`, `cosine_high_t`, `bandpass`
+
+Timestep schedule shaping `velocity_diff_alpha` over the denoising interval. See [`velocity_diff_alignment.py`](mirai/core/training/objectives/velocity_diff_alignment.py).
+
+### `velocity_diff_delta_clip_norm`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** `>= 0` (`0.0` disables clipping)
+
+Per-sample L2 norm ceiling applied to aligned velocity deltas before target construction. See [`velocity_diff_alignment.py`](mirai/core/training/objectives/velocity_diff_alignment.py).
+
+### `velocity_diff_modality_mask`
+
+- **Type:** str
+- **Default:** `"all"`
+- **Allowed / range:** `all`, `video_only`
+
+Modality/component mask applied to aligned velocity deltas before adding to `v_ref`. See [`velocity_diff_alignment.py`](mirai/core/training/objectives/velocity_diff_alignment.py).
+
 ### `warmup_steps`
 
 - **Type:** int
@@ -5673,6 +5769,46 @@ Number of parallel experts selected per token by the adapter-owned router.
 - **Allowed / range:** `>= 1`
 
 Rank of every parallel expert's low-rank projection.
+
+### `ladder_side_enabled`
+
+- **Type:** bool
+- **Default:** `False`
+- **Allowed / range:** `true` / `false`
+
+Attach the opt-in Ladder-Side Tuning (LST) side network. In `standalone` mode gradients flow strictly through the side branch without backpropagating through the frozen transformer trunk; `combined` mode retains base adapter gradients. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
+
+### `ladder_side_mode`
+
+- **Type:** str
+- **Default:** `"standalone"`
+- **Allowed / range:** `standalone`, `combined`
+
+Execution mode for the attached ladder side network (`standalone` trains only the side network under `no_grad` trunk; `combined` runs it alongside base adapters). See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
+
+### `ladder_side_dim`
+
+- **Type:** int
+- **Default:** `256`
+- **Allowed / range:** `>= 1`
+
+Hidden width of the ladder side network projection blocks. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
+
+### `ladder_side_stride`
+
+- **Type:** int
+- **Default:** `1`
+- **Allowed / range:** `>= 1`
+
+Layer sampling stride determining which frozen transformer blocks feed taps into the side network. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
+
+### `ladder_side_dropout`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** `0.0` to `< 1.0`
+
+Dropout probability inside the ladder side network blocks. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
 
 ### `sparse_expert_export`
 

@@ -1531,6 +1531,37 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             1 <= int(config.adapter.perft_e_top_k) <= int(config.adapter.perft_e_experts),
             "adapter.perft_e_top_k must satisfy 1 <= top_k <= perft_e_experts.",
         )
+    if bool(getattr(config.adapter, "ladder_side_enabled", False)):
+        lst_provider = get_model_family_provider(config.model.type)
+        _check(
+            lst_provider is not None
+            and lst_provider.supports_ladder_side_tuning(config),
+            f"model.type='{config.model.type}' does not support adapter.ladder_side_enabled=true.",
+        )
+        _check(
+            str(config.adapter.type).strip().lower() == "lora",
+            "adapter.ladder_side_enabled=true requires adapter.type='lora'.",
+        )
+        _check(
+            not bool(config.adapter.perft_e_enabled),
+            "adapter.ladder_side_enabled=true cannot be combined with PERFT-E.",
+        )
+        _check(
+            str(config.adapter.expert_selection).strip().lower() == "all",
+            "adapter.ladder_side_enabled=true cannot be combined with selected_expert LoRA.",
+        )
+    _objective = str(getattr(config.training, "objective", "flow_matching")).strip().lower()
+    if _objective in {
+        "dpo_offline",
+        "offline_teacher_distill",
+        "videorepa",
+        "velocity_diff",
+    }:
+        _check(
+            False,
+            f"training.objective='{_objective}' is not yet wired into the runtime trainer "
+            "or real-model cache dumpers; fail-closed.",
+        )
     _check(int(config.adapter.rank) >= 1, "adapter.rank must be >= 1.")
     _check(float(config.adapter.alpha) > 0.0, "adapter.alpha must be > 0.")
     _check(

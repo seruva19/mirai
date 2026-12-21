@@ -2,44 +2,6 @@
   "schema_version": 1,
   "features": [
     {
-      "name": "fused_gguf_iq1_grouped_expert_projection",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "persistence",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "grouped_gguf_projection"
-      ],
-      "config_keys": [
-        "memory.expert_fused_iq1",
-        "memory.frozen_weight_quantization"
-      ],
-      "disabled_config": {
-        "memory.expert_fused_iq1": false,
-        "memory.frozen_weight_quantization": "none"
-      },
-      "contract_paths": [
-        "tests/test_spinquant_and_fused_iq1.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/quantization/gguf_quant.py",
-      "readme_claim": "Fused GGUF IQ1 grouped expert projection",
-      "readme_claims": [],
-      "provenance": "https://github.com/ggml-org/llama.cpp",
-      "promotion_evidence": ""
-    },
-    {
       "name": "accumulation_wide_routing_balance",
       "kind": "moe_policy",
       "owner": "mirai/core/moe/adaptation/global_balance.py",
@@ -293,6 +255,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "adaptive_prediction_cache",
+      "kind": "inference",
+      "owner": "mirai/core/inference/diffusion_cache.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "AdaptivePredictionCache"
+      ],
+      "config_keys": [
+        "inference.diffusion_cache_stable_threshold",
+        "inference.diffusion_cache_stability_delta",
+        "inference.diffusion_cache_linear_forecast"
+      ],
+      "disabled_config": {
+        "inference.diffusion_cache_stable_threshold": 0.0,
+        "inference.diffusion_cache_stability_delta": 0.0,
+        "inference.diffusion_cache_linear_forecast": false
+      },
+      "contract_paths": [
+        "tests/test_cfg_batching.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Adaptive prediction caching",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2503.06923",
+      "promotion_evidence": ""
+    },
+    {
       "name": "advanced_lora_initialization",
       "kind": "adapter",
       "owner": "mirai/core/models/adapters/lora_initialization.py",
@@ -471,6 +470,75 @@
       "readme_claim": "ALTO selected-expert de-oscillation",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2610.32229",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "async_compressed_boundary_transfer",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LayerwiseBoundaryStore",
+        "execute_layerwise_microbatches"
+      ],
+      "config_keys": [
+        "training.layerwise_boundary_async_compress"
+      ],
+      "disabled_config": {
+        "training.layerwise_boundary_async_compress": false
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Async compressed layerwise boundary transfers",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "async_cpu_adamw",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/async_adamw.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "AsyncCPUAdamW"
+      ],
+      "config_keys": [
+        "optimizer.type"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw"
+      },
+      "contract_paths": [
+        "tests/test_optimizer_contract.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/optimizer.py",
+      "readme_claim": "Asynchronous CPU AdamW",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -665,6 +733,47 @@
       "promotion_evidence": ""
     },
     {
+      "name": "batched_cufile_gds_and_vram_lookahead",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_gds.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "CtypesCuFileBatchBackend",
+        "GdsVramLookaheadCache",
+        "KvikioGdsReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backend",
+        "memory.packed_stream_gds_batch_depth",
+        "memory.packed_stream_gds_vram_lookahead_slots",
+        "memory.packed_stream_gds_allow_compat"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backend": "staged",
+        "memory.packed_stream_gds_batch_depth": 0,
+        "memory.packed_stream_gds_vram_lookahead_slots": 0,
+        "memory.packed_stream_gds_allow_compat": false
+      },
+      "contract_paths": [
+        "tests/test_packed_gds_batch_and_lookahead.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Batched cuFile GDS and VRAM lookahead",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "bf16_stochastic_rounding",
       "kind": "generic",
       "owner": "mirai/core/training/optim/stochastic_rounding.py",
@@ -852,6 +961,45 @@
       "optimized": true,
       "reference_path": "mirai/core/training/residency/tensor_residency.py",
       "readme_claim": "Pinned host staging for block swap",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "blockwise_activation_compression",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/activation_compression.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "Int8ActivationCompression",
+        "Fp8E4M3BlockActivationCompression",
+        "measure_activation_compression_sqnr"
+      ],
+      "config_keys": [
+        "training.activation_compression",
+        "training.activation_compression_codec",
+        "training.activation_compression_block_size",
+        "training.activation_compression_min_mib"
+      ],
+      "disabled_config": {
+        "training.activation_compression": false
+      },
+      "contract_paths": [
+        "tests/test_activation_compression_esft_perft_e.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/activation_compression.py",
+      "readme_claim": "Blockwise activation compression",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -1707,6 +1855,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "distribution_routed_gemm",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/routed_gemm_triton.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "distribution_tile_ends"
+      ],
+      "config_keys": [
+        "memory.moe_routed_gemm_architecture"
+      ],
+      "disabled_config": {
+        "memory.moe_routed_gemm_architecture": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/routed_gemm.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/routed_gemm.py",
+      "readme_claim": "Distribution-aware routed GEMM",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2607.23099",
+      "promotion_evidence": ""
+    },
+    {
       "name": "diversity_aware_routing",
       "kind": "training_policy",
       "owner": "mirai/core/moe/adaptation/diversity.py",
@@ -1798,6 +1981,41 @@
       "readme_claim": "Domain-labelled routing testbed",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2604.07030",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "dpo_offline",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/dpo_offline.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "compute_diffusion_dpo_loss",
+        "DPOOfflineObjective"
+      ],
+      "config_keys": [
+        "training.offline_cache_path",
+        "training.dpo_beta"
+      ],
+      "disabled_config": {
+        "training.offline_cache_path": "",
+        "training.dpo_beta": 100.0
+      },
+      "contract_paths": [
+        "tests/test_dpo_offline_objective.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Offline Diffusion-DPO objective (dpo_offline)",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -2031,6 +2249,41 @@
       "readme_claim": "Expert-branch feature caching",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2606.15615",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "expert_cache_hysteresis",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertDeviceCache"
+      ],
+      "config_keys": [
+        "memory.expert_device_cache_hysteresis_ratio",
+        "memory.expert_device_cache_hysteresis_margin"
+      ],
+      "disabled_config": {
+        "memory.expert_device_cache_hysteresis_ratio": 1.0,
+        "memory.expert_device_cache_hysteresis_margin": 0.0
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/device_residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Expert cache hysteresis",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -2710,6 +2963,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "flashinfer_sm12x_nvfp4_pdl",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "_execute_sm12x_pdl"
+      ],
+      "config_keys": [
+        "memory.moe_kernel_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_kernel_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/flashinfer_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "readme_claim": "FlashInfer SM12x NVFP4 PDL",
+      "readme_claims": [],
+      "provenance": "https://github.com/flashinfer-ai/flashinfer/pull/6510",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fp32_router_master_parameters",
       "kind": "moe_policy",
       "owner": "mirai/core/training/optim/router_fp32_master.py",
@@ -2807,39 +3095,6 @@
       "readme_claim": "FP4 training references",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.39032; https://arxiv.org/abs/2607.24953; https://arxiv.org/abs/2610.32229; https://arxiv.org/abs/2610.24343; https://arxiv.org/abs/2609.33601; https://arxiv.org/abs/2601.22813",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "theseus_qad_for_routed_experts",
-      "kind": "training_policy",
-      "owner": "mirai/core/training/policies/theseus_qad.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "TheseusTrainingPolicy"
-      ],
-      "config_keys": [
-        "training.policy_options"
-      ],
-      "disabled_config": {
-        "training.policy_options": {}
-      },
-      "contract_paths": [
-        "mirai/core/training/policies/contracts/theseus_qad.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "mirai/core/training/objectives/fp4_training_recipe.py",
-      "readme_claim": "Theseus QAD for routed experts",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2609.33601",
       "promotion_evidence": ""
     },
     {
@@ -2986,6 +3241,44 @@
       "readme_claim": "Gated expert MLP reference",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2609.04244",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "fused_gguf_iq1_grouped_expert_projection",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "grouped_gguf_projection"
+      ],
+      "config_keys": [
+        "memory.expert_fused_iq1",
+        "memory.frozen_weight_quantization"
+      ],
+      "disabled_config": {
+        "memory.expert_fused_iq1": false,
+        "memory.frozen_weight_quantization": "none"
+      },
+      "contract_paths": [
+        "tests/test_spinquant_and_fused_iq1.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/gguf_quant.py",
+      "readme_claim": "Fused GGUF IQ1 grouped expert projection",
+      "readme_claims": [],
+      "provenance": "https://github.com/ggml-org/llama.cpp",
       "promotion_evidence": ""
     },
     {
@@ -3278,40 +3571,6 @@
       "promotion_evidence": ""
     },
     {
-      "name": "grouped_native_adamw",
-      "kind": "generic",
-      "owner": "mirai/core/training/optim/optimizer.py",
-      "check": "training_optim",
-      "invariants": [
-        "owner",
-        "documentation",
-        "default_path",
-        "persistence",
-        "config",
-        "gradients"
-      ],
-      "symbols": [
-        "_grouped_adamw"
-      ],
-      "config_keys": [
-        "optimizer.type"
-      ],
-      "disabled_config": {
-        "optimizer.type": "adamw"
-      },
-      "contract_paths": [
-        "tests/test_optimizer_contract.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/optim/optimizer.py",
-      "readme_claim": "Grouped native AdamW",
-      "readme_claims": [],
-      "provenance": "https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW.html",
-      "promotion_evidence": ""
-    },
-    {
       "name": "generic_training_math",
       "kind": "generic",
       "owner": "mirai/core/training/objectives/engine.py",
@@ -3523,6 +3782,40 @@
       "readme_claim": "Grouped adjugate experts",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2508.07785; https://github.com/inclusionAI/GroveMoE",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "grouped_native_adamw",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/optimizer.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "documentation",
+        "default_path",
+        "persistence",
+        "config",
+        "gradients"
+      ],
+      "symbols": [
+        "_grouped_adamw"
+      ],
+      "config_keys": [
+        "optimizer.type"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw"
+      },
+      "contract_paths": [
+        "tests/test_optimizer_contract.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/optimizer.py",
+      "readme_claim": "Grouped native AdamW",
+      "readme_claims": [],
+      "provenance": "https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW.html",
       "promotion_evidence": ""
     },
     {
@@ -3788,6 +4081,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "int4_block128_boundary_codec",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "estimate_boundary_codec_bytes",
+        "plan_replay_anchors",
+        "plan_tiered_checkpoints"
+      ],
+      "config_keys": [
+        "training.layerwise_boundary_codec"
+      ],
+      "disabled_config": {
+        "training.layerwise_boundary_codec": "bf16"
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "INT4 FWHT-128 layerwise boundary codec",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "intra_block_routed_expert_offload",
       "kind": "residency",
       "owner": "mirai/core/training/residency/block_swap.py",
@@ -3817,6 +4145,51 @@
       "optimized": true,
       "reference_path": "mirai/core/training/residency/block_swap.py",
       "readme_claim": "Intra-block routed expert offload",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "ladder_side_tuning",
+      "kind": "adapter",
+      "owner": "mirai/core/moe/adaptation/ladder_side.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "LadderSideConfig",
+        "LadderSideExecutionTrace",
+        "LadderSideBlock",
+        "LadderSideNetwork"
+      ],
+      "config_keys": [
+        "adapter.ladder_side_enabled",
+        "adapter.ladder_side_mode",
+        "adapter.ladder_side_dim",
+        "adapter.ladder_side_stride",
+        "adapter.ladder_side_dropout"
+      ],
+      "disabled_config": {
+        "adapter.ladder_side_enabled": false,
+        "adapter.ladder_side_mode": "standalone",
+        "adapter.ladder_side_dim": 256,
+        "adapter.ladder_side_stride": 1,
+        "adapter.ladder_side_dropout": 0.0
+      },
+      "contract_paths": [
+        "tests/test_ladder_side_tuning.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Ladder-Side Tuning adapter (ladder_side_tuning)",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -3854,6 +4227,105 @@
       "readme_claim": "Latent wavelet supervision",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2604.12163",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "layerwise_microbatch_accumulation",
+      "kind": "generic",
+      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LayerwiseMicrobatchAdapter",
+        "LayerwiseMicrobatchConfig",
+        "LayerwiseBoundaryStore",
+        "RoutingRecord",
+        "execute_layerwise_microbatches"
+      ],
+      "config_keys": [
+        "training.grad_accum_schedule",
+        "training.layerwise_microbatch_window",
+        "training.layerwise_boundary_codec",
+        "training.layerwise_boundary_budget_gib",
+        "training.layerwise_spill_dir",
+        "training.layerwise_spill_layers",
+        "training.layerwise_spill_window_mib",
+        "training.layerwise_spill_run_mib",
+        "training.layerwise_joint_host_budget_gib",
+        "training.layerwise_boundary_prefetch",
+        "training.layerwise_route_local_replay",
+        "training.layerwise_auto_window",
+        "training.layerwise_checkpoint_interval",
+        "training.layerwise_replay_costs_ms",
+        "training.layerwise_checkpoint_transfer_ms",
+        "training.layerwise_replay_read_ms_per_mib",
+        "training.layerwise_replay_read_basis",
+        "training.layerwise_moe_reconstruction_mib",
+        "training.layerwise_pinned_boundary_layers",
+        "training.layerwise_skip_frozen_prefix",
+        "training.layerwise_backward_lookahead",
+        "training.layerwise_packed_reuse_mib",
+        "training.layerwise_prefer_device_rows",
+        "training.layerwise_device_return_costs",
+        "training.layerwise_device_reuse_calibrate",
+        "training.layerwise_chunked_layer_union_experts",
+        "training.layerwise_window_prefetch_mib",
+        "training.layerwise_window_prefetch_policy",
+        "training.layerwise_window_page_costs",
+        "training.layerwise_vram_tail_layers",
+        "training.layerwise_host_head_layers",
+        "training.layerwise_rng_mode"
+      ],
+      "disabled_config": {
+        "training.grad_accum_schedule": "sequential",
+        "training.layerwise_microbatch_window": 0,
+        "training.layerwise_boundary_codec": "bf16",
+        "training.layerwise_boundary_budget_gib": 0.0,
+        "training.layerwise_spill_dir": "",
+        "training.layerwise_spill_layers": 0,
+        "training.layerwise_spill_window_mib": 0,
+        "training.layerwise_spill_run_mib": 0,
+        "training.layerwise_joint_host_budget_gib": 0.0,
+        "training.layerwise_boundary_prefetch": false,
+        "training.layerwise_route_local_replay": false,
+        "training.layerwise_auto_window": false,
+        "training.layerwise_checkpoint_interval": 1,
+        "training.layerwise_replay_costs_ms": [],
+        "training.layerwise_checkpoint_transfer_ms": [],
+        "training.layerwise_replay_read_ms_per_mib": 0.0,
+        "training.layerwise_replay_read_basis": "logical",
+        "training.layerwise_moe_reconstruction_mib": 0,
+        "training.layerwise_pinned_boundary_layers": -1,
+        "training.layerwise_skip_frozen_prefix": false,
+        "training.layerwise_backward_lookahead": 1,
+        "training.layerwise_packed_reuse_mib": 0,
+        "training.layerwise_prefer_device_rows": false,
+        "training.layerwise_device_return_costs": [],
+        "training.layerwise_device_reuse_calibrate": false,
+        "training.layerwise_chunked_layer_union_experts": 0,
+        "training.layerwise_window_prefetch_mib": 0,
+        "training.layerwise_window_prefetch_policy": "first_use",
+        "training.layerwise_window_page_costs": [],
+        "training.layerwise_vram_tail_layers": 0,
+        "training.layerwise_host_head_layers": 0,
+        "training.layerwise_rng_mode": "strict_rng_free"
+      },
+      "contract_paths": [
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Layer-wise microbatch accumulation",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -4116,6 +4588,44 @@
       "promotion_evidence": ""
     },
     {
+      "name": "lora_muon_hybrid",
+      "kind": "generic",
+      "owner": "mirai/core/training/optim/lora_muon.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "LoRAMuonHybrid",
+        "lora_muon_factor_directions_batched",
+        "estimate_lora_muon_hybrid_state_bytes"
+      ],
+      "config_keys": [
+        "optimizer.type",
+        "optimizer.router_lr_scale"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw",
+        "optimizer.router_lr_scale": 1.0
+      },
+      "contract_paths": [
+        "tests/test_lora_muon_hybrid.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/lora_muon.py",
+      "readme_claim": "Hybrid vectorized LoRA-Muon optimizer (lora_muon_hybrid)",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2606.12921",
+      "promotion_evidence": ""
+    },
+    {
       "name": "low_rank_activation_compression",
       "kind": "residency",
       "owner": "mirai/core/training/residency/activation_compression.py",
@@ -4324,6 +4834,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_expert_read_merging",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertReadPlan"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed expert read merging",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2509.07379",
+      "promotion_evidence": ""
+    },
+    {
       "name": "magi2_first_frame_conditioning",
       "kind": "inference",
       "owner": "mirai/core/models/magi2_preview/conditioning.py",
@@ -4352,25 +4895,6 @@
       "optimized": false,
       "reference_path": "mirai/core/models/magi2_preview/conditioning.py",
       "readme_claim": "MAGI-2 first-frame image conditioning",
-      "readme_claims": [],
-      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_tiled_attention_training",
-      "kind": "generic",
-      "owner": "mirai/core/models/magi2_preview/tiled_attention.py",
-      "check": "model_family",
-      "invariants": ["owner", "config", "default_path", "reference_parity", "gradients", "documentation"],
-      "symbols": ["Magi2TiledAttentionBackend"],
-      "config_keys": ["model.params.family_params"],
-      "disabled_config": {"model.params.family_params": {}},
-      "contract_paths": ["tests/test_magi2_attention_training.py", "tests/test_magi2_preview_contract.py"],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
-      "readme_claim": "Tiled MAGI-2 attention with sink gradients",
       "readme_claims": [],
       "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
       "promotion_evidence": ""
@@ -4602,6 +5126,46 @@
       "readme_claim": "Hybrid CPU/CUDA packed expert execution",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_inference_decoupled_topk",
+      "kind": "routing_topology",
+      "owner": "mirai/core/models/magi2_preview/inference_topk.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2InferenceTopKSchedule",
+        "Magi2InferenceTopKLayerTelemetry",
+        "parse_moe_inference_topk_schedule"
+      ],
+      "config_keys": [
+        "inference.moe_inference_topk",
+        "inference.moe_inference_norm_topk",
+        "inference.moe_inference_topk_schedule"
+      ],
+      "disabled_config": {
+        "inference.moe_inference_topk": 0,
+        "inference.moe_inference_norm_topk": 0,
+        "inference.moe_inference_topk_schedule": ""
+      },
+      "contract_paths": [
+        "tests/test_magi2_inference_decoupled_topk.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Inference-decoupled MAGI-2 top-k",
+      "readme_claims": [],
+      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
       "promotion_evidence": ""
     },
     {
@@ -4930,6 +5494,88 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_packed_grouped_swiglu",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2QuantizedGroupedMoEBackend"
+      ],
+      "config_keys": [
+        "model.params.family_params",
+        "memory.moe_packed_backward",
+        "memory.moe_activation_quant",
+        "memory.moe_packed_autotune_warmup",
+        "memory.moe_capture_packed_compute_island",
+        "memory.moe_packed_graph_ring_depth"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {},
+        "memory.moe_packed_backward": "reference",
+        "memory.moe_activation_quant": "none",
+        "memory.moe_packed_autotune_warmup": false,
+        "memory.moe_capture_packed_compute_island": false,
+        "memory.moe_packed_graph_ring_depth": 1
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_packed_moe_runtime.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Packed MAGI-2 grouped SwiGLU",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_packed_lora_fusion",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "_packed_tile"
+      ],
+      "config_keys": [
+        "model.params.family_params",
+        "adapter.target_preset"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {},
+        "adapter.target_preset": "attn_only"
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_preview_contract.py",
+        "tests/test_packed_moe_runtime.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Packed LoRA projection fusion",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "magi2_preview",
       "kind": "model_family",
       "owner": "mirai/core/models/magi2_preview/pipeline.py",
@@ -5000,6 +5646,41 @@
       "optimized": true,
       "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
       "readme_claim": "Paired MAGI-2 Preview CFG",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_ready_surrogate",
+      "kind": "routing_topology",
+      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "held_out_evidence",
+        "documentation"
+      ],
+      "symbols": [
+        "ready_surrogate_scope"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
+      "readme_claim": "Experimental cache-ready expert substitution",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -5077,6 +5758,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_segment_window",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/layerwise_adapter.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2SegmentWindow"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Segment-major expert training",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "magi2_shared_basis_expert_storage",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/magi2_preview/basis_experts.py",
@@ -5106,6 +5822,43 @@
       "optimized": false,
       "reference_path": "",
       "readme_claim": "MAGI-2 shared-basis expert storage",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_shared_expert_overlap",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/quantized_experts.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "overlap_shared_experts"
+      ],
+      "config_keys": [
+        "model.params.family_params",
+        "memory.packed_stream_prefetch_depth"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {},
+        "memory.packed_stream_prefetch_depth": 0
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
+      "readme_claim": "Shared expert overlap with packed transfers",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -5141,6 +5894,79 @@
       "readme_claim": "Spatial TurboVAE decoding",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "magi2_tiled_attention_training",
+      "kind": "generic",
+      "owner": "mirai/core/models/magi2_preview/tiled_attention.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2TiledAttentionBackend"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "tests/test_magi2_attention_training.py",
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
+      "readme_claim": "Tiled MAGI-2 attention with sink gradients",
+      "readme_claims": [],
+      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "maskdit_token_masking",
+      "kind": "generic",
+      "owner": "mirai/core/training/masking.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TokenMaskPlan",
+        "build_token_mask_plan",
+        "effective_maskdit_mask_ratio"
+      ],
+      "config_keys": [
+        "training.maskdit_mask_ratio",
+        "training.maskdit_unmasked_tail_fraction"
+      ],
+      "disabled_config": {
+        "training.maskdit_mask_ratio": 0.0,
+        "training.maskdit_unmasked_tail_fraction": 0.15
+      },
+      "contract_paths": [
+        "tests/test_maskdit_token_masking.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/masking.py",
+      "readme_claim": "Provider-owned MaskDiT token masking (maskdit_token_masking)",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2305.08842",
       "promotion_evidence": ""
     },
     {
@@ -5353,6 +6179,81 @@
       "promotion_evidence": ""
     },
     {
+      "name": "moe_device_group_offsets",
+      "kind": "moe_policy",
+      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "DeviceGroupOffsetTable",
+        "build_device_group_offsets"
+      ],
+      "config_keys": [
+        "memory.moe_device_group_offsets"
+      ],
+      "disabled_config": {
+        "memory.moe_device_group_offsets": false
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
+      "readme_claim": "Device-side MoE group offset tables",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "moe_routing_canaries",
+      "kind": "monitoring",
+      "owner": "mirai/core/moe/monitoring/health.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "TimestepBucketMetricAccumulator",
+        "activation_outlier_tail_fraction",
+        "combine_weight_scale_metrics",
+        "expert_output_norm_ratios",
+        "fp32_routing_flip_rate",
+        "load_max_violation",
+        "max_tokens_per_expert"
+      ],
+      "config_keys": [
+        "model.params.moe_routing_canaries"
+      ],
+      "disabled_config": {
+        "model.params.moe_routing_canaries": false
+      },
+      "contract_paths": [
+        "tests/test_moe_canaries_and_ptq_audit.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Experimental routing canaries",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "moe_token_chunk_checkpointing",
       "kind": "training_policy",
       "owner": "mirai/core/moe/runtime/token_chunking.py",
@@ -5387,6 +6288,49 @@
       "promotion_evidence": ""
     },
     {
+      "name": "moe_training_prefetch",
+      "kind": "residency",
+      "owner": "mirai/core/moe/runtime/training_prefetch.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "BackwardExpertOraclePrefetcher",
+        "TimestepExpertWarmupPlanner",
+        "OnlineLookaheadRouterProbe"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backward_oracle_depth",
+        "memory.packed_stream_backward_budget_mib",
+        "memory.packed_stream_adaptive_backward",
+        "memory.packed_stream_timestep_warmup_bins",
+        "memory.packed_stream_online_lookahead_rank"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backward_oracle_depth": 0,
+        "memory.packed_stream_backward_budget_mib": 0,
+        "memory.packed_stream_adaptive_backward": false,
+        "memory.packed_stream_timestep_warmup_bins": 0,
+        "memory.packed_stream_online_lookahead_rank": 0
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/training_prefetch.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed-stream training prefetch",
+      "readme_claims": [],
+      "provenance": "MiniMax-AI/MFlashKV rolling timestep union and detached lookahead selector",
+      "promotion_evidence": ""
+    },
+    {
       "name": "momentum_anchored_orthogonal_projection",
       "kind": "training_policy",
       "owner": "mirai/core/training/policies/momentum_anchor.py",
@@ -5417,6 +6361,74 @@
       "readme_claim": "Momentum-anchored gradient projection",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2607.00293",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "mxfp4_sequence_v_triton_fused",
+      "kind": "inference",
+      "owner": "mirai/core/models/lowbit_dit_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "mxfp4_sequence_v_triton_fused_attention"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/mxfp4_native_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/lowbit_dit_attention.py",
+      "readme_claim": "MXFP4 fused sequence attention",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "mxfp4_sequence_v_triton_pnq",
+      "kind": "inference",
+      "owner": "mirai/core/models/lowbit_dit_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "mxfp4_sequence_v_triton_pnq_attention"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/mxfp4_native_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/lowbit_dit_attention.py",
+      "readme_claim": "MXFP4 staged PNQ Triton attention",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -5613,6 +6625,110 @@
       "promotion_evidence": ""
     },
     {
+      "name": "offline_teacher_cache",
+      "kind": "generic",
+      "owner": "mirai/core/persistence/offline_teacher_cache.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "CacheConsumerKind",
+        "CacheLineageSpec",
+        "OfflineTeacherCacheWriter",
+        "OfflineTeacherCacheReader"
+      ],
+      "config_keys": [
+        "training.offline_cache_path"
+      ],
+      "disabled_config": {
+        "training.offline_cache_path": ""
+      },
+      "contract_paths": [
+        "tests/test_offline_teacher_cache.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Sharded offline teacher and reference cache (offline_teacher_cache)",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "offline_teacher_distill",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/offline_distill.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "OfflineTeacherDistillObjective"
+      ],
+      "config_keys": [
+        "training.offline_cache_path"
+      ],
+      "disabled_config": {
+        "training.offline_cache_path": ""
+      },
+      "contract_paths": [
+        "tests/test_offline_distill_and_videorepa.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Offline teacher velocity distillation (offline_teacher_distill)",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "open_vc_online_grouping",
+      "kind": "inference",
+      "owner": "mirai/core/models/open_vc_attention.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "open_vc_attention",
+        "open_vc_reference"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/open_vc_attention.py",
+        "mirai/core/inference/contracts/open_vc_attention_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/open_vc_attention.py",
+      "readme_claim": "Open-VC attention backend",
+      "readme_claims": [],
+      "provenance": "https://github.com/MachGen/open-vc-attention/tree/2e03d3eae851c08f1d4877f4304c27529f7d73a8",
+      "promotion_evidence": ""
+    },
+    {
       "name": "optimized_mixture_basis_expert_compression",
       "kind": "artifact_transform",
       "owner": "mirai/core/models/compressed_weights/factorization/mixture_basis_artifact.py",
@@ -5779,6 +6895,186 @@
       "promotion_evidence": ""
     },
     {
+      "name": "packed_io_uring_batch",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "MiraiUringReadOp",
+        "RollingIoUringMissRing",
+        "IoUringPackedShardReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_backend",
+        "memory.packed_stream_io_uring_flags"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_backend": "staged",
+        "memory.packed_stream_io_uring_flags": []
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Batched io_uring packed reads",
+      "readme_claims": [],
+      "provenance": "MiniMax-AI/MFlashKV split submit/finish and QoS separation",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_cache_eviction",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_cache.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedStreamHostCache"
+      ],
+      "config_keys": [
+        "memory.packed_stream_cache_eviction",
+        "memory.packed_stream_share_host_runs",
+        "memory.packed_stream_cache_pinned_fraction"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_cache_eviction": "lru",
+        "memory.packed_stream_share_host_runs": false,
+        "memory.packed_stream_cache_pinned_fraction": 0.0
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Scan-resistant packed-stream cache eviction",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_lossless_pages",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_pages.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedPageReader",
+        "prepare_packed_pages"
+      ],
+      "config_keys": [
+        "memory.packed_stream_lossless_pages"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_lossless_pages": false
+      },
+      "contract_paths": [
+        "tests/test_magi2_nf4_experts.py",
+        "tests/test_magi2_packed_reuse.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "readme_claim": "Lossless packed pages",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_overlap_telemetry",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PackedStreamOverlapTelemetry"
+      ],
+      "config_keys": [
+        "memory.packed_stream_overlap_telemetry"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_overlap_telemetry": false
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Packed-stream overlap telemetry",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "packed_stream_zero_copy_arena",
+      "kind": "residency",
+      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "allocate_aligned_uint8_tensor",
+        "_PersistentWaveArena",
+        "DirectPackedShardReader"
+      ],
+      "config_keys": [
+        "memory.packed_stream_persistent_wave_arena",
+        "memory.packed_stream_zero_copy_reads"
+      ],
+      "disabled_config": {
+        "memory.packed_stream_persistent_wave_arena": false,
+        "memory.packed_stream_zero_copy_reads": false
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Persistent wave arena and zero-copy O_DIRECT reads",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "pact_nvfp4_lora_dataflow",
       "kind": "adapter",
       "owner": "mirai/core/models/compressed_weights/execution/pact_nvfp4_lora.py",
@@ -5885,6 +7181,79 @@
       "readme_claim": "Pairwise expert-combination balancing",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2503.16057",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "per_expert_svd_factors",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/factorization/expert_svd.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertSVDPhysicalWeightProvider"
+      ],
+      "config_keys": [
+        "model.params.expert_weight_compression"
+      ],
+      "disabled_config": {
+        "model.params.expert_weight_compression": "off"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/expert_svd.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/compressed_weights/execution/expert_svd.py",
+      "readme_claim": "Per-expert SVD factors",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.31869",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "perft_e_parallel_expert_lora",
+      "kind": "adapter",
+      "owner": "mirai/core/moe/adaptation/perft_e.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "PerftEAdapter"
+      ],
+      "config_keys": [
+        "adapter.perft_e_enabled",
+        "adapter.perft_e_experts",
+        "adapter.perft_e_top_k",
+        "adapter.perft_e_rank"
+      ],
+      "disabled_config": {
+        "adapter.perft_e_enabled": false,
+        "adapter.perft_e_experts": 0
+      },
+      "contract_paths": [
+        "tests/test_activation_compression_esft_perft_e.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Parallel expert low-rank adaptation",
+      "readme_claims": [],
+      "provenance": "https://aclanthology.org/2026.findings-eacl.232/",
       "promotion_evidence": ""
     },
     {
@@ -6084,6 +7453,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "preserve_input_audio",
+      "kind": "inference",
+      "owner": "mirai/core/inference/session.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "_remux_input_audio"
+      ],
+      "config_keys": [
+        "inference.preserve_input_audio"
+      ],
+      "disabled_config": {
+        "inference.preserve_input_audio": false
+      },
+      "contract_paths": [
+        "tests/test_inference_audio_remux.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Input audio preservation",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "progressive_lower_layer_sparsification",
       "kind": "routing_topology",
       "owner": "mirai/core/moe/routing/progressive_sparsification.py",
@@ -6191,6 +7593,43 @@
       "readme_claim": "Experimental PyTorch GEMM and graph options",
       "readme_claims": [],
       "provenance": "https://docs.pytorch.org/docs/main/generated/torch.nn.functional.grouped_mm.html",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "rare_expert_ptq_degradation_audit",
+      "kind": "artifact_transform",
+      "owner": "mirai/core/moe/calibration/contrast_precision.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "audit_rare_expert_ptq_degradation",
+        "apply_min_calibration_coverage_fallback",
+        "highest_precision_candidate_format"
+      ],
+      "config_keys": [
+        "memory.expert_ptq_rare_audit",
+        "memory.expert_ptq_min_calibration_tokens"
+      ],
+      "disabled_config": {
+        "memory.expert_ptq_rare_audit": false,
+        "memory.expert_ptq_min_calibration_tokens": 0
+      },
+      "contract_paths": [
+        "tests/test_moe_canaries_and_ptq_audit.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Rare-expert PTQ audit",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -7115,6 +8554,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "scoped_weight_lease_validation",
+      "kind": "runtime_guard",
+      "owner": "mirai/core/models/compressed_weights/packed/fixed_cuda_arena.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "ArenaGenerationMismatchError",
+        "ArenaSlotLease",
+        "ScopedWeightBorrowScope",
+        "scoped_weight_borrow_scope",
+        "guard_scoped_saved_tensors"
+      ],
+      "config_keys": [
+        "training.layerwise_scoped_weight_borrow"
+      ],
+      "disabled_config": {
+        "training.layerwise_scoped_weight_borrow": false
+      },
+      "contract_paths": [
+        "tests/test_scoped_weight_lease_contract.py",
+        "tests/test_magi2_packed_reuse.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Scoped packed weight leases",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "selected_expert_matrix_optimization",
       "kind": "adapter",
       "owner": "mirai/core/training/optim/selected_expert_muon.py",
@@ -7352,6 +8828,88 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sharq_native_sparse_pair48_cusparselt",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "SharQBackend",
+        "sharq_cusparselt_sparse_product"
+      ],
+      "config_keys": [
+        "memory.sharq_activation_decomp",
+        "memory.sharq_selector",
+        "memory.moe_gemm_backend_forward"
+      ],
+      "disabled_config": {
+        "memory.sharq_activation_decomp": false,
+        "memory.sharq_selector": "element24",
+        "memory.moe_gemm_backend_forward": ""
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py",
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
+      "readme_claim": "Optional cuSPARSELt pair48 SharQ",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2606.26587",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sharq_native_sparse_pair48_triton",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "SharQBackend",
+        "sharq_triton_sparse_product"
+      ],
+      "config_keys": [
+        "memory.sharq_activation_decomp",
+        "memory.sharq_selector",
+        "memory.moe_gemm_backend_forward"
+      ],
+      "disabled_config": {
+        "memory.sharq_activation_decomp": false,
+        "memory.sharq_selector": "element24",
+        "memory.moe_gemm_backend_forward": ""
+      },
+      "contract_paths": [
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py",
+        "mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
+      "readme_claim": "Mirai-native compact pair48 Triton SharQ",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2606.26587",
+      "promotion_evidence": ""
+    },
+    {
       "name": "sharq_sparse_dense_fp4_activation",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
@@ -7539,41 +9097,6 @@
       "promotion_evidence": ""
     },
     {
-      "name": "flashinfer_sm12x_nvfp4_pdl",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "_execute_sm12x_pdl"
-      ],
-      "config_keys": [
-        "memory.moe_kernel_backend"
-      ],
-      "disabled_config": {
-        "memory.moe_kernel_backend": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/contracts/flashinfer_moe.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
-      "readme_claim": "FlashInfer SM12x NVFP4 PDL",
-      "readme_claims": [],
-      "provenance": "https://github.com/flashinfer-ai/flashinfer/pull/6510",
-      "promotion_evidence": ""
-    },
-    {
       "name": "sm120_flashinfer_grouped_nvfp4",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
@@ -7606,6 +9129,45 @@
       "readme_claim": "FlashInfer grouped NVFP4 GEMM",
       "readme_claims": [],
       "provenance": "https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/tests/gemm/test_group_gemm_fp4.py",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sm120_fp8_dx_backward",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "sm120_fp8_dx_blockwise",
+        "sm120_fp8_dx_nvfp4",
+        "sm120_grouped_fp8_dx_nvfp4",
+        "sm120_grouped_fp8_dx_from_dense_weights"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_dx"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_dx": ""
+      },
+      "contract_paths": [
+        "tests/test_sm120_dx_backward_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "readme_claim": "SM120 FP8 dX backward for FP8 and NVFP4 frozen weights",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -7643,6 +9205,43 @@
       "readme_claim": "Routed FP8/FP4 reference",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.16219; https://github.com/flashinfer-ai/flashinfer/blob/ebf047a43bf84a2d0a635d25c697b51f4addded9/flashinfer/gemm/gemm_base.py",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sm120_nvfp4_fwd_w4a16_bwd",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "sm120_grouped_forward_w4a16_backward",
+        "grouped_fp4_w4a16_dx_reference"
+      ],
+      "config_keys": [
+        "memory.moe_gemm_backend_dx"
+      ],
+      "disabled_config": {
+        "memory.moe_gemm_backend_dx": ""
+      },
+      "contract_paths": [
+        "tests/test_sm120_dx_backward_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
+      "readme_claim": "SM120 NVFP4 forward with fused Triton W4A16 dX backward",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -7946,6 +9545,78 @@
       "promotion_evidence": ""
     },
     {
+      "name": "stratified_adaptive_timestep_curriculum",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/sampling.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "StratifiedScheduledTimestepSampler",
+        "build_timestep_sampler"
+      ],
+      "config_keys": [
+        "training.timestep_stratified",
+        "training.timestep_schedule",
+        "training.curriculum"
+      ],
+      "disabled_config": {
+        "training.timestep_stratified": false,
+        "training.timestep_schedule": "",
+        "training.curriculum": {}
+      },
+      "contract_paths": [
+        "tests/test_stratified_adaptive_timestep_curriculum.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/training/objectives/sampling.py",
+      "readme_claim": "Stratified and adaptive timestep sampling with progress curriculum",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "stream_disk_direct_shards",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tensor_residency.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ImmutableModuleResidency"
+      ],
+      "config_keys": [
+        "memory.stream_disk_direct_shards"
+      ],
+      "disabled_config": {
+        "memory.stream_disk_direct_shards": false
+      },
+      "contract_paths": [
+        "tests/test_vidu_s3_direct_shards.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/tensor_residency.py",
+      "readme_claim": "Direct shard disk residency",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "structured_2_4_expert_execution",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/quantization/structured_sparsity.py",
@@ -8091,6 +9762,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "tape_sac_dependency_search",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TapeSACController"
+      ],
+      "config_keys": [
+        "memory.tape_sac_dependency_search"
+      ],
+      "disabled_config": {
+        "memory.tape_sac_dependency_search": false
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/tape_sac.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "TapeSAC dependency search",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2307.01236",
+      "promotion_evidence": ""
+    },
+    {
       "name": "tape_sac_pareto_checkpointing",
       "kind": "residency",
       "owner": "mirai/core/training/residency/tape_sac.py",
@@ -8123,6 +9829,43 @@
       "readme_claim": "TapeSAC activation checkpointing",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2611.04897",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "tape_sac_recompute_moe_act",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "_MOE_ACT_PURE_OPS",
+        "TapeSACController",
+        "make_tape_sac_controller"
+      ],
+      "config_keys": [
+        "memory.tape_sac_recompute_moe_act"
+      ],
+      "disabled_config": {
+        "memory.tape_sac_recompute_moe_act": false
+      },
+      "contract_paths": [
+        "tests/test_tape_sac_moe_act_and_loss_spike.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "TapeSAC MoE activation recompute",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -8173,6 +9916,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "theseus_qad_for_routed_experts",
+      "kind": "training_policy",
+      "owner": "mirai/core/training/policies/theseus_qad.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "TheseusTrainingPolicy"
+      ],
+      "config_keys": [
+        "training.policy_options"
+      ],
+      "disabled_config": {
+        "training.policy_options": {}
+      },
+      "contract_paths": [
+        "mirai/core/training/policies/contracts/theseus_qad.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/training/objectives/fp4_training_recipe.py",
+      "readme_claim": "Theseus QAD for routed experts",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.33601",
+      "promotion_evidence": ""
+    },
+    {
       "name": "timestep_expert_choice_capacity",
       "kind": "routing_topology",
       "owner": "mirai/core/moe/routing/timestep_capacity.py",
@@ -8211,6 +9987,52 @@
       "readme_claim": "Timestep-dependent Expert-Choice capacity",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2604.01622",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "timestep_loss_spike_guard",
+      "kind": "runtime_guard",
+      "owner": "mirai/core/training/runtime/loss_spike.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "LossSpikeConfig",
+        "LossSpikeDecision",
+        "TimestepLossSpikeDetector",
+        "StepRollbackState",
+        "capture_step_rollback_state",
+        "restore_step_rollback_state"
+      ],
+      "config_keys": [
+        "training.loss_spike_detection",
+        "training.loss_spike_zscore_threshold",
+        "training.loss_spike_grad_norm_multiplier",
+        "training.loss_spike_warmup_steps",
+        "training.loss_spike_timestep_buckets"
+      ],
+      "disabled_config": {
+        "training.loss_spike_detection": "off",
+        "training.loss_spike_zscore_threshold": 6.0,
+        "training.loss_spike_grad_norm_multiplier": 5.0,
+        "training.loss_spike_warmup_steps": 20,
+        "training.loss_spike_timestep_buckets": 8
+      },
+      "contract_paths": [
+        "tests/test_tape_sac_moe_act_and_loss_spike.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Timestep-aware loss-spike guard",
+      "readme_claims": [],
+      "provenance": "",
       "promotion_evidence": ""
     },
     {
@@ -8411,6 +10233,78 @@
       "promotion_evidence": ""
     },
     {
+      "name": "trainable_vsqa_attention_curriculum",
+      "kind": "adapter",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "adapters",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "VSQATrainingPolicy",
+        "VSQACoarseGate",
+        "vsqa_training_attention"
+      ],
+      "config_keys": [
+        "model.params.vsqa_training"
+      ],
+      "disabled_config": {
+        "model.params.vsqa_training": false
+      },
+      "contract_paths": [
+        "mirai/core/models/adapters/contracts/vsqa_training.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "Trainable VSQA attention curriculum",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2611.33268",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "training_unified_paged_pool",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/unified_paged_pool.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "PageGenerationMismatchError",
+        "TrainingPagedPoolManager",
+        "borrow_weight_lease",
+        "step_scope"
+      ],
+      "config_keys": [
+        "memory.unified_paged_vram_pool_training"
+      ],
+      "disabled_config": {
+        "memory.unified_paged_vram_pool_training": false
+      },
+      "contract_paths": [
+        "tests/test_scoped_weight_lease_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Training paged VRAM pool",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "triton_counting_sort_dispatch",
       "kind": "compressed_weight",
       "owner": "mirai/core/models/compressed_weights/execution/dispatch_preprocess.py",
@@ -8443,6 +10337,151 @@
       "readme_claim": "Triton counting-sort dispatch",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "triton_csr_bsa_executor",
+      "kind": "inference",
+      "owner": "mirai/core/models/bsa_execution_planner.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "_execute_triton_csr"
+      ],
+      "config_keys": [
+        "inference.bsa_execution_planner"
+      ],
+      "disabled_config": {
+        "inference.bsa_execution_planner": "off"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/bsa_execution_planner.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
+      "readme_claim": "Triton CSR block-sparse execution",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "triton_packed_nvfp4_gated_moe",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/triton_packed_gated_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "TritonPackedNVFP4GatedKernel",
+        "NVFP4ProjectionPayload"
+      ],
+      "config_keys": [
+        "memory.moe_fused_gated_mlp",
+        "memory.moe_fused_gated_mlp_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_fused_gated_mlp": false,
+        "memory.moe_fused_gated_mlp_backend": "reference"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/cudnn_gated_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "readme_claim": "Experimental packed NVFP4 gated experts",
+      "readme_claims": [],
+      "provenance": "https://triton-lang.org/main/python-api/generated/triton.language.dot_scaled.html",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "triton_pdl_gated_moe",
+      "kind": "compressed_weight",
+      "owner": "mirai/core/moe/runtime/triton_gated_moe.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "TritonPDLGatedKernel",
+        "gated_moe_triton_pdl"
+      ],
+      "config_keys": [
+        "memory.moe_fused_gated_mlp",
+        "memory.moe_fused_gated_mlp_backend"
+      ],
+      "disabled_config": {
+        "memory.moe_fused_gated_mlp": false,
+        "memory.moe_fused_gated_mlp_backend": "reference"
+      },
+      "contract_paths": [
+        "mirai/core/moe/contracts/cudnn_gated_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
+      "readme_claim": "Experimental Triton PDL SwiGLU7/SiLU gated MoE",
+      "readme_claims": [],
+      "provenance": "https://triton-lang.org/main/python-api/triton.language.extra.cuda.html",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "triton_zen_efq_pv_state",
+      "kind": "inference",
+      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "native_vsqa_triton_efq_attention",
+        "native_vsqa_triton_efq_status"
+      ],
+      "config_keys": [
+        "model.attention_backend"
+      ],
+      "disabled_config": {
+        "model.attention_backend": "auto"
+      },
+      "contract_paths": [
+        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
+      "readme_claim": "Triton-fused NVFP4 VSQA EFQ/PV state",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2609.09721",
       "promotion_evidence": ""
     },
     {
@@ -8514,6 +10553,205 @@
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
+    },
+    {
+      "name": "unified_residency_boundary_budget",
+      "kind": "residency",
+      "owner": "mirai/core/training/residency/residency_plan.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ResidencyPlan",
+        "EvictionChurnTracker",
+        "UnifiedHostBudget",
+        "resolve_unified_host_budget"
+      ],
+      "config_keys": [
+        "memory.residency_unified_boundary_budget",
+        "training.layerwise_traffic_aware_checkpointing"
+      ],
+      "disabled_config": {
+        "memory.residency_unified_boundary_budget": false,
+        "training.layerwise_traffic_aware_checkpointing": false
+      },
+      "contract_paths": [
+        "mirai/core/training/residency/contracts/block_swap.py",
+        "tests/test_layerwise_microbatch_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Unified residency boundary budget and traffic-aware checkpointing",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "velocity_diff_transfer",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/velocity_diff.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "compute_velocity_diff_target",
+        "VelocityDiffObjective"
+      ],
+      "config_keys": [
+        "training.velocity_diff_manifest",
+        "training.velocity_diff_ref_mode",
+        "training.velocity_diff_ref_cache_path",
+        "training.velocity_diff_alpha",
+        "training.velocity_diff_alpha_schedule",
+        "training.velocity_diff_delta_clip_norm",
+        "training.velocity_diff_modality_mask"
+      ],
+      "disabled_config": {
+        "training.velocity_diff_manifest": "",
+        "training.velocity_diff_ref_mode": "precompute",
+        "training.velocity_diff_ref_cache_path": "",
+        "training.velocity_diff_alpha": 1.0,
+        "training.velocity_diff_alpha_schedule": "constant",
+        "training.velocity_diff_delta_clip_norm": 0.0,
+        "training.velocity_diff_modality_mask": "all"
+      },
+      "contract_paths": [
+        "tests/test_velocity_diff_artifact.py",
+        "tests/test_velocity_diff_consumer.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Velocity-Diff Transfer objective (velocity_diff_transfer)",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "videorepa_alignment",
+      "kind": "generic",
+      "owner": "mirai/core/training/objectives/videorepa.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "VideoREPAProjector",
+        "compute_repa_cosine_loss",
+        "VideoREPAObjective"
+      ],
+      "config_keys": [
+        "training.videorepa_weight",
+        "training.videorepa_layer_index",
+        "training.videorepa_projector_dim"
+      ],
+      "disabled_config": {
+        "training.videorepa_weight": 0.0,
+        "training.videorepa_layer_index": -1,
+        "training.videorepa_projector_dim": 0
+      },
+      "contract_paths": [
+        "tests/test_offline_distill_and_videorepa.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Offline VideoREPA cosine alignment (videorepa_alignment)",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "vidu_s3",
+      "kind": "model_family",
+      "owner": "mirai/core/models/vidu_s3/pipeline.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "gradients",
+        "persistence",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "ViduS3Pipeline",
+        "ViduS3ModelFamilyProvider"
+      ],
+      "config_keys": [
+        "model.type",
+        "model.params.family_params",
+        "inference.reference_images"
+      ],
+      "disabled_config": {},
+      "contract_paths": [
+        "tests/test_vidu_s3_family.py"
+      ],
+      "default_off": false,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/models/vidu_s3/backbone.py",
+      "readme_claim": "Vidu-S3 Editing-Pro native inference",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2612.05429",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "vidu_s3_qlora_training",
+      "kind": "adapter",
+      "owner": "mirai/core/models/vidu_s3/pipeline.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "persistence"
+      ],
+      "symbols": [
+        "ViduS3Pipeline",
+        "set_adapter_config",
+        "prepare_training_inputs"
+      ],
+      "config_keys": [
+        "model.params.allow_distilled_training",
+        "model.params.vidu_s3_training_objective"
+      ],
+      "disabled_config": {
+        "model.params.allow_distilled_training": false,
+        "model.params.vidu_s3_training_objective": "euler_2step"
+      },
+      "contract_paths": [
+        "tests/test_vidu_s3_qlora.py",
+        "tests/test_vidu_s3_qlora_module.py",
+        "tests/test_vidu_s3_w4a8_backward.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "Vidu-S3 QLoRA-W4A8 adapter training",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": "",
+      "status": "experimental"
     },
     {
       "name": "wavealign_tessera_bsa_planner",
@@ -8591,1995 +10829,6 @@
       "readme_claim": "Weight-decomposed low-rank adaptation (DoRA)",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2402.09353",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "per_expert_svd_factors",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/factorization/expert_svd.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "persistence",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "ExpertSVDPhysicalWeightProvider"
-      ],
-      "config_keys": [
-        "model.params.expert_weight_compression"
-      ],
-      "disabled_config": {
-        "model.params.expert_weight_compression": "off"
-      },
-      "contract_paths": [
-        "mirai/core/moe/contracts/expert_svd.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "mirai/core/models/compressed_weights/execution/expert_svd.py",
-      "readme_claim": "Per-expert SVD factors",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2611.31869",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "trainable_vsqa_attention_curriculum",
-      "kind": "adapter",
-      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
-      "check": "adapters",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "VSQATrainingPolicy",
-        "VSQACoarseGate",
-        "vsqa_training_attention"
-      ],
-      "config_keys": [
-        "model.params.vsqa_training"
-      ],
-      "disabled_config": {
-        "model.params.vsqa_training": false
-      },
-      "contract_paths": [
-        "mirai/core/models/adapters/contracts/vsqa_training.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
-      "readme_claim": "Trainable VSQA attention curriculum",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2611.33268",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "open_vc_online_grouping",
-      "kind": "inference",
-      "owner": "mirai/core/models/open_vc_attention.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "open_vc_attention",
-        "open_vc_reference"
-      ],
-      "config_keys": [
-        "model.attention_backend"
-      ],
-      "disabled_config": {
-        "model.attention_backend": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/inference/contracts/open_vc_attention.py",
-        "mirai/core/inference/contracts/open_vc_attention_gpu.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/open_vc_attention.py",
-      "readme_claim": "Open-VC attention backend",
-      "readme_claims": [],
-      "provenance": "https://github.com/MachGen/open-vc-attention/tree/2e03d3eae851c08f1d4877f4304c27529f7d73a8",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "sharq_native_sparse_pair48_triton",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "SharQBackend",
-        "sharq_triton_sparse_product"
-      ],
-      "config_keys": [
-        "memory.sharq_activation_decomp",
-        "memory.sharq_selector",
-        "memory.moe_gemm_backend_forward"
-      ],
-      "disabled_config": {
-        "memory.sharq_activation_decomp": false,
-        "memory.sharq_selector": "element24",
-        "memory.moe_gemm_backend_forward": ""
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py",
-        "mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
-      "readme_claim": "Mirai-native compact pair48 Triton SharQ",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2606.26587",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "sharq_native_sparse_pair48_cusparselt",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "SharQBackend",
-        "sharq_cusparselt_sparse_product"
-      ],
-      "config_keys": [
-        "memory.sharq_activation_decomp",
-        "memory.sharq_selector",
-        "memory.moe_gemm_backend_forward"
-      ],
-      "disabled_config": {
-        "memory.sharq_activation_decomp": false,
-        "memory.sharq_selector": "element24",
-        "memory.moe_gemm_backend_forward": ""
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/contracts/sharq_fp4.py",
-        "mirai/core/models/compressed_weights/contracts/sharq_fp4_gpu.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
-      "readme_claim": "Optional cuSPARSELt pair48 SharQ",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2606.26587",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "mxfp4_sequence_v_triton_pnq",
-      "kind": "inference",
-      "owner": "mirai/core/models/lowbit_dit_attention.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "mxfp4_sequence_v_triton_pnq_attention"
-      ],
-      "config_keys": [
-        "model.attention_backend"
-      ],
-      "disabled_config": {
-        "model.attention_backend": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/inference/contracts/mxfp4_native_attention.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/lowbit_dit_attention.py",
-      "readme_claim": "MXFP4 staged PNQ Triton attention",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "mxfp4_sequence_v_triton_fused",
-      "kind": "inference",
-      "owner": "mirai/core/models/lowbit_dit_attention.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "mxfp4_sequence_v_triton_fused_attention"
-      ],
-      "config_keys": [
-        "model.attention_backend"
-      ],
-      "disabled_config": {
-        "model.attention_backend": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/inference/contracts/mxfp4_native_attention.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/lowbit_dit_attention.py",
-      "readme_claim": "MXFP4 fused sequence attention",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "triton_zen_efq_pv_state",
-      "kind": "inference",
-      "owner": "mirai/core/models/nvfp4_sparse_attention.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "native_vsqa_triton_efq_attention",
-        "native_vsqa_triton_efq_status"
-      ],
-      "config_keys": [
-        "model.attention_backend"
-      ],
-      "disabled_config": {
-        "model.attention_backend": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/inference/contracts/nvfp4_sparse_attention.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/nvfp4_sparse_attention.py",
-      "readme_claim": "Triton-fused NVFP4 VSQA EFQ/PV state",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2609.09721",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "triton_csr_bsa_executor",
-      "kind": "inference",
-      "owner": "mirai/core/models/bsa_execution_planner.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "_execute_triton_csr"
-      ],
-      "config_keys": [
-        "inference.bsa_execution_planner"
-      ],
-      "disabled_config": {
-        "inference.bsa_execution_planner": "off"
-      },
-      "contract_paths": [
-        "mirai/core/inference/contracts/bsa_execution_planner.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
-      "readme_claim": "Triton CSR block-sparse execution",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "triton_pdl_gated_moe",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/moe/runtime/triton_gated_moe.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "TritonPDLGatedKernel",
-        "gated_moe_triton_pdl"
-      ],
-      "config_keys": [
-        "memory.moe_fused_gated_mlp",
-        "memory.moe_fused_gated_mlp_backend"
-      ],
-      "disabled_config": {
-        "memory.moe_fused_gated_mlp": false,
-        "memory.moe_fused_gated_mlp_backend": "reference"
-      },
-      "contract_paths": [
-        "mirai/core/moe/contracts/cudnn_gated_moe.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
-      "readme_claim": "Experimental Triton PDL SwiGLU7/SiLU gated MoE",
-      "readme_claims": [],
-      "provenance": "https://triton-lang.org/main/python-api/triton.language.extra.cuda.html",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "triton_packed_nvfp4_gated_moe",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/moe/runtime/triton_packed_gated_moe.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "TritonPackedNVFP4GatedKernel",
-        "NVFP4ProjectionPayload"
-      ],
-      "config_keys": [
-        "memory.moe_fused_gated_mlp",
-        "memory.moe_fused_gated_mlp_backend"
-      ],
-      "disabled_config": {
-        "memory.moe_fused_gated_mlp": false,
-        "memory.moe_fused_gated_mlp_backend": "reference"
-      },
-      "contract_paths": [
-        "mirai/core/moe/contracts/cudnn_gated_moe.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/moe/runtime/fused_gated_moe.py",
-      "readme_claim": "Experimental packed NVFP4 gated experts",
-      "readme_claims": [],
-      "provenance": "https://triton-lang.org/main/python-api/generated/triton.language.dot_scaled.html",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "moe_training_prefetch",
-      "kind": "residency",
-      "owner": "mirai/core/moe/runtime/training_prefetch.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "BackwardExpertOraclePrefetcher",
-        "TimestepExpertWarmupPlanner",
-        "OnlineLookaheadRouterProbe"
-      ],
-      "config_keys": [
-        "memory.packed_stream_backward_oracle_depth",
-        "memory.packed_stream_backward_budget_mib",
-        "memory.packed_stream_adaptive_backward",
-        "memory.packed_stream_timestep_warmup_bins",
-        "memory.packed_stream_online_lookahead_rank"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_backward_oracle_depth": 0,
-        "memory.packed_stream_backward_budget_mib": 0,
-        "memory.packed_stream_adaptive_backward": false,
-        "memory.packed_stream_timestep_warmup_bins": 0,
-        "memory.packed_stream_online_lookahead_rank": 0
-      },
-      "contract_paths": [
-        "mirai/core/moe/contracts/training_prefetch.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Packed-stream training prefetch",
-      "readme_claims": [],
-      "provenance": "MiniMax-AI/MFlashKV rolling timestep union and detached lookahead selector",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "packed_io_uring_batch",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "MiraiUringReadOp",
-        "RollingIoUringMissRing",
-        "IoUringPackedShardReader"
-      ],
-      "config_keys": [
-        "memory.packed_stream_backend",
-        "memory.packed_stream_io_uring_flags"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_backend": "staged",
-        "memory.packed_stream_io_uring_flags": []
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Batched io_uring packed reads",
-      "readme_claims": [],
-      "provenance": "MiniMax-AI/MFlashKV split submit/finish and QoS separation",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "packed_stream_overlap_telemetry",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "PackedStreamOverlapTelemetry"
-      ],
-      "config_keys": [
-        "memory.packed_stream_overlap_telemetry"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_overlap_telemetry": false
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Packed-stream overlap telemetry",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "packed_stream_zero_copy_arena",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "allocate_aligned_uint8_tensor",
-        "_PersistentWaveArena",
-        "DirectPackedShardReader"
-      ],
-      "config_keys": [
-        "memory.packed_stream_persistent_wave_arena",
-        "memory.packed_stream_zero_copy_reads"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_persistent_wave_arena": false,
-        "memory.packed_stream_zero_copy_reads": false
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Persistent wave arena and zero-copy O_DIRECT reads",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "packed_stream_lossless_pages",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_pages.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "PackedPageReader",
-        "prepare_packed_pages"
-      ],
-      "config_keys": [
-        "memory.packed_stream_lossless_pages"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_lossless_pages": false
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_magi2_packed_reuse.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
-      "readme_claim": "Lossless packed pages",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "packed_stream_cache_eviction",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_cache.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "PackedStreamHostCache"
-      ],
-      "config_keys": [
-        "memory.packed_stream_cache_eviction",
-        "memory.packed_stream_share_host_runs",
-        "memory.packed_stream_cache_pinned_fraction"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_cache_eviction": "lru",
-        "memory.packed_stream_share_host_runs": false,
-        "memory.packed_stream_cache_pinned_fraction": 0.0
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Scan-resistant packed-stream cache eviction",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "moe_device_group_offsets",
-      "kind": "moe_policy",
-      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "documentation"
-      ],
-      "symbols": [
-        "DeviceGroupOffsetTable",
-        "build_device_group_offsets"
-      ],
-      "config_keys": [
-        "memory.moe_device_group_offsets"
-      ],
-      "disabled_config": {
-        "memory.moe_device_group_offsets": false
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_magi2_preview_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "readme_claim": "Device-side MoE group offset tables",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "layerwise_microbatch_accumulation",
-      "kind": "generic",
-      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "LayerwiseMicrobatchAdapter",
-        "LayerwiseMicrobatchConfig",
-        "LayerwiseBoundaryStore",
-        "RoutingRecord",
-        "execute_layerwise_microbatches"
-      ],
-      "config_keys": [
-        "training.grad_accum_schedule",
-        "training.layerwise_microbatch_window",
-        "training.layerwise_boundary_codec",
-        "training.layerwise_boundary_budget_gib",
-        "training.layerwise_spill_dir",
-        "training.layerwise_spill_layers",
-        "training.layerwise_spill_window_mib",
-        "training.layerwise_spill_run_mib",
-        "training.layerwise_joint_host_budget_gib",
-        "training.layerwise_boundary_prefetch",
-        "training.layerwise_route_local_replay",
-        "training.layerwise_auto_window",
-        "training.layerwise_checkpoint_interval",
-        "training.layerwise_replay_costs_ms",
-        "training.layerwise_checkpoint_transfer_ms",
-        "training.layerwise_replay_read_ms_per_mib",
-        "training.layerwise_replay_read_basis",
-        "training.layerwise_moe_reconstruction_mib",
-        "training.layerwise_pinned_boundary_layers",
-        "training.layerwise_skip_frozen_prefix",
-        "training.layerwise_backward_lookahead",
-        "training.layerwise_packed_reuse_mib",
-        "training.layerwise_prefer_device_rows",
-        "training.layerwise_device_return_costs",
-        "training.layerwise_device_reuse_calibrate",
-        "training.layerwise_chunked_layer_union_experts",
-        "training.layerwise_window_prefetch_mib",
-        "training.layerwise_window_prefetch_policy",
-        "training.layerwise_window_page_costs",
-        "training.layerwise_vram_tail_layers",
-        "training.layerwise_host_head_layers",
-        "training.layerwise_rng_mode"
-      ],
-      "disabled_config": {
-        "training.grad_accum_schedule": "sequential",
-        "training.layerwise_microbatch_window": 0,
-        "training.layerwise_boundary_codec": "bf16",
-        "training.layerwise_boundary_budget_gib": 0.0,
-        "training.layerwise_spill_dir": "",
-        "training.layerwise_spill_layers": 0,
-        "training.layerwise_spill_window_mib": 0,
-        "training.layerwise_spill_run_mib": 0,
-        "training.layerwise_joint_host_budget_gib": 0.0,
-        "training.layerwise_boundary_prefetch": false,
-        "training.layerwise_route_local_replay": false,
-        "training.layerwise_auto_window": false,
-        "training.layerwise_checkpoint_interval": 1,
-        "training.layerwise_replay_costs_ms": [],
-        "training.layerwise_checkpoint_transfer_ms": [],
-        "training.layerwise_replay_read_ms_per_mib": 0.0,
-        "training.layerwise_replay_read_basis": "logical",
-        "training.layerwise_moe_reconstruction_mib": 0,
-        "training.layerwise_pinned_boundary_layers": -1,
-        "training.layerwise_skip_frozen_prefix": false,
-        "training.layerwise_backward_lookahead": 1,
-        "training.layerwise_packed_reuse_mib": 0,
-        "training.layerwise_prefer_device_rows": false,
-        "training.layerwise_device_return_costs": [],
-        "training.layerwise_device_reuse_calibrate": false,
-        "training.layerwise_chunked_layer_union_experts": 0,
-        "training.layerwise_window_prefetch_mib": 0,
-        "training.layerwise_window_prefetch_policy": "first_use",
-        "training.layerwise_window_page_costs": [],
-        "training.layerwise_vram_tail_layers": 0,
-        "training.layerwise_host_head_layers": 0,
-        "training.layerwise_rng_mode": "strict_rng_free"
-      },
-      "contract_paths": [
-        "tests/test_layerwise_microbatch_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Layer-wise microbatch accumulation",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "scoped_weight_lease_validation",
-      "kind": "runtime_guard",
-      "owner": "mirai/core/models/compressed_weights/packed/fixed_cuda_arena.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "documentation"
-      ],
-      "symbols": [
-        "ArenaGenerationMismatchError",
-        "ArenaSlotLease",
-        "ScopedWeightBorrowScope",
-        "scoped_weight_borrow_scope",
-        "guard_scoped_saved_tensors"
-      ],
-      "config_keys": [
-        "training.layerwise_scoped_weight_borrow"
-      ],
-      "disabled_config": {
-        "training.layerwise_scoped_weight_borrow": false
-      },
-      "contract_paths": [
-        "tests/test_scoped_weight_lease_contract.py",
-        "tests/test_magi2_packed_reuse.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Scoped packed weight leases",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "training_unified_paged_pool",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/unified_paged_pool.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "PageGenerationMismatchError",
-        "TrainingPagedPoolManager",
-        "borrow_weight_lease",
-        "step_scope"
-      ],
-      "config_keys": [
-        "memory.unified_paged_vram_pool_training"
-      ],
-      "disabled_config": {
-        "memory.unified_paged_vram_pool_training": false
-      },
-      "contract_paths": [
-        "tests/test_scoped_weight_lease_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Training paged VRAM pool",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_packed_grouped_swiglu",
-      "kind": "moe_policy",
-      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "documentation"
-      ],
-      "symbols": [
-        "Magi2QuantizedGroupedMoEBackend"
-      ],
-      "config_keys": [
-        "model.params.family_params",
-        "memory.moe_packed_backward",
-        "memory.moe_activation_quant",
-        "memory.moe_packed_autotune_warmup",
-        "memory.moe_capture_packed_compute_island",
-        "memory.moe_packed_graph_ring_depth"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {},
-        "memory.moe_packed_backward": "reference",
-        "memory.moe_activation_quant": "none",
-        "memory.moe_packed_autotune_warmup": false,
-        "memory.moe_capture_packed_compute_island": false,
-        "memory.moe_packed_graph_ring_depth": 1
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_packed_moe_runtime.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "readme_claim": "Packed MAGI-2 grouped SwiGLU",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "blockwise_activation_compression",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/activation_compression.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "Int8ActivationCompression",
-        "Fp8E4M3BlockActivationCompression",
-        "measure_activation_compression_sqnr"
-      ],
-      "config_keys": [
-        "training.activation_compression",
-        "training.activation_compression_codec",
-        "training.activation_compression_block_size",
-        "training.activation_compression_min_mib"
-      ],
-      "disabled_config": {
-        "training.activation_compression": false
-      },
-      "contract_paths": [
-        "tests/test_activation_compression_esft_perft_e.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/training/residency/activation_compression.py",
-      "readme_claim": "Blockwise activation compression",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "perft_e_parallel_expert_lora",
-      "kind": "adapter",
-      "owner": "mirai/core/moe/adaptation/perft_e.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "PerftEAdapter"
-      ],
-      "config_keys": [
-        "adapter.perft_e_enabled",
-        "adapter.perft_e_experts",
-        "adapter.perft_e_top_k",
-        "adapter.perft_e_rank"
-      ],
-      "disabled_config": {
-        "adapter.perft_e_enabled": false,
-        "adapter.perft_e_experts": 0
-      },
-      "contract_paths": [
-        "tests/test_activation_compression_esft_perft_e.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Parallel expert low-rank adaptation",
-      "readme_claims": [],
-      "provenance": "https://aclanthology.org/2026.findings-eacl.232/",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "batched_cufile_gds_and_vram_lookahead",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream_gds.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "CtypesCuFileBatchBackend",
-        "GdsVramLookaheadCache",
-        "KvikioGdsReader"
-      ],
-      "config_keys": [
-        "memory.packed_stream_backend",
-        "memory.packed_stream_gds_batch_depth",
-        "memory.packed_stream_gds_vram_lookahead_slots",
-        "memory.packed_stream_gds_allow_compat"
-      ],
-      "disabled_config": {
-        "memory.packed_stream_backend": "staged",
-        "memory.packed_stream_gds_batch_depth": 0,
-        "memory.packed_stream_gds_vram_lookahead_slots": 0,
-        "memory.packed_stream_gds_allow_compat": false
-      },
-      "contract_paths": [
-        "tests/test_packed_gds_batch_and_lookahead.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Batched cuFile GDS and VRAM lookahead",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_inference_decoupled_topk",
-      "kind": "routing_topology",
-      "owner": "mirai/core/models/magi2_preview/inference_topk.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "held_out_evidence",
-        "documentation"
-      ],
-      "symbols": [
-        "Magi2InferenceTopKSchedule",
-        "Magi2InferenceTopKLayerTelemetry",
-        "parse_moe_inference_topk_schedule"
-      ],
-      "config_keys": [
-        "inference.moe_inference_topk",
-        "inference.moe_inference_norm_topk",
-        "inference.moe_inference_topk_schedule"
-      ],
-      "disabled_config": {
-        "inference.moe_inference_topk": 0,
-        "inference.moe_inference_norm_topk": 0,
-        "inference.moe_inference_topk_schedule": ""
-      },
-      "contract_paths": [
-        "tests/test_magi2_inference_decoupled_topk.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Inference-decoupled MAGI-2 top-k",
-      "readme_claims": [],
-      "provenance": "https://github.com/SandAI-org/MAGI-2-preview",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "moe_routing_canaries",
-      "kind": "monitoring",
-      "owner": "mirai/core/moe/monitoring/health.py",
-      "check": "moe_routing",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "TimestepBucketMetricAccumulator",
-        "activation_outlier_tail_fraction",
-        "combine_weight_scale_metrics",
-        "expert_output_norm_ratios",
-        "fp32_routing_flip_rate",
-        "load_max_violation",
-        "max_tokens_per_expert"
-      ],
-      "config_keys": [
-        "model.params.moe_routing_canaries"
-      ],
-      "disabled_config": {
-        "model.params.moe_routing_canaries": false
-      },
-      "contract_paths": [
-        "tests/test_moe_canaries_and_ptq_audit.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Experimental routing canaries",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "rare_expert_ptq_degradation_audit",
-      "kind": "artifact_transform",
-      "owner": "mirai/core/moe/calibration/contrast_precision.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "audit_rare_expert_ptq_degradation",
-        "apply_min_calibration_coverage_fallback",
-        "highest_precision_candidate_format"
-      ],
-      "config_keys": [
-        "memory.expert_ptq_rare_audit",
-        "memory.expert_ptq_min_calibration_tokens"
-      ],
-      "disabled_config": {
-        "memory.expert_ptq_rare_audit": false,
-        "memory.expert_ptq_min_calibration_tokens": 0
-      },
-      "contract_paths": [
-        "tests/test_moe_canaries_and_ptq_audit.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Rare-expert PTQ audit",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "tape_sac_recompute_moe_act",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/tape_sac.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "resource_bound",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "_MOE_ACT_PURE_OPS",
-        "TapeSACController",
-        "make_tape_sac_controller"
-      ],
-      "config_keys": [
-        "memory.tape_sac_recompute_moe_act"
-      ],
-      "disabled_config": {
-        "memory.tape_sac_recompute_moe_act": false
-      },
-      "contract_paths": [
-        "tests/test_tape_sac_moe_act_and_loss_spike.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
-      "readme_claim": "TapeSAC MoE activation recompute",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "timestep_loss_spike_guard",
-      "kind": "runtime_guard",
-      "owner": "mirai/core/training/runtime/loss_spike.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "LossSpikeConfig",
-        "LossSpikeDecision",
-        "TimestepLossSpikeDetector",
-        "StepRollbackState",
-        "capture_step_rollback_state",
-        "restore_step_rollback_state"
-      ],
-      "config_keys": [
-        "training.loss_spike_detection",
-        "training.loss_spike_zscore_threshold",
-        "training.loss_spike_grad_norm_multiplier",
-        "training.loss_spike_warmup_steps",
-        "training.loss_spike_timestep_buckets"
-      ],
-      "disabled_config": {
-        "training.loss_spike_detection": "off",
-        "training.loss_spike_zscore_threshold": 6.0,
-        "training.loss_spike_grad_norm_multiplier": 5.0,
-        "training.loss_spike_warmup_steps": 20,
-        "training.loss_spike_timestep_buckets": 8
-      },
-      "contract_paths": [
-        "tests/test_tape_sac_moe_act_and_loss_spike.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Timestep-aware loss-spike guard",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "vidu_s3",
-      "kind": "model_family",
-      "owner": "mirai/core/models/vidu_s3/pipeline.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "gradients",
-        "persistence",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "ViduS3Pipeline",
-        "ViduS3ModelFamilyProvider"
-      ],
-      "config_keys": [
-        "model.type",
-        "model.params.family_params",
-        "inference.reference_images"
-      ],
-      "disabled_config": {},
-      "contract_paths": [
-        "tests/test_vidu_s3_family.py"
-      ],
-      "default_off": false,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "mirai/core/models/vidu_s3/backbone.py",
-      "readme_claim": "Vidu-S3 Editing-Pro native inference",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2612.05429",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "stream_disk_direct_shards",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/tensor_residency.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "ImmutableModuleResidency"
-      ],
-      "config_keys": [
-        "memory.stream_disk_direct_shards"
-      ],
-      "disabled_config": {
-        "memory.stream_disk_direct_shards": false
-      },
-      "contract_paths": [
-        "tests/test_vidu_s3_direct_shards.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/training/residency/tensor_residency.py",
-      "readme_claim": "Direct shard disk residency",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "preserve_input_audio",
-      "kind": "inference",
-      "owner": "mirai/core/inference/session.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "_remux_input_audio"
-      ],
-      "config_keys": [
-        "inference.preserve_input_audio"
-      ],
-      "disabled_config": {
-        "inference.preserve_input_audio": false
-      },
-      "contract_paths": [
-        "tests/test_inference_audio_remux.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Input audio preservation",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "vidu_s3_qlora_training",
-      "kind": "adapter",
-      "owner": "mirai/core/models/vidu_s3/pipeline.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "gradients",
-        "persistence"
-      ],
-      "symbols": [
-        "ViduS3Pipeline",
-        "set_adapter_config",
-        "prepare_training_inputs"
-      ],
-      "config_keys": [
-        "model.params.allow_distilled_training",
-        "model.params.vidu_s3_training_objective"
-      ],
-      "disabled_config": {
-        "model.params.allow_distilled_training": false,
-        "model.params.vidu_s3_training_objective": "euler_2step"
-      },
-      "contract_paths": [
-        "tests/test_vidu_s3_qlora.py",
-        "tests/test_vidu_s3_qlora_module.py",
-        "tests/test_vidu_s3_w4a8_backward.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Vidu-S3 QLoRA-W4A8 adapter training",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": "",
-      "status": "experimental"
-    },
-    {
-      "name": "adaptive_prediction_cache",
-      "kind": "inference",
-      "owner": "mirai/core/inference/diffusion_cache.py",
-      "check": "inference",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "native_execution",
-        "documentation"
-      ],
-      "symbols": [
-        "AdaptivePredictionCache"
-      ],
-      "config_keys": [
-        "inference.diffusion_cache_stable_threshold",
-        "inference.diffusion_cache_stability_delta",
-        "inference.diffusion_cache_linear_forecast"
-      ],
-      "disabled_config": {
-        "inference.diffusion_cache_stable_threshold": 0.0,
-        "inference.diffusion_cache_stability_delta": 0.0,
-        "inference.diffusion_cache_linear_forecast": false
-      },
-      "contract_paths": [
-        "tests/test_cfg_batching.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Adaptive prediction caching",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2503.06923",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "distribution_routed_gemm",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/moe/runtime/routed_gemm_triton.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "distribution_tile_ends"
-      ],
-      "config_keys": [
-        "memory.moe_routed_gemm_architecture"
-      ],
-      "disabled_config": {
-        "memory.moe_routed_gemm_architecture": "auto"
-      },
-      "contract_paths": [
-        "mirai/core/moe/contracts/routed_gemm.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/moe/runtime/routed_gemm.py",
-      "readme_claim": "Distribution-aware routed GEMM",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2607.23099",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_expert_read_merging",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "ExpertReadPlan"
-      ],
-      "config_keys": [
-        "model.params.family_params"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {}
-      },
-      "contract_paths": [
-        "mirai/core/models/compressed_weights/packed/contracts/residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Packed expert read merging",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2509.07379",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "tape_sac_dependency_search",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/tape_sac.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "resource_bound",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "TapeSACController"
-      ],
-      "config_keys": [
-        "memory.tape_sac_dependency_search"
-      ],
-      "disabled_config": {
-        "memory.tape_sac_dependency_search": false
-      },
-      "contract_paths": [
-        "mirai/core/training/residency/contracts/tape_sac.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
-      "readme_claim": "TapeSAC dependency search",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2307.01236",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_shared_expert_overlap",
-      "kind": "moe_policy",
-      "owner": "mirai/core/models/magi2_preview/quantized_experts.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "documentation"
-      ],
-      "symbols": [
-        "overlap_shared_experts"
-      ],
-      "config_keys": [
-        "model.params.family_params",
-        "memory.packed_stream_prefetch_depth"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {},
-        "memory.packed_stream_prefetch_depth": 0
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_magi2_preview_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
-      "readme_claim": "Shared expert overlap with packed transfers",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_packed_lora_fusion",
-      "kind": "moe_policy",
-      "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "documentation"
-      ],
-      "symbols": [
-        "_packed_tile"
-      ],
-      "config_keys": [
-        "model.params.family_params",
-        "adapter.target_preset"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {},
-        "adapter.target_preset": "attn_only"
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_magi2_preview_contract.py",
-        "tests/test_packed_moe_runtime.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "readme_claim": "Packed LoRA projection fusion",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_segment_window",
-      "kind": "moe_policy",
-      "owner": "mirai/core/models/magi2_preview/layerwise_adapter.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "documentation"
-      ],
-      "symbols": [
-        "Magi2SegmentWindow"
-      ],
-      "config_keys": [
-        "model.params.family_params"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {}
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py",
-        "tests/test_magi2_preview_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "readme_claim": "Segment-major expert training",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "magi2_ready_surrogate",
-      "kind": "routing_topology",
-      "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
-      "check": "model_family",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "held_out_evidence",
-        "documentation"
-      ],
-      "symbols": [
-        "ready_surrogate_scope"
-      ],
-      "config_keys": [
-        "model.params.family_params"
-      ],
-      "disabled_config": {
-        "model.params.family_params": {}
-      },
-      "contract_paths": [
-        "tests/test_magi2_nf4_experts.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "mirai/vendors/magi2_preview/model/magi2_preview.py",
-      "readme_claim": "Experimental cache-ready expert substitution",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "async_cpu_adamw",
-      "kind": "generic",
-      "owner": "mirai/core/training/optim/async_adamw.py",
-      "check": "training_optim",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "AsyncCPUAdamW"
-      ],
-      "config_keys": [
-        "optimizer.type"
-      ],
-      "disabled_config": {
-        "optimizer.type": "adamw"
-      },
-      "contract_paths": [
-        "tests/test_optimizer_contract.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/optim/optimizer.py",
-      "readme_claim": "Asynchronous CPU AdamW",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "expert_cache_hysteresis",
-      "kind": "residency",
-      "owner": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "ExpertDeviceCache"
-      ],
-      "config_keys": [
-        "memory.expert_device_cache_hysteresis_ratio",
-        "memory.expert_device_cache_hysteresis_margin"
-      ],
-      "disabled_config": {
-        "memory.expert_device_cache_hysteresis_ratio": 1.0,
-        "memory.expert_device_cache_hysteresis_margin": 0.0
-      },
-      "contract_paths": [
-        "mirai/core/training/residency/contracts/device_residency.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Expert cache hysteresis",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "int4_block128_boundary_codec",
-      "kind": "generic",
-      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "estimate_boundary_codec_bytes",
-        "plan_replay_anchors",
-        "plan_tiered_checkpoints"
-      ],
-      "config_keys": [
-        "training.layerwise_boundary_codec"
-      ],
-      "disabled_config": {
-        "training.layerwise_boundary_codec": "bf16"
-      },
-      "contract_paths": [
-        "tests/test_layerwise_microbatch_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "INT4 FWHT-128 layerwise boundary codec",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "async_compressed_boundary_transfer",
-      "kind": "generic",
-      "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "LayerwiseBoundaryStore",
-        "execute_layerwise_microbatches"
-      ],
-      "config_keys": [
-        "training.layerwise_boundary_async_compress"
-      ],
-      "disabled_config": {
-        "training.layerwise_boundary_async_compress": false
-      },
-      "contract_paths": [
-        "tests/test_layerwise_microbatch_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Async compressed layerwise boundary transfers",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "unified_residency_boundary_budget",
-      "kind": "residency",
-      "owner": "mirai/core/training/residency/residency_plan.py",
-      "check": "residency",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "ResidencyPlan",
-        "EvictionChurnTracker",
-        "UnifiedHostBudget",
-        "resolve_unified_host_budget"
-      ],
-      "config_keys": [
-        "memory.residency_unified_boundary_budget",
-        "training.layerwise_traffic_aware_checkpointing"
-      ],
-      "disabled_config": {
-        "memory.residency_unified_boundary_budget": false,
-        "training.layerwise_traffic_aware_checkpointing": false
-      },
-      "contract_paths": [
-        "mirai/core/training/residency/contracts/block_swap.py",
-        "tests/test_layerwise_microbatch_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": false,
-      "reference_path": "",
-      "readme_claim": "Unified residency boundary budget and traffic-aware checkpointing",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "sm120_nvfp4_fwd_w4a16_bwd",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "persistence",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "sm120_grouped_forward_w4a16_backward",
-        "grouped_fp4_w4a16_dx_reference"
-      ],
-      "config_keys": [
-        "memory.moe_gemm_backend_dx"
-      ],
-      "disabled_config": {
-        "memory.moe_gemm_backend_dx": ""
-      },
-      "contract_paths": [
-        "tests/test_sm120_dx_backward_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
-      "readme_claim": "SM120 NVFP4 forward with fused Triton W4A16 dX backward",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "sm120_fp8_dx_backward",
-      "kind": "compressed_weight",
-      "owner": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
-      "check": "compressed_weights",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "gradients",
-        "persistence",
-        "resource_bound",
-        "documentation"
-      ],
-      "symbols": [
-        "sm120_fp8_dx_blockwise",
-        "sm120_fp8_dx_nvfp4",
-        "sm120_grouped_fp8_dx_nvfp4",
-        "sm120_grouped_fp8_dx_from_dense_weights"
-      ],
-      "config_keys": [
-        "memory.moe_gemm_backend_dx"
-      ],
-      "disabled_config": {
-        "memory.moe_gemm_backend_dx": ""
-      },
-      "contract_paths": [
-        "tests/test_sm120_dx_backward_contract.py"
-      ],
-      "default_off": true,
-      "stateful": false,
-      "optimized": true,
-      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
-      "readme_claim": "SM120 FP8 dX backward for FP8 and NVFP4 frozen weights",
-      "readme_claims": [],
-      "provenance": "",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "lora_muon_hybrid",
-      "kind": "generic",
-      "owner": "mirai/core/training/optim/lora_muon.py",
-      "check": "training_optim",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "LoRAMuonHybrid",
-        "lora_muon_factor_directions_batched",
-        "estimate_lora_muon_hybrid_state_bytes"
-      ],
-      "config_keys": [
-        "optimizer.type",
-        "optimizer.router_lr_scale"
-      ],
-      "disabled_config": {
-        "optimizer.type": "adamw",
-        "optimizer.router_lr_scale": 1.0
-      },
-      "contract_paths": [
-        "tests/test_lora_muon_hybrid.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/optim/lora_muon.py",
-      "readme_claim": "Hybrid vectorized LoRA-Muon optimizer (lora_muon_hybrid)",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2606.12921",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "maskdit_token_masking",
-      "kind": "generic",
-      "owner": "mirai/core/training/masking.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "reference_parity",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "TokenMaskPlan",
-        "build_token_mask_plan",
-        "effective_maskdit_mask_ratio"
-      ],
-      "config_keys": [
-        "training.maskdit_mask_ratio",
-        "training.maskdit_unmasked_tail_fraction"
-      ],
-      "disabled_config": {
-        "training.maskdit_mask_ratio": 0.0,
-        "training.maskdit_unmasked_tail_fraction": 0.15
-      },
-      "contract_paths": [
-        "tests/test_maskdit_token_masking.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": true,
-      "reference_path": "mirai/core/training/masking.py",
-      "readme_claim": "Provider-owned MaskDiT token masking (maskdit_token_masking)",
-      "readme_claims": [],
-      "provenance": "https://arxiv.org/abs/2305.08842",
-      "promotion_evidence": ""
-    },
-    {
-      "name": "stratified_adaptive_timestep_curriculum",
-      "kind": "generic",
-      "owner": "mirai/core/training/objectives/sampling.py",
-      "check": "training_lifecycle",
-      "invariants": [
-        "owner",
-        "config",
-        "default_path",
-        "persistence",
-        "documentation"
-      ],
-      "symbols": [
-        "StratifiedScheduledTimestepSampler",
-        "build_timestep_sampler"
-      ],
-      "config_keys": [
-        "training.timestep_stratified",
-        "training.timestep_schedule",
-        "training.curriculum"
-      ],
-      "disabled_config": {
-        "training.timestep_stratified": false,
-        "training.timestep_schedule": "",
-        "training.curriculum": {}
-      },
-      "contract_paths": [
-        "tests/test_stratified_adaptive_timestep_curriculum.py"
-      ],
-      "default_off": true,
-      "stateful": true,
-      "optimized": false,
-      "reference_path": "mirai/core/training/objectives/sampling.py",
-      "readme_claim": "Stratified and adaptive timestep sampling with progress curriculum",
-      "readme_claims": [],
-      "provenance": "",
       "promotion_evidence": ""
     }
   ]

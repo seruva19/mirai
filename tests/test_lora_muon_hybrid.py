@@ -333,8 +333,8 @@ class LoRAMuonHybridContractTests(unittest.TestCase):
         gen = torch.Generator().manual_seed(53)
         a0 = torch.randn(3, 6, generator=gen)
         b0 = torch.randn(5, 3, generator=gen)
-        ga = torch.randn(3, 6, generator=gen)
-        gb = torch.randn(5, 3, generator=gen)
+        ga_steps = [torch.randn(3, 6, generator=gen), torch.randn(3, 6, generator=gen)]
+        gb_steps = [torch.randn(5, 3, generator=gen), torch.randn(5, 3, generator=gen)]
 
         def _run(*, rms_target: float, nesterov: bool) -> tuple[torch.Tensor, torch.Tensor]:
             a = nn.Parameter(a0.clone())
@@ -347,7 +347,7 @@ class LoRAMuonHybridContractTests(unittest.TestCase):
                 nesterov=nesterov,
                 rms_target=rms_target,
             )
-            for _ in range(2):
+            for ga, gb in zip(ga_steps, gb_steps):
                 a.grad = ga.clone()
                 b.grad = gb.clone()
                 opt.step()
