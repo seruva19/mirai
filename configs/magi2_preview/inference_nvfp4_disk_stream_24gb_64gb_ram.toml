@@ -1,0 +1,48 @@
+# Inference — 24 GiB VRAM / 64 GiB RAM (unmeasured target).
+preset = "magi2_preview_offload"
+
+[model]
+path = "./models/MAGI-2-preview"
+attention_backend = "flex"
+hash_snapshot_contents = false
+
+[model.params.family_params]
+refiner_config_path = ""
+refiner_subfolder = "refiner"
+refiner_attention_backend = "auto"
+
+[inference]
+task = "text_to_video"
+cfg_mode = "batched"
+stage_text_encoder_before_denoiser = true
+text_encoder_weight_quantization = "nf4"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 0
+block_swap_mode = "async"
+
+[memory]
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
+packed_state_preload = "off"
+stream_disk_keep_blocks_resident = true
+packed_vram_resident_layers = 7
+packed_stream_backend = "direct_io"
+packed_stream_cache_gib = 32.0
+packed_stream_cache_eviction = "static_pin"
+packed_stream_share_host_runs = true
+packed_stream_zero_copy_reads = true
+packed_stream_cuda_batch_copy = true
+packed_stream_write_combined_staging = true
+moe_kernel_backend = "grouped"
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 256
+moe_activation_backend = "triton"
+weight_residency_strategy = "stream_disk"
+block_swap_prefetch_depth = 1
+minimum_system_memory_gib = 12.0
+max_pinned_host_gib = 4.0
+
+[logging]
+output_dir = "./outputs/magi2_preview_inference_nvfp4_24gb"

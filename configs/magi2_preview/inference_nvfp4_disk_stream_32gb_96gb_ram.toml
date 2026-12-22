@@ -1,4 +1,4 @@
-# Inference — 32 GiB VRAM / 96 GiB RAM (measured on SM120).
+# Inference — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]
@@ -18,7 +18,7 @@ stage_text_encoder_before_denoiser = true
 text_encoder_weight_quantization = "int8"
 keep_text_encoder_resident = false
 keep_vae_resident = false
-blocks_to_swap = 40
+blocks_to_swap = 0
 block_swap_mode = "async"
 
 [memory]
@@ -26,8 +26,15 @@ frozen_weight_quantization = "nvfp4"
 frozen_weight_quantization_strategy = "compressed_weights"
 frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
 packed_state_preload = "off"
-packed_stream_backend = "io_uring"
-packed_stream_cache_gib = 24.0
+stream_disk_keep_blocks_resident = true
+packed_vram_resident_layers = 14
+packed_stream_backend = "direct_io"
+packed_stream_cache_gib = 44.0
+packed_stream_cache_eviction = "static_pin"
+packed_stream_share_host_runs = true
+packed_stream_zero_copy_reads = true
+packed_stream_cuda_batch_copy = true
+packed_stream_write_combined_staging = true
 moe_kernel_backend = "grouped"
 expert_weight_access = "chunked_dequant"
 expert_dequant_chunk_size = 512

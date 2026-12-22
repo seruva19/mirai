@@ -1,0 +1,39 @@
+# Inference — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
+# Resident denoiser weights total 71.04 GiB (56.95 experts + 14.09 other blocks).
+preset = "magi2_preview_offload"
+
+[model]
+path = "./models/MAGI-2-preview"
+attention_backend = "flex"
+hash_snapshot_contents = false
+
+[model.params.family_params]
+expert_nvfp4_native_layout = true
+expert_fused_fp4 = true
+refiner_config_path = ""
+refiner_subfolder = "refiner"
+refiner_attention_backend = "auto"
+
+[inference]
+task = "text_to_video"
+cfg_mode = "batched"
+stage_text_encoder_before_denoiser = true
+text_encoder_weight_quantization = "int8"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 0
+
+[memory]
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
+moe_kernel_backend = "grouped"
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 512
+moe_activation_backend = "triton"
+weight_residency_strategy = "disabled"
+minimum_system_memory_gib = 8.0
+max_pinned_host_gib = 16.0
+
+[logging]
+output_dir = "./outputs/magi2_preview_inference_nvfp4_80gb"

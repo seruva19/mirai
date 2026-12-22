@@ -24,6 +24,7 @@ _CONFIGS = _ROOT / "configs"
 
 MAGI2_TRAIN = _CONFIGS / "magi2_preview" / "train_offload_32gb_96gb_ram.toml"
 MAGI2_INFER = _CONFIGS / "magi2_preview" / "inference_offload_32gb_96gb_ram.toml"
+MAGI2_NVFP4_32 = MAGI2_INFER.with_name("inference_nvfp4_disk_stream_32gb_96gb_ram.toml")
 LINGBOT_TRAIN = _CONFIGS / "lingbot_video" / "train_nf4_32gb_96gb_ram.toml"
 LINGBOT_INFER = _CONFIGS / "lingbot_video" / "inference_nf4_32gb_96gb_ram.toml"
 LINGBOT_REFINER = _CONFIGS / "lingbot_video" / "inference_nf4_refiner_32gb_96gb_ram.toml"
@@ -42,6 +43,44 @@ def _resolved(path: Path, *, entrypoint: str):
 
 
 class ReleaseProfileConfigTests(unittest.TestCase):
+    def test_magi2_packed_inference_profiles(self) -> None:
+        for path, quant, swaps, layers, cache, chunk in (
+            (MAGI2_INFER.with_name("inference_nvfp4_80gb_fast.toml"), "nvfp4", 0, 0, 0, 512),
+            (MAGI2_NVFP4_32, "nvfp4", 0, 14, 44, 512),
+            (MAGI2_INFER.with_name("inference_nvfp4_disk_stream_24gb_64gb_ram.toml"), "nvfp4", 0, 7, 32, 256),
+            (MAGI2_INFER.with_name("inference_nf4_disk_stream_24gb_64gb_ram.toml"), "nf4", 24, 11, 30, 128),
+        ):
+            with self.subTest(config=path.name):
+                config = _resolved(path, entrypoint="infer")
+                memory = config.memory
+                self.assertEqual(config.inference.blocks_to_swap, swaps)
+                self.assertEqual(memory.frozen_weight_quantization, quant)
+                self.assertEqual(memory.frozen_weight_quantization_strategy, "compressed_weights")
+                self.assertEqual(memory.frozen_weight_packed_state_path, f"./models/magi2-preview-{quant}")
+                self.assertEqual(memory.moe_kernel_backend, "grouped")
+                self.assertEqual(memory.expert_weight_access, "chunked_dequant")
+                self.assertEqual(memory.expert_dequant_chunk_size, chunk)
+                self.assertEqual(memory.moe_activation_backend, "triton")
+                self.assertEqual(memory.packed_vram_resident_layers, layers)
+                self.assertEqual(memory.packed_stream_cache_gib, cache)
+                if not cache:
+                    self.assertEqual(memory.weight_residency_strategy, "disabled")
+                    family = config.model.params.family_params
+                    self.assertTrue(family["expert_nvfp4_native_layout"])
+                    self.assertTrue(family["expert_fused_fp4"])
+                    continue
+                self.assertEqual(memory.weight_residency_strategy, "stream_disk")
+                self.assertEqual(memory.stream_disk_keep_blocks_resident, swaps == 0)
+                self.assertLessEqual(layers, 54 - swaps)
+                self.assertEqual(memory.block_residency_priority, "index")
+                self.assertFalse(memory.block_swap_adaptive_budget)
+                self.assertEqual(memory.packed_stream_backend, "direct_io")
+                self.assertEqual(memory.packed_stream_cache_eviction, "static_pin")
+                self.assertTrue(memory.packed_stream_share_host_runs)
+                self.assertTrue(memory.packed_stream_zero_copy_reads)
+                self.assertTrue(memory.packed_stream_cuda_batch_copy)
+                self.assertTrue(memory.packed_stream_write_combined_staging)
+
     def test_sm120_capacity_boundary(self) -> None:
         for minor in range(10):
             for gib in (24.0, 31.999, 32.0, 32.001, 96.0):
@@ -105,7 +144,9 @@ class ReleaseProfileConfigTests(unittest.TestCase):
                 limit = 60 if tier == 24 else 85
                 if memory.weight_residency_strategy == "stream_disk":
                     if tier == 32:
-                        limit = 48
+                        # The resident-block NVFP4 profile budgets 44 GiB of cache
+                        # plus 16 GiB pinned and an 8 GiB free RAM reserve.
+                        limit = 68 if path == MAGI2_NVFP4_32 else 48
                     if config.model.type == "magi2-preview":
                         self.assertTrue(memory.frozen_weight_packed_state_path)
                         self.assertEqual(memory.packed_state_preload, "off")

@@ -3271,7 +3271,7 @@ Maximum number of tokens whose routed expert branches are evaluated at once duri
 - **Default:** `0`
 - **Allowed / range:** `>= 0`
 
-Denoiser blocks streamed from host RAM during sampling, clamped to the block count. `0` keeps the denoiser fully resident and leaves the residency owner unarmed, so an existing config is unaffected. Above `0` it is the inference-entrypoint opt-in to the same `BlockSwapManager` that serves training, armed in inference mode: the adapter and `training.gradient_checkpointing` preconditions of the training path do not apply, because a sampling forward builds no autograd graph that could read an evicted block. Requires `memory.weight_residency_strategy='block_swap'` or `'stream_disk'` for transport, and rejects `memory.block_residency_planner='phase_aware'`, whose forward-to-backward pins have no backward to serve. Unlike the training key, it works with uncompressed `memory.frozen_weight_quantization='none'` weights. `training.blocks_to_swap` governs the training entrypoint only and is ignored here. Placement never changes the compute graph, so a swapped run samples the same result as the resident one ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py), [`session.py`](mirai/core/inference/session.py)).
+Denoiser blocks streamed from host RAM during sampling, clamped to the block count. `0` preserves the trainer residency policy unless `memory.stream_disk_keep_blocks_resident=true`, which clears block swapping at inference entry. Above `0` it is the inference-entrypoint opt-in to the same `BlockSwapManager` that serves training, armed in inference mode: the adapter and `training.gradient_checkpointing` preconditions of the training path do not apply, because a sampling forward builds no autograd graph that could read an evicted block. Requires `memory.weight_residency_strategy='block_swap'` or `'stream_disk'` for transport, and rejects `memory.block_residency_planner='phase_aware'`, whose forward-to-backward pins have no backward to serve. Unlike the training key, it works with uncompressed `memory.frozen_weight_quantization='none'` weights. `training.blocks_to_swap` governs the training entrypoint only and is ignored here. Placement never changes the compute graph, so a swapped run samples the same result as the resident one ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py), [`session.py`](mirai/core/inference/session.py)).
 
 ### `block_swap_mode`
 
@@ -6999,6 +6999,44 @@ Quant block size (nf4) (compressed_weights, [`specs.py`](mirai/core/moe/runtime/
 
 Frozen transformer-block residency policy ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py)). `block_swap` retains immutable staging tensors in RAM. `stream_disk` atomically writes each non-resident block to a safetensors-backed mapping under the run output directory, defaults to streaming every block when `training.blocks_to_swap=0`, and uses the same bounded forward/backward residency schedule. It requires `block_swap_transfer_strategy="per_tensor"`; trainable adapter tensors are never written into the immutable backing files. On Linux, `python scripts/tools/probe_hw.py --path <model-dir>` can measure storage and PCIe H2D throughput and emit a calibrated residency configuration snippet.
 
+### `stream_disk_keep_blocks_resident`
+
+- **Type:** bool
+- **Default:** `false`
+- **Allowed / range:** strict boolean, `true` requires `weight_residency_strategy="stream_disk"` and pipeline support.
+
+Experimental MAGI-2 Preview option. At zero training or inference swaps, keep
+transformer blocks on device and stream packed experts from
+`frozen_weight_packed_state_path`. No block offload directory is needed.
+A positive swap count still requests block swapping. With the default, zero
+training swaps streams every block and zero inference swaps leaves that policy intact.
+
+### `packed_vram_resident_layers`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** `0` through the packed layer count. Mutually exclusive with a positive `packed_vram_budget_gib`.
+
+Experimental MAGI-2 Preview prefix for a packed `stream_disk` artifact with
+a range reader. The first K expert layers load as resident buffers. Remaining
+layers use the configured stream and host cache. K equal to the layer count
+creates no reader. For a partial prefix with block swapping, use
+`block_residency_priority="index"`, disable adaptive swapping and leave at
+least K blocks resident. Block swapping can still move fully loaded stores.
+
+### `packed_vram_budget_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite and nonnegative. Positive values require `packed_vram_resident_layers=0`.
+
+Select the largest consecutive prefix fitting the budget using packed tensor
+bytes, excluding shard headers. The same requirements as the layer count apply.
+This budget excludes activations, other weights, allocator overhead and stream
+staging. To keep all blocks and stream the suffix, for example, set
+`stream_disk_keep_blocks_resident=true` and `packed_vram_budget_gib=8.0` under
+`[memory]` with zero swaps. Evaluate parity with `tests/test_magi2_packed_stream.py`.
+
 ### `stream_disk_direct_shards`
 
 - **Type:** bool
@@ -8008,7 +8046,15 @@ Opt-in batched H2D submission via CUDA `cuMemcpyBatchAsync` when available on th
 
 - **Type:** str
 - **Default:** `"lru"`
-- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`, `hot_scales`, `s3_fifo`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+- **Allowed / range:** `lru`, `pinned_fraction`, `schedule_opt`, `scan_resistant`, `hot_scales`, `s3_fifo`, `static_pin`; case-insensitive and normalized to lowercase. Values other than `lru` require `packed_stream_cache_gib > 0` and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
+
+Experimental `static_pin` keeps admitted host entries until the cache is cleared,
+including when a copy reaches VRAM. It accepts runs in arrival order while they
+fit. With `packed_stream_share_host_runs = true`, exact contiguous runs share
+storage and overflow reads bypass the cache without copying rows. Keep
+`packed_stream_cache_pinned_fraction = 0.0` and joint host budgeting disabled.
+Compare `cache_hits`, `cache_static_skips` and `cache_shared_run_bytes` across
+repeated scans with the same cache capacity.
 
 `s3_fifo` partitions the host cache into small and main FIFO queues with a
 bounded ghost queue to resist one-hit scans without global LRU lock contention.
@@ -8104,6 +8150,16 @@ striped reads assign each page to one lane and keep pages with predicted
 prefixes on the primary. Only the initiating request
 records storage bytes. The reader verifies each decoded page before use. Missing,
 incompatible or damaged pages raise an error. See the [preparation procedure](model_support/magi2_preview.md).
+
+### `packed_stream_cache_pin_layers`
+
+- **Type:** int
+- **Default:** `0`
+- **Allowed / range:** Nonnegative. Positive values require `static_pin`.
+
+Zero allows every streamed module. A positive value limits admission to the
+first N streamed modules in model order, excluding resident layers. The byte
+limit still applies within those modules.
 
 ### `packed_stream_cache_pinned_fraction`
 
