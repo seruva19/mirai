@@ -153,8 +153,8 @@ def _prepare_refiner_branch(
     modality_dispatcher = ModalityDispatcher(modality_mapping, 3)
     permute_mapping = modality_dispatcher.permute_mapping
     inv_permute_mapping = modality_dispatcher.inv_permute_mapping
-    video_mask = modality_mapping == Modality.VIDEO
-    audio_mask = modality_mapping == Modality.AUDIO
+    video_mask = modality_mapping.eq(int(Modality.VIDEO))
+    audio_mask = modality_mapping.eq(int(Modality.AUDIO))
     rope = transformer.pre_adapter.rope(coords_mapping)
     x = ModalityDispatcher.permute(
         x.to(transformer.config.params_dtype), permute_mapping
@@ -971,8 +971,16 @@ class Magi2Refiner:
             if self._block_swap_manager is not None:
                 raise RuntimeError("MAGI-2 refiner CUDA graphs fail closed for block swapping.")
             return owner.forward(packed)
-        with self._bind_fixed_attention((packed,)) as (frozen,):
-            return self.transformer(*frozen)
+        try:
+            with self._bind_fixed_attention((packed,)) as (frozen,):
+                return self.transformer(*frozen)
+        except BaseException:
+            from mirai.vendors.magi2_preview.infra.parallelism.context_parallel.ulysses_scheduler import (
+                ulysses_scheduler,
+            )
+
+            ulysses_scheduler().reset()
+            raise
 
     @torch.compiler.disable
     def forward_pair(

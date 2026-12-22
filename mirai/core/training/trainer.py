@@ -273,10 +273,15 @@ class Trainer:
         self._training_paged_pool = manager
 
     def close(self) -> None:
-        if self._training_paged_pool is not None:
-            self._training_paged_pool.close()
-            self.pipeline._training_paged_pool = None
-            self._training_paged_pool = None
+        try:
+            if self._training_paged_pool is not None:
+                self._training_paged_pool.close()
+                self.pipeline._training_paged_pool = None
+                self._training_paged_pool = None
+        finally:
+            close = getattr(self.pipeline, "close_packed_streams", None)
+            if callable(close):
+                close()
 
     @staticmethod
     def _resolve_weight_residency_strategy(config: TrainingConfig) -> str:

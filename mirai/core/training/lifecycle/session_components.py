@@ -131,6 +131,7 @@ def build_training_runtime_components(
             config.optimizer.lora_muon_gauge_rebalance_alpha
         ),
         router_lr_scale=config.optimizer.router_lr_scale,
+        moe_weight_decay=config.optimizer.moe_weight_decay,
     )
     if bool(config.training.optimizer_cpu_offload):
         optimizer_result = OptimizerBuildResult(

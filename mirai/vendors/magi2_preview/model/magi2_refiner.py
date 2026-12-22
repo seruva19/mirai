@@ -2261,9 +2261,13 @@ class PostAdapter(torch.nn.Module):
             dtype=torch.float32,
         )
 
+    @torch.compiler.disable
     def forward(
         self, x: torch.Tensor, video_mask: torch.Tensor, audio_mask: torch.Tensor
     ) -> torch.Tensor:
+        for name, mask in (("video_mask", video_mask), ("audio_mask", audio_mask)):
+            if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != (x.shape[0],):
+                raise ValueError(f"{name} must be a boolean tensor of shape [{x.shape[0]}].")
         x_video = x[video_mask].to(self.final_norm_video.weight.dtype)
         x_video = self.final_norm_video(x_video)
         x_video = self.final_linear_video(x_video)
@@ -2339,9 +2343,9 @@ class Transformer(torch.nn.Module):
             modality_dispatcher.inv_permute_mapping,
         )
         # assert modality_dispatcher.is_sorted
-        video_mask = modality_mapping == Modality.VIDEO
-        audio_mask = modality_mapping == Modality.AUDIO
-        text_mask = modality_mapping == Modality.TEXT
+        video_mask = modality_mapping.eq(int(Modality.VIDEO))
+        audio_mask = modality_mapping.eq(int(Modality.AUDIO))
+        text_mask = modality_mapping.eq(int(Modality.TEXT))
 
         # Compact inputs have already passed through the same modality-specific
         # projections before concatenation. Only RoPE remains input-dependent.

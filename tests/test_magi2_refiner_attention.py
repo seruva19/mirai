@@ -21,8 +21,10 @@ Attribution: SandAI MAGI-2-preview, Apache-2.0
 
 from __future__ import annotations
 
+import inspect
 import sys
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -87,6 +89,99 @@ def test_compact_refiner_tokens_match_padded_adapter_projection(
     actual = vendored_refiner_module.embed_compact_refiner_tokens(adapter, compact)
 
     assert torch.equal(actual, reference[order])
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("audio_rows", [0, 2])
+@torch.no_grad()
+def test_refiner_token_masks_and_output_channels(
+    vendored_refiner_module, monkeypatch, compact, audio_rows
+):
+    from mirai.core.models.magi2_preview.refiner import (
+        _finish_refiner_branch,
+        _prepare_refiner_branch,
+    )
+    from mirai.vendors.magi2_preview.infra.distributed import psm
+
+    m = vendored_refiner_module
+    config = m.AdapterConfig(
+        hidden_size=24, num_attention_heads=2, text_in_channels=7,
+        video_in_channels=48, audio_in_channels=64, params_dtype=torch.float32,
+    )
+    pre = m.Adapter(config)
+    post = m.PostAdapter(config)
+    model = types.SimpleNamespace(
+        config=config, pre_adapter=pre, post_adapter=post,
+        block=lambda x, rope, **kwargs: x,
+    )
+    video = torch.arange(96).float().reshape(2, 48)
+    audio = torch.arange(audio_rows * 64).float().reshape(audio_rows, 64)
+    text = torch.ones(1, 7)
+    groups = ((0, video), (1, audio), (2, text))
+    order = torch.tensor([2 + audio_rows, 0, *range(2, 2 + audio_rows), 1])
+    mapping = torch.tensor([0, 0] + [1] * audio_rows + [2])[order]
+    n = len(mapping)
+    coords = torch.tensor([[0, 0, 0, 2, 2, 2, 2, 2, 2]], dtype=torch.float32).repeat(n, 1)
+    if compact:
+        tokens = m.CompactRefinerTokens(groups, order)
+    else:
+        tokens = torch.cat([
+            torch.nn.functional.pad(rows, (0, 64 - rows.shape[1])) for _, rows in groups
+        ])[order]
+    scheduler = types.SimpleNamespace(dispatch=lambda x: x, undispatch=lambda x: x, cp_split_sizes=[n])
+    monkeypatch.setattr(m, "ulysses_scheduler", lambda: scheduler)
+    monkeypatch.setattr(psm, "get_world_size", lambda group: 1)
+    expected = torch.zeros(n, 64)
+    expected[:2, :48] = post.final_linear_video(post.final_norm_video(pre.video_embedder(video)))
+    if audio_rows:
+        expected[2:-1] = post.final_linear_audio(post.final_norm_audio(pre.audio_embedder(audio)))
+
+    seen = []
+    post.register_forward_pre_hook(lambda module, args: seen.append(args[1:]))
+    packed = (tokens, coords, mapping, None, None)
+    forward = torch.compile(inspect.unwrap(m.Transformer.forward), backend="eager", dynamic=True)
+    assert torch.equal(forward(model, *packed), expected[order])
+    if compact:
+        branch = _prepare_refiner_branch(model, packed)
+        assert torch.equal(_finish_refiner_branch(model, branch), expected[order])
+    assert len(seen) == 1 + int(compact)
+    for masks in seen:
+        for index, mask in enumerate(masks):
+            assert isinstance(mask, torch.Tensor) and mask.dtype == torch.bool
+            assert mask.shape == (n,)
+            assert torch.equal(mask, mapping == index)
+
+
+def test_refiner_post_adapter_rejects_invalid_masks(vendored_refiner_module):
+    post = vendored_refiner_module.PostAdapter(
+        types.SimpleNamespace(hidden_size=24, video_in_channels=48, audio_in_channels=64)
+    )
+    x = torch.zeros(3, 24)
+    valid = torch.zeros(3, dtype=torch.bool)
+    for invalid in (False, torch.tensor(False), valid.long(), valid[:, None], valid[:2]):
+        with pytest.raises(ValueError, match="video_mask"):
+            post(x, invalid, valid)
+        with pytest.raises(ValueError, match="audio_mask"):
+            post(x, valid, invalid)
+
+
+def test_refiner_target_grid_is_independent_of_preview_size():
+    from mirai.core.models.magi2_preview.refiner import Magi2Refiner
+
+    path = Path(__file__).resolve().parents[1] / "mirai/vendors/magi2_preview/configs/magi2_refiner.json"
+    refiner = Magi2Refiner(types.SimpleNamespace(path="./models/MAGI-2-preview"), config_path=str(path))
+    options = dict(steps=None, shift=None, cfg_scale=None, scheduler="unipc",
+                   preview_height=544, preview_width=960)
+    for height, width, target, latent in (
+        (None, None, (1088, 1920), (68, 120)),
+        (544, 960, (544, 960), (34, 60)),
+        (1088, 1920, (1088, 1920), (68, 120)),
+    ):
+        settings = refiner.settings(height=height, width=width, **options)
+        assert (settings.height, settings.width) == target
+        assert refiner.latent_size(settings) == latent
+    with pytest.raises(RuntimeError, match="height=1080.*multiple of 16"):
+        refiner.settings(height=1080, width=1920, **options)
 
 
 # --------------------------------------------------------------------------- #
@@ -1075,31 +1170,32 @@ def test_fixed_window_attention_supports_partial_final_head_chunk(
 def test_refiner_cpu_activations_cuda_parity_and_paired_cfg(
     vendored_refiner_module,
 ) -> None:
-    from mirai.core.models.magi2_preview.refiner import (
-        Magi2RefinerFlexAttentionBackend,
-        attach_refiner_attention_chunking,
-        attach_refiner_attention_backend,
-    )
+    from mirai.core.models.magi2_preview.refiner import attach_refiner_attention_chunking
 
     device = torch.device("cuda:0")
-    cfg = vendored_refiner_module.ModelConfig(
+    cfg = vendored_refiner_module.AttentionConfig(
         num_layers=1,
         hidden_size=128,
         head_dim=32,
         num_heads_q=4,
         num_heads_kv=2,
-        num_query_groups=2,
+        num_modality=1,
+        params_dtype=torch.bfloat16,
+        checkpoint_qk_layernorm_rope=False,
         enable_attn_gating=True,
-        local_attn_layers=[],
+        use_local_attn=True,
     )
-    attn_ref = vendored_refiner_module.Attention(cfg, 0).to(device=device, dtype=torch.bfloat16).eval()
-    attn_cpu = vendored_refiner_module.Attention(cfg, 0).to(device=device, dtype=torch.bfloat16).eval()
+    torch.manual_seed(91)
+    attn_ref = vendored_refiner_module.Attention(cfg).to(device).eval()
+    attn_cpu = vendored_refiner_module.Attention(cfg).to(device).eval()
+    with torch.no_grad():
+        for parameter in attn_ref.parameters():
+            parameter.uniform_(-0.04, 0.04)
     attn_cpu.load_state_dict(attn_ref.state_dict())
     attach_refiner_attention_backend(attn_ref, Magi2RefinerFlexAttentionBackend())
     attach_refiner_attention_backend(attn_cpu, Magi2RefinerFlexAttentionBackend())
     attach_refiner_attention_chunking(attn_cpu, chunk_tokens=8, head_chunk_size=2, cpu_activations=True)
 
-    torch.manual_seed(91)
     tokens = 16
     x = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
     rope = torch.randn(tokens, 32, device=device, dtype=torch.float32)
@@ -1107,8 +1203,17 @@ def test_refiner_cpu_activations_cuda_parity_and_paired_cfg(
     dispatcher = vendored_refiner_module.ModalityDispatcher(
         torch.zeros(tokens, device=device, dtype=torch.int64), num_modalities=1
     )
+    handler = types.SimpleNamespace(
+        q_ranges=_ranges([(0, tokens)]).to(device),
+        k_ranges=_ranges([(0, tokens)]).to(device),
+        attn_type_map=torch.zeros(1, device=device, dtype=torch.int32),
+        max_seqlen_q=tokens,
+        auto_range_merge=False,
+        sparse_load=False,
+    )
+    args = (x, rope, perm, perm, None, handler, dispatcher, [])
     with torch.inference_mode():
-        y_ref = attn_ref(x, rope, perm, dispatcher, None, [])
-        y_cpu = attn_cpu(x, rope, perm, dispatcher, None, [])
+        y_ref = attn_ref(*args)
+        y_cpu = attn_cpu(*args)
     assert y_cpu.device == device
     torch.testing.assert_close(y_cpu, y_ref, rtol=3e-2, atol=3e-2)

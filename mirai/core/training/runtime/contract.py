@@ -34,7 +34,9 @@ from mirai.core.training.training_policy import validate_training_policy_configs
 
 
 _PAIRED_LORA_OPTIMIZER_TYPES = frozenset({"lora_pro_adamw", "lora_muon"})
-_STOCHASTIC_ROUNDING_OPTIMIZER_TYPES = frozenset({"adamw", "lora_muon_hybrid"}).union(
+_STOCHASTIC_ROUNDING_OPTIMIZER_TYPES = frozenset(
+    {"adamw", "adamw_8bit_sr", "lora_muon_hybrid"}
+).union(
     _PAIRED_LORA_OPTIMIZER_TYPES,
     SELECTED_EXPERT_OPTIMIZER_TYPES,
 )
@@ -977,6 +979,14 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "optimizer.router_lr_scale must be finite and > 0.",
     )
     _check(
+        config.optimizer.moe_weight_decay is None
+        or (
+            math.isfinite(float(config.optimizer.moe_weight_decay))
+            and float(config.optimizer.moe_weight_decay) >= 0.0
+        ),
+        "optimizer.moe_weight_decay must be finite and >= 0.",
+    )
+    _check(
         not stochastic_rounding
         or optimizer_type in _STOCHASTIC_ROUNDING_OPTIMIZER_TYPES,
         "optimizer.stochastic_rounding=true requires optimizer.type to be one "
@@ -1003,9 +1013,10 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "trainable router masters and EMA disabled.",
         )
     _check(
-        optimizer_type not in {"adamw_bf16_sr", "flash_adamw", "flash_adamw_fused"}
+        optimizer_type
+        not in {"adamw_bf16_sr", "adamw_8bit_sr", "flash_adamw", "flash_adamw_fused"}
         or not bool(config.training.optimizer_cpu_offload),
-        "BF16 and FlashAdamW optimizers require training.optimizer_cpu_offload=false.",
+        "BF16, 8-bit SR, and FlashAdamW optimizers require training.optimizer_cpu_offload=false.",
     )
     try:
         MoEOptimizationPolicy.from_memory_config(config.memory)

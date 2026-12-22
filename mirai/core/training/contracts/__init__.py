@@ -1,0 +1,1 @@
+"""Training-wide behavioral contracts."""

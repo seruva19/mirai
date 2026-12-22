@@ -73,6 +73,7 @@ class _OptimizerBuildContext:
     lora_muon_gauge_rebalance_interval: int = 0
     lora_muon_gauge_rebalance_alpha: float = 1.0
     router_lr_scale: float = 1.0
+    moe_weight_decay: float | None = None
 
 
 # Builder signature: (context) -> OptimizerBuildResult. Builtins register at
@@ -236,6 +237,19 @@ def _is_router_parameter(name: str) -> bool:
     return "gate" in parts and any("moe" in part for part in parts)
 
 
+def _is_routed_expert_parameter(name: str) -> bool:
+    """Match routed MoE expert weights/adapters while excluding routers and shared experts."""
+    key = name.lower()
+    if _is_router_parameter(key) or "shared_expert" in key:
+        return False
+    parts = key.split(".")
+    return any(
+        part in {"experts", "routed_experts", "expert_adapters", "_mirai_expert_lora"}
+        or part.startswith("expert_")
+        for part in parts
+    )
+
+
 def build_param_groups(
     *,
     named_params,
@@ -245,6 +259,7 @@ def build_param_groups(
     loraplus_lr_ratio: float,
     module_lr_multipliers: dict[str, float] | None = None,
     router_lr_scale: float = 1.0,
+    moe_weight_decay: float | None = None,
     paired_param_ids: frozenset[int] | None = None,
 ) -> list[dict]:
     named = list(named_params)
@@ -253,6 +268,10 @@ def build_param_groups(
         raise ValueError(f"Unsupported weight_decay_filter '{weight_decay_filter}'.")
     if not math.isfinite(float(router_lr_scale)) or float(router_lr_scale) <= 0.0:
         raise ValueError("router_lr_scale must be finite and > 0.")
+    if moe_weight_decay is not None and (
+        not math.isfinite(float(moe_weight_decay)) or float(moe_weight_decay) < 0.0
+    ):
+        raise ValueError("moe_weight_decay must be finite and >= 0.")
 
     grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = {}
     multipliers = {
@@ -294,13 +313,19 @@ def build_param_groups(
             # EDM2 optimizes the uncertainty head without decoupled decay.
             decay_value = 0.0
         elif mode == "none":
-            decay_value = float(weight_decay)
+            decay_value = (
+                float(moe_weight_decay)
+                if moe_weight_decay is not None and _is_routed_expert_parameter(key)
+                else float(weight_decay)
+            )
         elif mode == "router_aware" and _is_router_parameter(key):
             # Decay pulls router logits toward zero, which flattens the routing
             # distribution the frozen checkpoint encodes.
             decay_value = 0.0
         elif key.endswith("bias") or ("lora_b" in key and not is_paired):
             decay_value = 0.0
+        elif moe_weight_decay is not None and _is_routed_expert_parameter(key):
+            decay_value = float(moe_weight_decay)
         else:
             decay_value = float(weight_decay)
         lr_value = _lr_for_name(name)
@@ -345,6 +370,7 @@ def build_optimizer(
     lora_muon_gauge_rebalance_interval: int = 0,
     lora_muon_gauge_rebalance_alpha: float = 1.0,
     router_lr_scale: float = 1.0,
+    moe_weight_decay: float | None = None,
 ) -> OptimizerBuildResult:
     if named_params is not None:
         named_params = tuple(named_params)
@@ -367,6 +393,7 @@ def build_optimizer(
             loraplus_lr_ratio=loraplus_lr_ratio,
             module_lr_multipliers=module_lr_multipliers,
             router_lr_scale=router_lr_scale,
+            moe_weight_decay=moe_weight_decay,
             paired_param_ids=paired_param_ids,
         )
     opt_params = param_groups if param_groups is not None else params
@@ -407,6 +434,7 @@ def build_optimizer(
             lora_muon_gauge_rebalance_alpha
         ),
         router_lr_scale=float(router_lr_scale),
+        moe_weight_decay=None if moe_weight_decay is None else float(moe_weight_decay),
     )
     builder = OptimizerRegistry.get(optimizer_type)
     return builder(ctx)
@@ -497,6 +525,19 @@ def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
         weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
     )
     return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw_bf16_sr", used_fallback=False)
+
+
+@register_optimizer("adamw_8bit_sr")
+def _build_adamw_8bit_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from mirai.core.training.optim.adamw_8bit_sr import AdamW8BitSR
+
+    optimizer = AdamW8BitSR(
+        ctx.opt_params,
+        named_params=ctx.selected_expert_named_params or None,
+        lr=ctx.lr,
+        weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw_8bit_sr", used_fallback=False)
 
 
 @register_optimizer("flash_adamw")
@@ -612,13 +653,14 @@ def _build_selected_expert_adamw_family(
         SOLO_4_2_STATE_FORMAT,
     )
 
+    effective_wd = ctx.moe_weight_decay if ctx.moe_weight_decay is not None else ctx.weight_decay
     optimizer = SelectedExpertAdamW(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
         named_params=ctx.selected_expert_named_params,
         expert_ids_by_name=ctx.selected_expert_plan,
         lr=ctx.lr,
-        weight_decay=ctx.weight_decay,
+        weight_decay=effective_wd,
         stochastic_rounding=ctx.stochastic_rounding,
         betas=SOLO_4_2_BETAS if low_bit else (0.9, 0.999),
         state_format=SOLO_4_2_STATE_FORMAT if low_bit else "native",
@@ -653,13 +695,14 @@ def _build_selected_expert_adam_mini(
         SelectedExpertAdamMini,
     )
 
+    effective_wd = ctx.moe_weight_decay if ctx.moe_weight_decay is not None else ctx.weight_decay
     optimizer = SelectedExpertAdamMini(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
         named_params=ctx.selected_expert_named_params,
         expert_ids_by_name=ctx.selected_expert_plan,
         lr=ctx.lr,
-        weight_decay=ctx.weight_decay,
+        weight_decay=effective_wd,
         stochastic_rounding=ctx.stochastic_rounding,
     )
     return OptimizerBuildResult(
@@ -680,6 +723,7 @@ def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: 
 
     cls = SelectedExpertMESH if hidden else SelectedExpertMESHFull if mesh_full else SelectedExpertSkewAdam
     name = "selected_expert_mesh" if hidden else "selected_expert_mesh_full" if mesh_full else "selected_expert_skew_adam"
+    effective_wd = ctx.moe_weight_decay if ctx.moe_weight_decay is not None else ctx.weight_decay
     optimizer = cls(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
@@ -687,7 +731,7 @@ def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: 
         expert_ids_by_name=ctx.selected_expert_plan,
         parameter_roles=ctx.selected_expert_parameter_roles,
         lr=ctx.lr,
-        weight_decay=ctx.weight_decay,
+        weight_decay=effective_wd,
         stochastic_rounding=ctx.stochastic_rounding,
     )
     return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
@@ -727,13 +771,14 @@ def _build_selected_expert_muon_family(
         "selected_expert_adamuon" if adaptive else "selected_expert_muon"
     )
     optimizer_cls = SelectedExpertAdaMuon if adaptive else SelectedExpertMuon
+    effective_wd = ctx.moe_weight_decay if ctx.moe_weight_decay is not None else ctx.weight_decay
     optimizer = optimizer_cls(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
         named_params=ctx.selected_expert_named_params,
         expert_ids_by_name=ctx.selected_expert_plan,
         lr=ctx.lr,
-        weight_decay=ctx.weight_decay,
+        weight_decay=effective_wd,
         momentum=ctx.muon_momentum,
         nesterov=ctx.muon_nesterov,
         ns_steps=ctx.muon_ns_steps,

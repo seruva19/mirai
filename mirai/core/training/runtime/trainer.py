@@ -485,6 +485,14 @@ def _configure_pipeline_runtime(
         transfer_strategy = str(
             config.memory.block_swap_transfer_strategy
         ).strip().lower()
+        if getattr(config.memory, "stream_disk_keep_blocks_resident", False):
+            from inspect import signature
+
+            residency_options["keep_blocks_resident"] = True
+            try:
+                signature(pipeline.set_weight_residency_strategy).bind(**residency_options)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("The pipeline does not support stream_disk_keep_blocks_resident.") from exc
         if transfer_strategy != "per_tensor":
             residency_options["block_swap_transfer_strategy"] = transfer_strategy
         if bool(getattr(config.memory, "block_swap_adaptive_budget", False)):

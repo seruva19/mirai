@@ -328,29 +328,42 @@ class LoRALinear(nn.Module):
         can_fuse = getattr(self.base, "can_fuse_lora_residual", None)
         fuse_residual = not self.use_dora and callable(can_fuse) and can_fuse(x)
         base_out = None if fuse_residual else self._base_forward(x)
-        if self.training and self._rank_dropout > 0.0:
-            lora_in = F.dropout(x, p=float(self._rank_dropout), training=True)
-        else:
-            lora_in = x
-        a = self.lora_a.to(device=x.device, dtype=x.dtype)
-        b = self.lora_b.to(device=x.device, dtype=x.dtype)
-        a, b = apply_lora_parameter_dropout(
-            a,
-            b,
-            probability=self._lora_parameter_dropout,
-            training=self.training,
-        )
-        down = F.linear(lora_in, a)
-        if self._timestep_mask_per_sample is not None:
-            down = self._apply_timestep_mask(down)
-        if self._tc_gate_hypernet is not None:
-            down = self._apply_tc_gate(down)
-        delta = F.linear(down, b)
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
             * float(self._lora_scale)
             * float(self._rank_schedule_scale)
         )
+        if (
+            not self.use_dora
+            and not fuse_residual
+            and scale == 0.0
+            and not (
+                torch.is_grad_enabled()
+                and (self.lora_a.requires_grad or self.lora_b.requires_grad)
+            )
+        ):
+            return base_out
+        if self.training and self._rank_dropout > 0.0:
+            lora_in = F.dropout(x, p=float(self._rank_dropout), training=True)
+        else:
+            lora_in = x
+        a = (
+            self.lora_a
+            if self.lora_a.device == x.device and self.lora_a.dtype == x.dtype
+            else self.lora_a.to(device=x.device, dtype=x.dtype)
+        )
+        b = (
+            self.lora_b
+            if self.lora_b.device == x.device and self.lora_b.dtype == x.dtype
+            else self.lora_b.to(device=x.device, dtype=x.dtype)
+        )
+        if self.training and self._lora_parameter_dropout > 0.0:
+            a, b = apply_lora_parameter_dropout(
+                a,
+                b,
+                probability=self._lora_parameter_dropout,
+                training=True,
+            )
         if self.use_dora:
             base_weight = getattr(self.base, "weight")
             if base_weight.device != x.device or base_weight.dtype != x.dtype:
@@ -370,9 +383,26 @@ class LoRALinear(nn.Module):
                 ),
             )
             return base_out + F.linear(lora_in, effective - base_weight, None)
+        down = F.linear(lora_in, a)
+        if self._timestep_mask_per_sample is not None:
+            down = self._apply_timestep_mask(down)
+        if self._tc_gate_hypernet is not None:
+            down = self._apply_tc_gate(down)
         if fuse_residual:
+            delta = F.linear(down, b)
             return self.base.forward_with_lora_residual(x, delta * scale)
-        return base_out + (delta * scale)
+        if (
+            base_out.numel() > 0
+            and base_out.device == down.device
+            and base_out.dtype == down.dtype
+        ):
+            b_mat = b if b.dtype == down.dtype else b.to(dtype=down.dtype)
+            base_2d = base_out.reshape(-1, self.out_features)
+            down_2d = down.reshape(-1, self.rank)
+            return torch.addmm(
+                base_2d, down_2d, b_mat.t(), beta=1.0, alpha=scale
+            ).view_as(base_out)
+        return base_out + (F.linear(down, b) * scale)
 
     def _base_forward(self, x: Any) -> Any:
         base = self.base

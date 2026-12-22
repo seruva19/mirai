@@ -136,6 +136,10 @@ class UlyssesScheduler(Generic[T]):
         self._cp_split_sizes = None
         return output
 
+    def reset(self) -> None:
+        """Clear cached split sizes after an aborted forward."""
+        self._cp_split_sizes = None
+
 
 _ULYSSES_SCHEDULER = UlyssesScheduler()
 

@@ -86,7 +86,8 @@ def _with_checkpoint_routes(run):
 
     def wrapped(value):
         nonlocal recording
-        replay = None if recording else iter(saved)
+        is_pass1 = recording
+        replay = None if is_pass1 else iter(saved)
         recording = False
 
         def route(module, indices=None):
@@ -99,9 +100,12 @@ def _with_checkpoint_routes(run):
                 raise RuntimeError("MAGI-2 checkpoint route order changed during recomputation.")
             return entry[1]
 
+        from mirai.core.models.magi2_preview.fused_norm_ops import mhc_saves_enabled
+
         token = _CHECKPOINT_ROUTES.set(route)
         try:
-            return run(value)
+            with mhc_saves_enabled(not is_pass1):
+                return run(value)
         finally:
             _CHECKPOINT_ROUTES.reset(token)
 
@@ -1827,6 +1831,21 @@ def _sinkhorn_knopp_affine(
     out_dtype: torch.dtype,
     backend: str,
 ) -> torch.Tensor:
+    if torch.is_grad_enabled() or _use_training_math():
+        from mirai.core.models.magi2_preview.fused_norm_ops import (
+            fused_mhc_sinkhorn_knopp_affine,
+        )
+
+        return fused_mhc_sinkhorn_knopp_affine(
+            x,
+            alpha,
+            bias,
+            matmul_scale=matmul_scale,
+            num_sk_iters=num_sk_iters,
+            sk_eps=sk_eps,
+            out_dtype=out_dtype,
+            use_triton=(backend in ("triton", "auto") and x.is_cuda),
+        )
     if _use_triton_backend(x, backend):
         return _triton_sinkhorn_knopp_affine_forward(
             x, alpha, bias, matmul_scale, num_sk_iters, sk_eps, out_dtype
@@ -1868,6 +1887,7 @@ def _apply_hpre_fwd_kernel(
             + c_offsets[None, :] * x_stride_c,
             mask=c_mask[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.float32)
         out = tl.sum(hpre * x, axis=0)
         tl.store(
@@ -1901,6 +1921,12 @@ def _triton_apply_hpre_forward(h_pre: torch.Tensor, x: torch.Tensor) -> torch.Te
 
 
 def _apply_hpre(h_pre: torch.Tensor, x: torch.Tensor, backend: str) -> torch.Tensor:
+    if torch.is_grad_enabled() or _use_training_math():
+        from mirai.core.models.magi2_preview.fused_norm_ops import fused_mhc_apply_hpre
+
+        return fused_mhc_apply_hpre(
+            h_pre, x, use_triton=(backend in ("triton", "auto") and x.is_cuda)
+        )
     if _use_triton_backend(x, backend):
         return _triton_apply_hpre_forward(h_pre, x)
     return torch.einsum("tn,tnc->tc", h_pre, x)
@@ -1972,6 +1998,7 @@ def _hyper_connect_fwd_kernel(
                     + c_offsets * stride_res_c,
                     mask=c_mask,
                     other=0.0,
+                    eviction_policy="evict_first",
                 ).to(tl.float32)
                 acc += h_res_ij * res_row
 
@@ -1984,6 +2011,7 @@ def _hyper_connect_fwd_kernel(
                 + c_offsets * stride_output_c,
                 acc.to(output_ptr.dtype.element_ty),
                 mask=c_mask,
+                eviction_policy="evict_first",
             )
 
 
@@ -2029,6 +2057,18 @@ def _hyper_connect(
     h_res: torch.Tensor,
     backend: str,
 ) -> torch.Tensor:
+    if torch.is_grad_enabled() or _use_training_math():
+        from mirai.core.models.magi2_preview.fused_norm_ops import (
+            fused_mhc_hyper_connect,
+        )
+
+        return fused_mhc_hyper_connect(
+            res,
+            out,
+            h_post,
+            h_res,
+            use_triton=(backend in ("triton", "auto") and res.is_cuda),
+        )
     if _use_triton_backend(res, backend):
         return _triton_hyper_connect_forward(res, out, h_post, h_res)
     out_mstream = torch.einsum("tn,tc->tnc", h_post, out)
@@ -3626,16 +3666,22 @@ class TransformerLayer(nn.Module):
             attn_in, rope, varlen_handler, modality_dispatcher, cp_split_sizes
         )
 
-        s_, h_post_mlp_, h_res_mlp_, mlp_in = self._forward_mhc_attn_to_mlp(
-            s, attn_out, h_post_attn_, h_res_attn_, modality_dispatcher
+        from mirai.core.models.magi2_preview.fused_norm_ops import (
+            mhc_dead_cotangent_alias,
         )
+
+        with mhc_dead_cotangent_alias(True):
+            s_, h_post_mlp_, h_res_mlp_, mlp_in = self._forward_mhc_attn_to_mlp(
+                s, attn_out, h_post_attn_, h_res_attn_, modality_dispatcher
+            )
         # Mirai edit: the layerwise no-grad scheduler can defer the MLP tail.
         submit = getattr(self, "_mirai_segment_submit", None)
         if submit is not None:
             return submit(s_, h_post_mlp_, h_res_mlp_, mlp_in, modality_dispatcher)
         mlp_out = self.mlp(mlp_in, modality_dispatcher)
 
-        s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)
+        with mhc_dead_cotangent_alias(True):
+            s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)
         return s.reshape(s.shape[0], -1)
 
     def _forward_mhc_pre_attn(
@@ -3777,8 +3823,20 @@ class TransformerBlock(nn.Module):
                 # Non-reentrant checkpointing supports the non-Tensor native
                 # routing helpers captured by this closure and recomputes each
                 # resident layer during backward before its swap hook releases it.
+                # Suppress mHC denominator/activation saves during pass-1 forward.
+                from mirai.core.models.magi2_preview.fused_norm_ops import (
+                    mhc_saves_enabled,
+                )
+
+                _ckpt_call = 0
+
                 def run(value, active_layer=layer):
-                    return active_layer(value, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+                    nonlocal _ckpt_call
+                    _ckpt_call += 1
+                    with mhc_saves_enabled(_ckpt_call > 1):
+                        return active_layer(
+                            value, rope, varlen_handler, modality_dispatcher, cp_split_sizes
+                        )
 
                 if getattr(self, "checkpoint_route_replay", False):
                     run = _with_checkpoint_routes(run)
