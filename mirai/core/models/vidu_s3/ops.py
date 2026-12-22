@@ -1534,12 +1534,59 @@ class TP4EmulatedRouter(_FP32ScaleModule):
         return indices, weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6), logits
 
 
-def _route_assignments(expert_ids):
-    flat_ids = expert_ids.flatten()
+def _route_assignments_offsets(expert_ids: torch.Tensor, num_experts: int):
+    """Device-only fixed-[E] routing histogram and cumulative int32 offsets (0 host syncs)."""
+    flat_ids = expert_ids.reshape(-1).to(dtype=torch.int64)
     order = flat_ids.argsort(stable=True)
-    ids, counts = flat_ids[order].unique_consecutive(return_counts=True)
-    offsets = F.pad(counts.cumsum(0), (1, 0))
-    return order // expert_ids.shape[-1], order, ids, offsets
+    rows = torch.div(order, int(expert_ids.shape[-1]), rounding_mode="floor")
+    counts = torch.zeros(int(num_experts), device=flat_ids.device, dtype=torch.int32)
+    if flat_ids.numel():
+        counts.index_add_(
+            0,
+            flat_ids,
+            torch.ones(flat_ids.numel(), device=flat_ids.device, dtype=torch.int32),
+        )
+    boundaries = counts.cumsum(0, dtype=torch.int32)
+    return rows, order, counts, boundaries
+
+
+def _route_assignments(expert_ids, *, num_experts: int | None = None):
+    flat_ids = expert_ids.reshape(-1).to(dtype=torch.int64)
+    order = flat_ids.argsort(stable=True)
+    rows = torch.div(order, int(expert_ids.shape[-1]), rounding_mode="floor")
+    if flat_ids.numel() == 0:
+        empty = flat_ids.new_empty((0,), dtype=torch.int64)
+        return rows, order, empty, flat_ids.new_zeros((1,), dtype=torch.int64)
+    if num_experts is not None:
+        if not flat_ids.is_cuda:
+            if int(flat_ids.min()) < 0 or int(flat_ids.max()) >= int(num_experts):
+                raise IndexError("Expert ID out of range")
+        counts = torch.zeros(int(num_experts), device=flat_ids.device, dtype=torch.int32)
+        counts.index_add_(
+            0,
+            flat_ids,
+            torch.ones(flat_ids.numel(), device=flat_ids.device, dtype=torch.int32),
+        )
+        host_counts = counts.cpu().tolist()
+        active_ids: list[int] = []
+        active_bounds: list[int] = [0]
+        cursor = 0
+        for expert_id, count in enumerate(host_counts):
+            if count > 0:
+                active_ids.append(expert_id)
+                cursor += count
+                active_bounds.append(cursor)
+        ids = torch.tensor(active_ids, device=flat_ids.device, dtype=torch.int64)
+        offsets = torch.tensor(active_bounds, device=flat_ids.device, dtype=torch.int64)
+        return rows, order, ids, offsets
+    sorted_ids = flat_ids.index_select(0, order)
+    is_new = torch.ones_like(sorted_ids, dtype=torch.bool)
+    if sorted_ids.numel() > 1:
+        is_new[1:] = sorted_ids[1:] != sorted_ids[:-1]
+    starts = torch.nonzero(is_new, as_tuple=False).squeeze(-1)
+    ids = sorted_ids.index_select(0, starts)
+    offsets = torch.cat((starts, starts.new_tensor([sorted_ids.numel()])))
+    return rows, order, ids, offsets
 
 
 def _route_assignments_device(topk_idx, num_experts, device):
@@ -1901,10 +1948,11 @@ class TP4EmulatedGroupedW4A8MLP(_SharedSmoothing, nn.Module):
 
     def _forward_host(self, x, topk_idx, topk_weights, use_triton, *, share, adapter=None):
         flat = x.reshape(-1, x.shape[-1])
-        rows, order, ids, offsets = _route_assignments(topk_idx)
+        num_experts = int(self.shards[0].fc1.num_experts)
+        rows, order, ids, offsets = _route_assignments(topk_idx, num_experts=num_experts if not topk_idx.is_cuda else None)
         routed = flat.index_select(0, rows)
         host_ids, bounds = ids.tolist(), offsets.tolist()
-        if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.shards[0].fc1.num_experts):
+        if host_ids and (host_ids[0] < 0 or host_ids[-1] >= num_experts):
             raise IndexError("Expert ID out of range")
         prequantized = None
         if share and routed.shape[0]:
@@ -2327,18 +2375,38 @@ class GroupedNVFP4MLP(_FP32ScaleModule):
         flat = x.reshape(-1, x.shape[-1])
         if flat.shape[0] == 0 or topk_idx.numel() == 0:
             return x * 0 if (torch.is_grad_enabled() and x.requires_grad) else x.new_zeros(x.shape)
-        rows, order, ids, offsets = _route_assignments(topk_idx)
-        host_ids, bounds = ids.tolist(), offsets.tolist()
-        if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.num_experts):
-            raise IndexError("Expert ID out of range")
-        routed = flat.index_select(0, rows)
-        counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int64)
-        counts.scatter_add_(
-            0,
-            topk_idx.reshape(-1).to(device=x.device, dtype=torch.int64),
-            torch.ones(topk_idx.numel(), device=x.device, dtype=torch.int64),
-        )
-        boundaries = counts.cumsum(0)
+        if adapter is None:
+            if not topk_idx.is_cuda:
+                flat_ids = topk_idx.reshape(-1)
+                if int(flat_ids.min()) < 0 or int(flat_ids.max()) >= self.num_experts:
+                    raise IndexError("Expert ID out of range")
+            elif not torch.cuda.is_current_stream_capturing():
+                flat_ids = topk_idx.reshape(-1).to(torch.int64)
+                torch._assert_async(
+                    (flat_ids >= 0).all() & (flat_ids < self.num_experts).all(),
+                    "Expert ID out of range",
+                )
+            rows, order, _counts, boundaries_i32 = _route_assignments_offsets(
+                topk_idx.to(device=x.device), self.num_experts
+            )
+            boundaries = boundaries_i32.to(torch.int64)
+            routed = flat.index_select(0, rows)
+            host_ids = bounds = None
+        else:
+            rows, order, ids, offsets = _route_assignments(
+                topk_idx, num_experts=self.num_experts if not topk_idx.is_cuda else None
+            )
+            host_ids, bounds = ids.tolist(), offsets.tolist()
+            if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.num_experts):
+                raise IndexError("Expert ID out of range")
+            routed = flat.index_select(0, rows)
+            counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int32)
+            counts.index_add_(
+                0,
+                topk_idx.reshape(-1).to(device=x.device, dtype=torch.int64),
+                torch.ones(topk_idx.numel(), device=x.device, dtype=torch.int32),
+            )
+            boundaries = counts.cumsum(0, dtype=torch.int32).to(torch.int64)
         from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
 
         fc1_payload = GroupedFP4Payload(

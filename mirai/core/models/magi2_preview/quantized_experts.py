@@ -61,6 +61,7 @@ from mirai.core.models.compressed_weights.quantization.microscaling_quant import
     MicroscalingMeta,
     dequantize_microscaling,
     quantize_microscaling,
+    validate_microscaling_layout,
     validate_microscaling_payload,
 )
 
@@ -564,12 +565,40 @@ class Magi2Nf4ExpertStore(nn.Module):
         reader = getattr(self, "_packed_range_reader", None)
         return key in self._buffers or (reader is not None and key in reader)
 
+    def restore_packed_metadata_only(self, *, descriptor, handle) -> None:
+        """Validate streamed layouts on meta, retaining only shard-independent constants."""
+        from mirai.core.models.compressed_weights.packed.packed_stream_layout import torch_dtype
+
+        if self.quant_format not in {"nf4", "nvfp4", "mxfp4"}:
+            raise Magi2QuantizedExpertError("Unsupported metadata-only expert format.")
+        buffers = {}
+        rotations = self._rotation_buffer_names(descriptor, handle.keys())
+        for name in handle.keys():
+            view = handle.get_slice(name)
+            shape = tuple(view.get_shape())
+            dtype = torch_dtype(view.get_dtype())
+            if name in rotations:
+                size = descriptor.get("rotation_group_size", shape[0] if shape else 0)
+                if shape != (size, size) or not dtype.is_floating_point:
+                    raise Magi2QuantizedExpertError(f"Invalid rotation layout for '{name}'.")
+                # Rotation configuration validates and clones the matrix.
+                buffers[name] = handle.get_tensor(name)
+            elif name.endswith(("_nf4_code", "_nf4_ncode")):
+                count = 16 if name.endswith("_nf4_code") else 256
+                if shape != (count,) or not dtype.is_floating_point:
+                    raise Magi2QuantizedExpertError(f"Invalid codebook layout for '{name}'.")
+                buffers[name] = handle.get_tensor(name).clone()
+            else:
+                buffers[name] = torch.empty(shape, dtype=dtype, device="meta")
+        self.restore_packed_state(descriptor=descriptor, buffers=buffers, _metadata_only=True)
+
     def restore_packed_state(
         self,
         *,
         descriptor: dict[str, object],
         buffers: dict[str, torch.Tensor],
         keys=MAGI2_ROUTED_EXPERT_TENSOR_NAMES,
+        _metadata_only=False,
     ) -> None:
         """Restore a validated persisted payload without dense reconstruction."""
         if int(descriptor.get("num_groups", -1)) != self.num_groups:
@@ -640,6 +669,14 @@ class Magi2Nf4ExpertStore(nn.Module):
                     value.dtype == torch.uint8
                     if suffix in {"nf4", "nf4_absmax"} else value.is_floating_point()
                 )
+                if _metadata_only:
+                    trailing = value.shape[len(leading_shape):]
+                    allowed = {(count,)}
+                    if suffix == "nf4":
+                        allowed.add((count, 1))
+                    if suffix == "nf4_offset":
+                        allowed.add(())
+                    valid_dtype = valid_dtype and tuple(trailing) in allowed
                 if (
                     not valid_dtype or value.shape[:len(leading_shape)] != leading_shape
                     or value.numel() != count * prod(leading_shape)
@@ -656,7 +693,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         for name in set(self._buffers) - expected_buffers:
             delattr(self, name)
         for name, value in buffers.items():
-            if name not in rotation_names:
+            if name not in rotation_names and not (_metadata_only and value.is_meta):
                 self._set_buffer(name, value)
 
     # -- storage -----------------------------------------------------------
@@ -1054,6 +1091,12 @@ class Magi2Nf4ExpertStore(nn.Module):
         )
 
 
+def _grouped_fp4_projection(*args, **kwargs):
+    from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import grouped_fp4_projection
+
+    return grouped_fp4_projection(*args, **kwargs)
+
+
 class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     """Addressable expert groups backed by a shared non-NF4 codec."""
 
@@ -1168,7 +1211,9 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             **self._rotation_descriptor(),
         }
 
-    def restore_packed_state(self, *, descriptor, buffers, keys=MAGI2_ROUTED_EXPERT_TENSOR_NAMES) -> None:
+    def restore_packed_state(
+        self, *, descriptor, buffers, keys=MAGI2_ROUTED_EXPERT_TENSOR_NAMES, _metadata_only=False,
+    ) -> None:
         shapes, dtypes = descriptor.get("expert_shapes"), descriptor.get("expert_dtypes")
         key_set = set(keys)
         rotation_names = self._rotation_buffer_names(descriptor, buffers)
@@ -1205,7 +1250,12 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 if not bool((torch.isfinite(fields[1]) & (fields[1] > 0)).all()):
                     raise Magi2QuantizedExpertError("INT4 scales must be finite and positive.")
             elif self.quant_format in {"nvfp4", "mxfp4"}:
-                validate_microscaling_payload(*fields, self._fp4_meta(group_shape))
+                if _metadata_only:
+                    if fields[0].ndim != 3 or fields[2].dtype != torch.float32:
+                        raise Magi2QuantizedExpertError(f"Invalid packed FP4 layout for '{key}'.")
+                    validate_microscaling_layout(*fields, self._fp4_meta(group_shape))
+                else:
+                    validate_microscaling_payload(*fields, self._fp4_meta(group_shape))
             else:
                 blocks = fields[0]
                 if blocks.ndim != 3 or blocks.shape[1] != gguf_num_superblocks(prod(group_shape)):
@@ -1215,7 +1265,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             restored_dtypes[key] = dtype
         self._restore_expert_rotation(descriptor, buffers, restored_shapes)
         for name, value in buffers.items():
-            if name not in rotation_names:
+            if name not in rotation_names and not (_metadata_only and value.is_meta):
                 self._set_buffer(name, value)
         self._shapes = restored_shapes
         self._dtypes = restored_dtypes
@@ -1325,10 +1375,6 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         allow_cpu_reference=False, use_tuned=False, lora=None,
     ):
         """Project from explicit packed fields with the store's codec and layout."""
-        from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
-            grouped_fp4_projection, grouped_fp8_projection, grouped_gguf_projection, grouped_int4_projection,
-        )
-
         _, rows, columns = self.expert_weight_shape(key)
         if lora is not None and (transposed or not self._uses_fused_kernel(x, allow_cpu_reference)):
             raise Magi2QuantizedExpertError("Grouped LoRA fusion requires a packed forward kernel.")
@@ -1350,6 +1396,10 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 return out.copy_(result)
             return result
         if self.quant_format in {"int4", "fp8"}:
+            from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import (
+                grouped_fp8_projection, grouped_int4_projection,
+            )
+
             projection = grouped_fp8_projection if self.quant_format == "fp8" else grouped_int4_projection
             return projection(
                 x, *packed, ends, columns=rows if transposed else columns,
@@ -1357,6 +1407,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
                 tile_ends=tile_ends, use_tuned=use_tuned, lora=lora,
             )
         if self.can_use_fused_gguf():
+            from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import grouped_gguf_projection
+
             return grouped_gguf_projection(
                 x, packed[0], ends, columns=rows if transposed else columns,
                 max_group_rows=max_group_rows, transposed=transposed, format=self.quant_format, persistent=persistent,
@@ -1364,7 +1416,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             )
         if self.quant_format not in {"nvfp4", "mxfp4"}:
             raise Magi2QuantizedExpertError("The packed format has no fused projection.")
-        return grouped_fp4_projection(
+        return _grouped_fp4_projection(
             x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
             transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
             out=out, tile_ends=tile_ends, use_tuned=use_tuned, lora=lora,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -178,6 +179,8 @@ class PinnedHostStagingPool:
             staged.copy_(source)
         return staged
 
+    h2d_scope = staticmethod(nullcontext)
+
     def read_aligned_into(self, target, read, *, alignment: int, stream: Any) -> int:
         """Fill aligned pinned slots in place, fencing each slot before its next write."""
         capacity = min(
@@ -200,7 +203,8 @@ class PinnedHostStagingPool:
             read(memoryview(host.numpy()), offset)
             try:
                 with torch.cuda.stream(stream):
-                    target.narrow(0, offset, size).copy_(host, non_blocking=True)
+                    with self.h2d_scope(stream):
+                        target.narrow(0, offset, size).copy_(host, non_blocking=True)
                     event.record(stream)
             except BaseException:
                 stream.synchronize()
@@ -255,19 +259,20 @@ class PinnedHostStagingPool:
                 slots = [(self._next_slot + i) % len(self._buffers) for i in range(len(wave))]
                 pairs = self._worker.submit(stage, slots, wave).result()
                 try:
-                    submitted = False
-                    if len(pairs) > 1 and self._batch_copy is not None:
-                        submitted = self._batch_copy(pairs, stream)
-                        if submitted:
-                            for _, target in pairs:
-                                torch.autograd.graph.increment_version(target)
-                            self.batch_submissions += 1
-                            self.batched_chunks += len(pairs)
-                        else:
-                            self._batch_copy = None
-                    if not submitted:
-                        for host, target in pairs:
-                            target.copy_(host, non_blocking=True)
+                    with self.h2d_scope(stream):
+                        submitted = False
+                        if len(pairs) > 1 and self._batch_copy is not None:
+                            submitted = self._batch_copy(pairs, stream)
+                            if submitted:
+                                for _, target in pairs:
+                                    torch.autograd.graph.increment_version(target)
+                                self.batch_submissions += 1
+                                self.batched_chunks += len(pairs)
+                            else:
+                                self._batch_copy = None
+                        if not submitted:
+                            for host, target in pairs:
+                                target.copy_(host, non_blocking=True)
                     for index in slots:
                         event = self._events[index]
                         if event is None:
@@ -428,9 +433,10 @@ class PinnedHostStagingPool:
                         current[2],
                         current[1],
                     )
-                flat_target.narrow(0, chunk_start, chunk_len).copy_(
-                    staged, non_blocking=True
-                )
+                with self.h2d_scope(stream):
+                    flat_target.narrow(0, chunk_start, chunk_len).copy_(
+                        staged, non_blocking=True
+                    )
                 transfers += 1
                 event = self._events[slot_idx]
                 if event is None:
@@ -511,7 +517,8 @@ class PinnedHostStagingPool:
                 current = next(iterator, None)
                 if current is not None:
                     pending = self._worker.submit(self._stage_chunk, self._next_slot, current[0])
-                target.copy_(staged, non_blocking=True)
+                with self.h2d_scope(stream):
+                    target.copy_(staged, non_blocking=True)
                 event = self._events[index]
                 if event is None:
                     event = torch.cuda.Event()

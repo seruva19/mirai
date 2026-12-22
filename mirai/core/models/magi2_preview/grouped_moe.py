@@ -807,7 +807,7 @@ def _magi2_relay_layout(module, x_heads, topk_probs, topk_indices):
     assignment_tokens = (token_axis * heads + head_axis).expand_as(topk_indices).reshape(-1).long()
     order = flat_experts.argsort(stable=True)
     groups = heads * experts
-    boundaries = torch.bincount(flat_experts, minlength=groups).cumsum(0).to(torch.int32)
+    boundaries = Magi2GroupedMoEBackend._grouped_offsets(flat_experts, groups)
     return RoutedGroupLayout(
         boundaries, order, tokens * heads, int(topk_indices.shape[-1]), groups, ("head", "expert"),
     ), assignment_tokens
@@ -1352,14 +1352,30 @@ class Magi2GroupedMoEBackend:
             return self.branch_features(
                 module, x_heads, sorted_rows, offsets, forward_backend, dx_backend, offset_table=offset_table,
             )
+        # Zero-sync path on CUDA when no precomputed compact offset_table is supplied:
+        # skip dynamic-length unique compaction (which forces a D2H sync) and run
+        # fixed-[E] offsets directly with identical mathematical output.
+        if sorted_rows.is_cuda and offset_table is None:
+            return self.branch_features(module, x_heads, sorted_rows, offsets, forward_backend, dx_backend)
         # Stable grouping keeps token order inside each physical expert.
+        # Avoid torch.unique_consecutive and torch.bincount host-sync primitives.
         row_count = max(1, x_heads.shape[0] * x_heads.shape[1])
-        keys = experts[order] * row_count + sorted_rows
-        unique, inverse = torch.unique_consecutive(keys, return_inverse=True)
-        compact_rows = unique.remainder(row_count)
-        compact_experts = torch.div(unique, row_count, rounding_mode="floor")
+        sorted_experts = experts.index_select(0, order).to(torch.int64)
+        keys = sorted_experts * row_count + sorted_rows.to(torch.int64)
+        if keys.numel() == 0:
+            compact_rows = sorted_rows
+            compact_offsets = offsets
+            inverse = sorted_rows.new_empty((0,), dtype=torch.int64)
+        else:
+            is_new = torch.ones_like(keys, dtype=torch.bool)
+            if keys.numel() > 1:
+                is_new[1:] = keys[1:] != keys[:-1]
+            inverse = is_new.to(torch.int64).cumsum(0) - 1
+            counts = torch.zeros(offsets.numel(), device=keys.device, dtype=torch.int32)
+            counts.index_add_(0, sorted_experts, is_new.to(torch.int32))
+            compact_offsets = counts.cumsum(0, dtype=torch.int32)
+            compact_rows = sorted_rows[is_new]
         if offset_table is None:
-            compact_offsets = torch.bincount(compact_experts, minlength=offsets.numel()).cumsum(0).to(torch.int32)
             features = self.branch_features(module, x_heads, compact_rows, compact_offsets, forward_backend, dx_backend)
         else:
             features = self.branch_features(
@@ -2219,6 +2235,13 @@ def _expert_weight_lease(store, key, start, stop, rows):
     return borrow(key, start, stop, dtype=rows.dtype, device=rows.device)
 
 
+def _resolve_gather_rows(permutation: torch.Tensor, top_k: int) -> torch.Tensor:
+    indices = permutation.to(torch.int64)
+    if top_k > 1:
+        return torch.div(indices, top_k, rounding_mode="floor")
+    return indices
+
+
 class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
     """Rematerialize one NF4 expert segment at a time in forward and backward."""
 
@@ -2232,36 +2255,55 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         dx_backend: str,
         activation_backend: str,
         boundaries: list[int] | None = None,
+        lhs_permutation: torch.Tensor | None = None,
+        top_k: int = 1,
     ) -> torch.Tensor:
-        span = _expert_group_span(store, x_sorted)
+        has_gather_replay = lhs_permutation is not None
+        if has_gather_replay:
+            x_source = x_sorted
+            gather_idx = _resolve_gather_rows(lhs_permutation, int(top_k))
+            x_work = x_source.detach().index_select(0, gather_idx)
+        else:
+            x_source = x_sorted
+            x_work = x_sorted
+        span = _expert_group_span(store, x_work)
         segments = tuple(
             segment for segment, _ in _packed_group_segments(offsets, max_groups=span, boundaries=boundaries)
         )
-        ctx.pair_kernel = _use_pair_kernel(store, x_sorted, activation_backend)
+        ctx.pair_kernel = _use_pair_kernel(store, x_work, activation_backend)
         output = run_segmented_grouped_expert_mlp(
-            x_sorted,
+            x_work,
             offsets,
             pair_kernel=ctx.pair_kernel,
             schedule_store=store,
             segments=segments,
             boundaries=boundaries[1:] if boundaries is not None else None,
             materialize=lambda key, start, stop: store.materialize_segment(
-                key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device
+                key, start, stop, dtype=x_work.dtype, device=x_work.device
             ),
             backend=forward_backend,
             max_groups=span,
-            output_columns=int(x_sorted.shape[-1]),
+            output_columns=int(x_work.shape[-1]),
             activation_backend=str(activation_backend),
             fused_gate_up=store.has_fused_gate_up,
-            prefetch=_expert_projection_prefetch(store, x_sorted),
+            prefetch=_expert_projection_prefetch(store, x_work),
             borrow=(
-                (lambda key, start, stop: store.borrow_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device))
+                (lambda key, start, stop: store.borrow_segment(key, start, stop, dtype=x_work.dtype, device=x_work.device))
                 if hasattr(store, "borrow_segment") else None
             ),
         )
-        ctx.save_for_backward(x_sorted, offsets)
-        trace_grouped_save(ctx, "segmented_mlp", ("activation", "routing"), x_sorted, offsets)
+        if has_gather_replay:
+            del x_work
+            ctx.save_for_backward(x_source, offsets, lhs_permutation)
+            trace_grouped_save(
+                ctx, "segmented_mlp", ("activation", "routing", "routing"), x_source, offsets, lhs_permutation
+            )
+        else:
+            ctx.save_for_backward(x_sorted, offsets)
+            trace_grouped_save(ctx, "segmented_mlp", ("activation", "routing"), x_sorted, offsets)
         save_packed_reuse(ctx)
+        ctx.has_gather_replay = has_gather_replay
+        ctx.gather_top_k = int(top_k)
         ctx.store = store
         ctx.forward_backend = forward_backend
         ctx.dx_backend = dx_backend
@@ -2273,21 +2315,35 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
     @staticmethod
     @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
-        x_sorted, offsets = ctx.saved_tensors
+        if ctx.has_gather_replay:
+            x_source, offsets, lhs_permutation = ctx.saved_tensors
+            from mirai.core.moe.runtime.routed_gemm_triton import sorted_gather_backward
+        else:
+            x_source, offsets = ctx.saved_tensors
+            lhs_permutation = None
+            sorted_gather_backward = None
         store = ctx.store
-        prefetch = _expert_projection_prefetch(store, x_sorted)
-        stream = None if ctx.pair_kernel else _projection_stream(store, x_sorted)
+        prefetch = _expert_projection_prefetch(store, x_source)
+        stream = None if ctx.pair_kernel else _projection_stream(store, x_source)
 
         def materialize(key, start, stop):
-            return store.materialize_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device)
+            return store.materialize_segment(key, start, stop, dtype=x_source.dtype, device=x_source.device)
 
         segments = tuple(segment for segment in ctx.segments if segment.row_count)
-        grad_segments = [None] * len(segments)
+        grad_segments = None if ctx.has_gather_replay else [None] * len(segments)
+        grad_input = x_source.new_zeros(x_source.shape) if ctx.has_gather_replay else None
         for index, segment, next_segment in _segment_schedule(segments, store):
             local_offsets = (
                 offsets[segment.group_start : segment.group_stop] - segment.row_start
             ).contiguous()
-            rows = x_sorted[segment.row_start : segment.row_stop]
+            if ctx.has_gather_replay:
+                local_rows = _resolve_gather_rows(
+                    lhs_permutation[segment.row_start : segment.row_stop], ctx.gather_top_k
+                )
+                rows = x_source.detach().index_select(0, local_rows)
+            else:
+                local_rows = None
+                rows = x_source[segment.row_start : segment.row_stop]
             grad_rows = grad_output[segment.row_start : segment.row_stop]
 
             start, stop = segment.group_start, segment.group_stop
@@ -2363,14 +2419,19 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
                         )
                     )
                     del w_up, grad_up
-            grad_segments[index] = grad_x
-        if not grad_segments:
-            grad_input = torch.empty_like(x_sorted)
-        elif len(grad_segments) == 1:
-            grad_input = grad_segments[0]
-        else:
-            grad_input = torch.cat(grad_segments, dim=0)
-        return (grad_input, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+            if ctx.has_gather_replay:
+                sorted_gather_backward(grad_x, local_rows, x_source.shape[0], out=grad_input)
+                del grad_x, rows
+            else:
+                grad_segments[index] = grad_x
+        if not ctx.has_gather_replay:
+            if not grad_segments:
+                grad_input = torch.empty_like(x_source)
+            elif len(grad_segments) == 1:
+                grad_input = grad_segments[0]
+            else:
+                grad_input = torch.cat(grad_segments, dim=0)
+        return (grad_input, None, None, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def _segment_routed_projection(
@@ -2414,6 +2475,7 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         store: Magi2Nf4ExpertStore | _ActiveExpertGroups,
         activation_backend: str,
         boundaries: list[int] | None = None,
+        top_k: int = 1,
     ) -> torch.Tensor:
         segments = _packed_group_segments(
             offsets, max_groups=_expert_group_span(store, x_rows), routed=True, boundaries=boundaries,
@@ -2425,7 +2487,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
             local_offsets = (
                 offsets[segment.group_start : segment.group_stop] - segment.row_start
             ).contiguous()
-            local_rows = sorted_rows[segment.row_start : segment.row_stop].contiguous()
+            local_rows = _resolve_gather_rows(
+                sorted_rows[segment.row_start : segment.row_stop], int(top_k)
+            ).contiguous()
             start, stop = segment.group_start, segment.group_stop
             if store.has_fused_gate_up:
                 with _expert_weight_lease(store, MAGI2_FUSED_GATE_UP, start, stop, x_rows) as weight:
@@ -2477,11 +2541,14 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
         ctx.store = store
         ctx.activation_backend = str(activation_backend)
         ctx.segments = segments
+        ctx.gather_top_k = int(top_k)
         return output
 
     @staticmethod
     @with_packed_reuse
     def backward(ctx: Any, grad_output: torch.Tensor):  # type: ignore[override]
+        from mirai.core.moe.runtime.routed_gemm_triton import sorted_gather_backward
+
         x_rows, offsets, sorted_rows = ctx.saved_tensors
         grad_input = torch.zeros_like(x_rows)
         store = ctx.store
@@ -2491,7 +2558,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
             local_offsets = (
                 offsets[segment.group_start : segment.group_stop] - segment.row_start
             ).contiguous()
-            local_rows = sorted_rows[segment.row_start : segment.row_stop].contiguous()
+            local_rows = _resolve_gather_rows(
+                sorted_rows[segment.row_start : segment.row_stop], ctx.gather_top_k
+            ).contiguous()
             grad_rows = grad_output[segment.row_start : segment.row_stop].contiguous()
             start, stop = segment.group_start, segment.group_stop
             with ExitStack() as gate_lease, ExitStack() as up_lease:
@@ -2554,9 +2623,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
                         )
                     )
                     del w_up, grad_up
-            grad_input.index_add_(0, local_rows.to(torch.int64), grad_grouped)
+            sorted_gather_backward(grad_grouped, local_rows, x_rows.shape[0], out=grad_input)
             del grad_grouped
-        return (grad_input, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+        return (grad_input, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def _lora_runs(boundaries, selected, limit, padding_percent=0):
@@ -3078,7 +3147,7 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         return output.view(tokens, heads, width)
 
     def _packed_mlp(self, module, x, offsets, offset_table, adapters=None):
-        from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import packed_grouped_swiglu
+        from mirai.core.models.compressed_weights.quantization.packed_autograd import packed_grouped_swiglu
 
         store = self._store(module)
         if not isinstance(store, Magi2PackedExpertStore) or not store.supports_fused_packed_projection():
@@ -3241,6 +3310,15 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
                     parts.append(values.new_zeros((total_rows - cursor, out_width)))
                 return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
+            if activation_quant != "none" and adapters is None and torch.is_inference_mode_enabled():
+                from mirai.core.models.compressed_weights.quantization.packed_autograd import PackedGroupedSwiGLU
+
+                rows = x[segment.row_start:segment.row_stop]
+                gate, up = PackedGroupedSwiGLU.gates(
+                    rows, MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else None, native,
+                )
+                return native(activate(gate, up), "W_down")
+
             return packed_grouped_swiglu(
                 x[segment.row_start:segment.row_stop], local_ends, project,
                 gate_up_key=MAGI2_FUSED_GATE_UP if store.has_fused_gate_up else None,
@@ -3374,10 +3452,10 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         num_heads = int(x_heads.shape[1])
         d_head = int(x_heads.shape[2])
         x_rows = x_heads.reshape(tokens * num_heads, d_head)
-        x_sorted = x_rows.index_select(0, sorted_rows)
         if self.cpu_roofline_profile is not None and x_heads.device.type != "cuda":
             raise Magi2GroupedMoEPolicyError("Heterogeneous expert scheduling requires CUDA execution.")
         if (self.cpu_expert_max_tokens or self.cpu_roofline_profile is not None) and x_heads.device.type == "cuda":
+            x_sorted = x_rows.index_select(0, sorted_rows)
             store = self._store(module)
             if self.cpu_roofline_profile is not None:
                 import platform
@@ -3414,14 +3492,16 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         if torch.is_grad_enabled():
             return self._segmented_expert_apply(
                 _SegmentedQuantizedExpertMlp,
-                x_sorted,
+                x_rows,
                 offsets,
                 store,
                 forward_backend,
                 dx_backend,
                 self.activation_backend,
                 boundaries,
+                sorted_rows,
             )
+        x_sorted = x_rows.index_select(0, sorted_rows)
         return run_segmented_grouped_expert_mlp(
             x_sorted,
             offsets,

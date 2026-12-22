@@ -804,6 +804,7 @@ class OptimizerConfig:
     lora_muon_gauge_rebalance_interval: int = 0
     lora_muon_gauge_rebalance_alpha: float = 1.0
     router_lr_scale: float = 1.0
+    moe_weight_decay: float | None = None
     stochastic_rounding: bool = False
     allow_fallback: bool = True
     scheduler: str = "constant"
@@ -1008,6 +1009,9 @@ class MemoryConfig:
     expert_fused_iq1: bool = False
     quantization_block_size: int = 64
     weight_residency_strategy: str = "disabled"
+    stream_disk_keep_blocks_resident: bool = field(default=False, kw_only=True)
+    packed_vram_resident_layers: int = field(default=0, kw_only=True)
+    packed_vram_budget_gib: float = field(default=0.0, kw_only=True)
     stream_disk_direct_shards: bool = False
     expert_weight_access: str = "auto"
     expert_dequant_chunk_size: int = 0
@@ -1062,6 +1066,7 @@ class MemoryConfig:
     packed_stream_persistent_wave_arena: bool = False
     packed_stream_zero_copy_reads: bool = False
     packed_stream_cache_eviction: str = "lru"
+    packed_stream_cache_pin_layers: int = 0
     packed_stream_share_host_runs: bool = False
     packed_stream_lossless_pages: bool = False
     packed_stream_cache_pinned_fraction: float = 0.0
@@ -1140,6 +1145,18 @@ class MemoryConfig:
             raise ConfigError("memory.tape_sac_dependency_search must be a boolean.")
         if self.tape_sac_dependency_search and self.activation_checkpointing_policy != "tape_sac":
             raise ConfigError("memory.tape_sac_dependency_search requires activation_checkpointing_policy='tape_sac'.")
+        if type(self.stream_disk_keep_blocks_resident) is not bool:
+            raise ConfigError("memory.stream_disk_keep_blocks_resident must be a boolean.")
+        if self.stream_disk_keep_blocks_resident and str(self.weight_residency_strategy).strip().lower() != "stream_disk":
+            raise ConfigError("memory.stream_disk_keep_blocks_resident requires stream_disk.")
+        layers = self.packed_vram_resident_layers
+        budget = self.packed_vram_budget_gib
+        if type(layers) is not int or layers < 0:
+            raise ConfigError("memory.packed_vram_resident_layers must be a nonnegative integer.")
+        if type(budget) not in (int, float) or not 0 <= budget < math.inf:
+            raise ConfigError("memory.packed_vram_budget_gib must be finite and nonnegative.")
+        if layers and budget:
+            raise ConfigError("packed_vram_resident_layers and packed_vram_budget_gib are mutually exclusive.")
         if type(self.stream_disk_direct_shards) is not bool:
             raise ConfigError("memory.stream_disk_direct_shards must be a boolean.")
         if (
@@ -1219,11 +1236,16 @@ class MemoryConfig:
                 "packed_stream_backend='direct_io' or 'io_uring'."
             )
         eviction = str(self.packed_stream_cache_eviction).strip().lower()
-        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo"}:
+        if eviction not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo", "static_pin"}:
             raise ConfigError(
-                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt, hot_scales, scan_resistant or s3_fifo."
+                "memory.packed_stream_cache_eviction must be lru, pinned_fraction, schedule_opt, hot_scales, scan_resistant, s3_fifo or static_pin."
             )
         self.packed_stream_cache_eviction = eviction
+        pin_layers = self.packed_stream_cache_pin_layers
+        if type(pin_layers) is not int or pin_layers < 0:
+            raise ConfigError("memory.packed_stream_cache_pin_layers must be a nonnegative integer.")
+        if pin_layers and eviction != "static_pin":
+            raise ConfigError("memory.packed_stream_cache_pin_layers requires static_pin.")
         lut_dtype = str(self.bitplane_lut_dtype).strip().lower()
         if lut_dtype not in {"fp32", "fp16", "bf16"}:
             raise ConfigError("memory.bitplane_lut_dtype must be fp32, fp16, or bf16.")
@@ -2551,6 +2573,7 @@ class TrainingConfig:
             "lora_muon_gauge_rebalance_interval",
             "lora_muon_gauge_rebalance_alpha",
             "router_lr_scale",
+            "moe_weight_decay",
             "stochastic_rounding",
             "allow_fallback",
             "scheduler",
@@ -2810,6 +2833,9 @@ class TrainingConfig:
             "expert_fused_iq1",
             "quantization_block_size",
             "weight_residency_strategy",
+            "stream_disk_keep_blocks_resident",
+            "packed_vram_resident_layers",
+            "packed_vram_budget_gib",
             "stream_disk_direct_shards",
             "expert_weight_access",
             "expert_dequant_chunk_size",
@@ -2850,6 +2876,7 @@ class TrainingConfig:
             "packed_stream_persistent_wave_arena",
             "packed_stream_zero_copy_reads",
             "packed_stream_cache_eviction",
+            "packed_stream_cache_pin_layers",
             "packed_stream_share_host_runs",
             "packed_stream_cache_pinned_fraction",
             "packed_stream_lossless_pages",
@@ -4523,6 +4550,11 @@ class TrainingConfig:
                 optimizer_table.get("lora_muon_gauge_rebalance_alpha", 1.0)
             ),
             router_lr_scale=float(optimizer_table.get("router_lr_scale", 1.0)),
+            moe_weight_decay=(
+                None
+                if optimizer_table.get("moe_weight_decay", None) is None
+                else float(optimizer_table["moe_weight_decay"])
+            ),
             stochastic_rounding=bool(
                 optimizer_table.get("stochastic_rounding", False)
             ),
@@ -4601,6 +4633,11 @@ class TrainingConfig:
             and optimizer.router_lr_scale > 0.0
         ):
             raise ConfigError("optimizer.router_lr_scale must be finite and > 0.")
+        if optimizer.moe_weight_decay is not None and (
+            not math.isfinite(optimizer.moe_weight_decay)
+            or optimizer.moe_weight_decay < 0.0
+        ):
+            raise ConfigError("optimizer.moe_weight_decay must be finite and >= 0.")
         adapter = AdapterConfig(
             type=str(adapter_table.get("type", "lora")),
             selected_expert_mixed_roles=adapter_table.get("selected_expert_mixed_roles", False),
@@ -5185,6 +5222,9 @@ class TrainingConfig:
             weight_residency_strategy=str(
                 memory_table.get("weight_residency_strategy", "disabled")
             ),
+            stream_disk_keep_blocks_resident=memory_table.get("stream_disk_keep_blocks_resident", False),
+            packed_vram_resident_layers=memory_table.get("packed_vram_resident_layers", 0),
+            packed_vram_budget_gib=memory_table.get("packed_vram_budget_gib", 0.0),
             stream_disk_direct_shards=memory_table.get("stream_disk_direct_shards", False),
             expert_weight_access=str(memory_table.get("expert_weight_access", "auto")),
             expert_dequant_chunk_size=int(
@@ -5270,6 +5310,7 @@ class TrainingConfig:
             moe_device_group_offsets=memory_table.get("moe_device_group_offsets", False),
             packed_stream_persistent_wave_arena=memory_table.get("packed_stream_persistent_wave_arena", False),
             packed_stream_zero_copy_reads=memory_table.get("packed_stream_zero_copy_reads", False),
+            packed_stream_cache_pin_layers=memory_table.get("packed_stream_cache_pin_layers", 0),
             packed_stream_cache_eviction=memory_table.get("packed_stream_cache_eviction", "lru"),
             bitplane_routed_cuda=memory_table.get("bitplane_routed_cuda", False),
             bitplane_lut_dtype=memory_table.get("bitplane_lut_dtype", "fp32"),
@@ -5547,7 +5588,7 @@ class TrainingConfig:
                 memory_cfg.weight_residency_strategy != "stream_disk"
                 or not math.isfinite(memory_cfg.packed_stream_cache_gib)
                 or memory_cfg.packed_stream_cache_gib < 2**-30
-                or memory_cfg.packed_stream_cache_eviction == "pinned_fraction"
+                or memory_cfg.packed_stream_cache_eviction in {"pinned_fraction", "static_pin"}
                 or memory_cfg.packed_stream_backend == "gds"
             ):
                 raise ConfigError(

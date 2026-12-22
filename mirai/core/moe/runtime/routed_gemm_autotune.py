@@ -664,3 +664,381 @@ def _strict_bool(value: object, name: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
     return value
+
+
+_DTYPE_ELEMENT_BYTES: dict[str, int] = {
+    "float8_e4m3fn": 1,
+    "float8_e5m2": 1,
+    "uint8": 1,
+    "int8": 1,
+    "float16": 2,
+    "bfloat16": 2,
+    "int16": 2,
+    "float32": 4,
+    "int32": 4,
+    "float64": 8,
+    "int64": 8,
+}
+
+# Exact one-sided 95% Student-t critical values (alpha = 0.05) indexed by df = n - 1.
+_STUDENT_T_95_ONE_SIDED: dict[int, float] = {
+    1: 6.313752,
+    2: 2.919986,
+    3: 2.353363,
+    4: 2.131847,
+    5: 2.015048,
+    6: 1.943180,
+    7: 1.894579,
+    8: 1.859548,
+    9: 1.833113,
+    10: 1.812461,
+    11: 1.795885,
+    12: 1.782288,
+    13: 1.770933,
+    14: 1.761310,
+    15: 1.753050,
+    16: 1.745884,
+    17: 1.739607,
+    18: 1.734064,
+    19: 1.729133,
+    20: 1.724718,
+    25: 1.708141,
+    30: 1.697261,
+}
+
+
+def _t_critical_95_one_sided(df: int) -> float:
+    if df <= 0:
+        return float("inf")
+    if df in _STUDENT_T_95_ONE_SIDED:
+        return _STUDENT_T_95_ONE_SIDED[df]
+    # 4-term Cornish-Fisher expansion (Abramowitz & Stegun 26.7.5), accurate to < 1e-7 for df > 20.
+    z = 1.6448536269514722
+    g1 = (z**3 + z) / 4.0
+    g2 = (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / 96.0
+    g3 = (3.0 * z**7 + 19.0 * z**5 + 17.0 * z**3 - 15.0 * z) / 384.0
+    g4 = (79.0 * z**9 + 776.0 * z**7 + 1482.0 * z**5 - 1920.0 * z**3 - 945.0 * z) / 92160.0
+    return z + g1 / df + g2 / (df**2) + g3 / (df**3) + g4 / (df**4)
+
+
+def estimate_routed_gemm_smem_bytes(
+    key: RoutedGemmShapeKey,
+    config: RoutedGemmKernelConfig,
+    *,
+    block_m_fwd: int = 64,
+    block_m_dw: int = 64,
+    epilogue_overhead_bytes: int = 4096,
+) -> int:
+    """Estimate shared-memory footprint with separate models for fwd/dX vs dW.
+
+    ``forward`` / ``dx`` / ``weighted`` stage (BLOCK_M x BLOCK_K) activation tiles
+    and (BLOCK_K x BLOCK_N) weight tiles across ``num_stages`` pipeline buffers.
+    ``dw`` contracts along the routed-token axis M, staging two activation/grad
+    tiles of shapes (BLOCK_M x BLOCK_K) and (BLOCK_M x BLOCK_N) plus a wider
+    reduction epilogue.
+    """
+
+    elem_bytes = _DTYPE_ELEMENT_BYTES.get(key.input_dtype, 2)
+    stages = max(1, int(config.num_stages))
+    if key.role == "dw":
+        tile_elems = int(block_m_dw) * (int(config.block_k) + int(config.block_n))
+        # dW accumulates FP32 partials across routed segments before storing.
+        dw_epilogue = int(config.block_k) * int(config.block_n) * 4
+        return tile_elems * elem_bytes * stages + dw_epilogue + int(epilogue_overhead_bytes)
+    tile_elems = int(block_m_fwd) * int(config.block_k) + int(config.block_k) * int(config.block_n)
+    return tile_elems * elem_bytes * stages + int(epilogue_overhead_bytes)
+
+
+def routed_gemm_smem_predicate(
+    *,
+    block_m_fwd: int = 64,
+    block_m_dw: int = 64,
+    max_smem_fraction: float = 0.95,
+    epilogue_overhead_bytes: int = 4096,
+) -> CandidatePredicate:
+    """Return a role-aware SMEM candidate gate (separate fwd/dX and dW bounds)."""
+
+    if not (0.0 < max_smem_fraction <= 1.0):
+        raise ValueError("max_smem_fraction must lie in (0.0, 1.0]")
+
+    def _predicate(key: RoutedGemmShapeKey, config: RoutedGemmKernelConfig) -> bool:
+        if key.shared_memory_bytes <= 0:
+            return True
+        budget = int(key.shared_memory_bytes * max_smem_fraction)
+        needed = estimate_routed_gemm_smem_bytes(
+            key,
+            config,
+            block_m_fwd=block_m_fwd,
+            block_m_dw=block_m_dw,
+            epilogue_overhead_bytes=epilogue_overhead_bytes,
+        )
+        return needed <= budget
+
+    return _predicate
+
+
+def seed_candidates_from_prior(
+    target_key: RoutedGemmShapeKey,
+    prior_entries: Iterable[tuple[RoutedGemmShapeKey, RoutedGemmKernelConfig] | object],
+    base_candidates: Iterable[RoutedGemmKernelConfig],
+    *,
+    max_seeded: int = 4,
+) -> tuple[RoutedGemmKernelConfig, ...]:
+    """Order candidate configs using capture-free coefficient-prior cross-row seeding.
+
+    Compatible prior winners (same backend, compute capability, implementation,
+    role, input/output dtypes, and K/N geometry) are ranked by proximity in
+    routing load shape (log routed_rows, mean_group_rows_milli, CV) and placed
+    ahead of the remaining finite registry candidates without duplicates.
+    """
+
+    ranked: list[tuple[float, RoutedGemmKernelConfig]] = []
+    target_rows = max(1, int(target_key.routed_rows))
+    for item in prior_entries:
+        if isinstance(item, tuple) and len(item) == 2:
+            prior_key, prior_cfg = item
+        else:
+            prior_key = getattr(item, "shape_key", None)
+            prior_cfg = getattr(item, "config", None)
+        if not isinstance(prior_key, RoutedGemmShapeKey) or not isinstance(
+            prior_cfg, RoutedGemmKernelConfig
+        ):
+            continue
+        if (
+            prior_key.backend != target_key.backend
+            or prior_key.compute_capability != target_key.compute_capability
+            or prior_key.implementation != target_key.implementation
+            or prior_key.role != target_key.role
+            or prior_key.input_dtype != target_key.input_dtype
+            or prior_key.output_dtype != target_key.output_dtype
+            or prior_key.k_size != target_key.k_size
+            or prior_key.n_size != target_key.n_size
+        ):
+            continue
+        prior_rows = max(1, int(prior_key.routed_rows))
+        row_dist = abs(math.log2(target_rows / prior_rows))
+        cv_dist = abs(target_key.coefficient_of_variation_milli - prior_key.coefficient_of_variation_milli) / 1000.0
+        mean_dist = (
+            abs(target_key.mean_group_rows_milli - prior_key.mean_group_rows_milli)
+            / max(1000.0, float(target_key.mean_group_rows_milli))
+        )
+        score = row_dist + 0.5 * cv_dist + 0.25 * mean_dist
+        ranked.append((score, prior_cfg))
+
+    ranked.sort(key=lambda pair: (pair[0], pair[1]))
+    ordered: list[RoutedGemmKernelConfig] = []
+    seen: set[RoutedGemmKernelConfig] = set()
+    for _, cfg in ranked:
+        if len(ordered) >= max(0, int(max_seeded)):
+            break
+        if cfg not in seen:
+            seen.add(cfg)
+            ordered.append(cfg)
+    for cfg in base_candidates:
+        if cfg not in seen:
+            seen.add(cfg)
+            ordered.append(cfg)
+    return tuple(ordered)
+
+
+@dataclass(frozen=True)
+class PairedBankMeasurement:
+    """Interleaved AB/BA paired speedup summary on one routing trace bank."""
+
+    bank_id: str
+    baseline: RoutedGemmKernelConfig
+    candidate: RoutedGemmKernelConfig
+    baseline_us: tuple[float, ...]
+    candidate_us: tuple[float, ...]
+    median_speedup: float
+    geomean_speedup: float
+    ci_low: float
+    samples: int
+
+    def __post_init__(self) -> None:
+        if not str(self.bank_id).strip():
+            raise ValueError("bank_id must be non-empty")
+        if len(self.baseline_us) != len(self.candidate_us) or len(self.baseline_us) == 0:
+            raise ValueError("paired benchmark requires equal, non-empty sample tuples")
+        if self.samples != len(self.baseline_us):
+            raise ValueError("samples must match paired measurement count")
+        if not (
+            math.isfinite(self.median_speedup)
+            and math.isfinite(self.geomean_speedup)
+            and math.isfinite(self.ci_low)
+        ):
+            raise ValueError("paired benchmark statistics must be finite")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bank_id": self.bank_id,
+            "baseline": self.baseline.to_dict(),
+            "candidate": self.candidate.to_dict(),
+            "median_speedup": self.median_speedup,
+            "geomean_speedup": self.geomean_speedup,
+            "ci_low": self.ci_low,
+            "samples": self.samples,
+        }
+
+
+def run_interleaved_paired_benchmark(
+    baseline: RoutedGemmKernelConfig,
+    candidate: RoutedGemmKernelConfig,
+    measure_us: Callable[[RoutedGemmKernelConfig, int], float],
+    *,
+    bank_id: str,
+    rounds: int = 8,
+    reset_output: Callable[[], None] | None = None,
+) -> PairedBankMeasurement:
+    """Measure ``candidate`` vs ``baseline`` using alternating AB/BA pairs.
+
+    Alternating execution order across rounds cancels monotonic thermal/clock
+    drift. ``ci_low`` is the exact one-sided 95% Student-t lower confidence
+    bound on the paired geometric speedup ``baseline_us / candidate_us``.
+    """
+
+    if int(rounds) < 2:
+        raise ValueError("interleaved paired benchmark requires rounds >= 2")
+    base_samples: list[float] = []
+    cand_samples: list[float] = []
+    for round_idx in range(int(rounds)):
+        if round_idx % 2 == 0:
+            if reset_output is not None:
+                reset_output()
+            b_us = float(measure_us(baseline, round_idx))
+            if reset_output is not None:
+                reset_output()
+            c_us = float(measure_us(candidate, round_idx))
+        else:
+            if reset_output is not None:
+                reset_output()
+            c_us = float(measure_us(candidate, round_idx))
+            if reset_output is not None:
+                reset_output()
+            b_us = float(measure_us(baseline, round_idx))
+        if not (math.isfinite(b_us) and b_us > 0.0 and math.isfinite(c_us) and c_us > 0.0):
+            raise ValueError("paired benchmark timings must be finite and strictly positive")
+        base_samples.append(b_us)
+        cand_samples.append(c_us)
+
+    ratios = [b / c for b, c in zip(base_samples, cand_samples, strict=True)]
+    log_ratios = [math.log(r) for r in ratios]
+    n = len(log_ratios)
+    mean_log = sum(log_ratios) / n
+    var_log = sum((lr - mean_log) ** 2 for lr in log_ratios) / (n - 1)
+    se_log = math.sqrt(max(0.0, var_log) / n)
+    t_crit = _t_critical_95_one_sided(n - 1)
+    ci_low = math.exp(mean_log - t_crit * se_log)
+    geomean = math.exp(mean_log)
+    sorted_r = sorted(ratios)
+    mid = n // 2
+    median = sorted_r[mid] if n % 2 == 1 else 0.5 * (sorted_r[mid - 1] + sorted_r[mid])
+    return PairedBankMeasurement(
+        bank_id=str(bank_id).strip(),
+        baseline=baseline,
+        candidate=candidate,
+        baseline_us=tuple(base_samples),
+        candidate_us=tuple(cand_samples),
+        median_speedup=median,
+        geomean_speedup=geomean,
+        ci_low=ci_low,
+        samples=n,
+    )
+
+
+@dataclass(frozen=True)
+class TwoBankPromotionDecision:
+    """Audit decision requiring paired CI_low > threshold on two independent banks."""
+
+    promoted: bool
+    reason: str
+    winner: RoutedGemmKernelConfig
+    baseline: RoutedGemmKernelConfig
+    candidate: RoutedGemmKernelConfig
+    bank_a: PairedBankMeasurement
+    bank_b: PairedBankMeasurement
+    min_ci_low: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "promoted": self.promoted,
+            "reason": self.reason,
+            "winner": self.winner.to_dict(),
+            "baseline": self.baseline.to_dict(),
+            "candidate": self.candidate.to_dict(),
+            "bank_a": self.bank_a.to_dict(),
+            "bank_b": self.bank_b.to_dict(),
+            "min_ci_low": self.min_ci_low,
+        }
+
+
+def evaluate_two_bank_promotion(
+    bank_a: PairedBankMeasurement,
+    bank_b: PairedBankMeasurement,
+    *,
+    min_ci_low: float = 1.0,
+    min_samples_per_bank: int = 4,
+) -> TwoBankPromotionDecision:
+    """Promote ``candidate`` iff ``ci_low > min_ci_low`` strictly on both independent banks."""
+
+    if bank_a.baseline != bank_b.baseline or bank_a.candidate != bank_b.candidate:
+        raise ValueError("two-bank promotion requires matching baseline and candidate configs")
+    if not math.isfinite(min_ci_low) or min_ci_low < 1.0:
+        raise ValueError("min_ci_low must be finite and >= 1.0")
+    if int(min_samples_per_bank) < 2:
+        raise ValueError("min_samples_per_bank must be >= 2")
+
+    baseline = bank_a.baseline
+    candidate = bank_a.candidate
+    if bank_a.bank_id == bank_b.bank_id:
+        return TwoBankPromotionDecision(
+            promoted=False,
+            reason="duplicate_bank_id",
+            winner=baseline,
+            baseline=baseline,
+            candidate=candidate,
+            bank_a=bank_a,
+            bank_b=bank_b,
+            min_ci_low=float(min_ci_low),
+        )
+    if bank_a.samples < min_samples_per_bank or bank_b.samples < min_samples_per_bank:
+        return TwoBankPromotionDecision(
+            promoted=False,
+            reason="insufficient_samples",
+            winner=baseline,
+            baseline=baseline,
+            candidate=candidate,
+            bank_a=bank_a,
+            bank_b=bank_b,
+            min_ci_low=float(min_ci_low),
+        )
+
+    pass_a = bank_a.ci_low > min_ci_low
+    pass_b = bank_b.ci_low > min_ci_low
+    if pass_a and pass_b:
+        return TwoBankPromotionDecision(
+            promoted=True,
+            reason="promoted_two_bank",
+            winner=candidate,
+            baseline=baseline,
+            candidate=candidate,
+            bank_a=bank_a,
+            bank_b=bank_b,
+            min_ci_low=float(min_ci_low),
+        )
+    if pass_a and not pass_b:
+        reason = f"single_bank_overfit:{bank_b.bank_id}"
+    elif pass_b and not pass_a:
+        reason = f"single_bank_overfit:{bank_a.bank_id}"
+    else:
+        reason = "both_banks_below_threshold"
+    return TwoBankPromotionDecision(
+        promoted=False,
+        reason=reason,
+        winner=baseline,
+        baseline=baseline,
+        candidate=candidate,
+        bank_a=bank_a,
+        bank_b=bank_b,
+        min_ci_low=float(min_ci_low),
+    )

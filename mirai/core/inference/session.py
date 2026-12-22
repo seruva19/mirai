@@ -493,6 +493,12 @@ def _release_paged_on_failure(method):
     return run
 
 
+def _close_packed_streams(pipeline) -> None:
+    close = getattr(pipeline, "close_packed_streams", None)
+    if callable(close):
+        close()
+
+
 class InferenceSession:
     """A built-once pipeline that can service many ``generate`` calls.
 
@@ -662,137 +668,139 @@ class InferenceSession:
         with shared_inference_model_constructor(entrypoint="infer"):
             trainer = Trainer(trainer_cfg)
 
-        configure_vae_tiling = getattr(trainer.pipeline, "configure_vae_tiling", None)
-        if bool(cfg.inference.vae_tiling):
-            if not callable(configure_vae_tiling):
-                raise ValueError(
-                    f"model.type='{cfg.model.type}' does not implement inference VAE tiling."
-                )
-            configure_vae_tiling(
-                enabled=True,
-                tile_size=int(cfg.inference.vae_tile_size),
-                tile_stride=int(cfg.inference.vae_tile_stride),
-            )
-
-        if checkpoint:
-            ckpt = load_checkpoint(checkpoint)
-            trainer.load_state_dict(ckpt.get("trainer_state", {}))
-        if adapter_path:
-            adapter_payload = load_adapter_payload(adapter_path)
-            normalize_native = getattr(trainer.pipeline, "normalize_adapter_payload", None)
-            adapter_state = (
-                normalize_native(adapter_payload, lora_format=lora_format)
-                if callable(normalize_native)
-                else None
-            )
-            if adapter_state is None:
-                adapter_state = normalize_adapter_state(adapter_payload, lora_format=lora_format)
-            trainer.pipeline.validate_adapter_payload(adapter_state)
-            trainer.pipeline.load_adapter_state(adapter_state)
-        trainer.pipeline.eval()
-        trainer.pipeline.set_lora_scale(lora_scale)
-        merge_applied = False
-        if merge:
-            if not bool(trainer.pipeline.supports_adapter_merge_unmerge()):
-                raise RuntimeError(
-                    f"{type(trainer.pipeline).__name__} does not support adapter "
-                    "merge/unmerge; --merge cannot be honored."
-                )
-            merge_applied = bool(trainer.pipeline.merge_adapter())
-            if not merge_applied:
-                raise RuntimeError("Adapter merge was requested but did not complete.")
-        effective_scale = 1.0 if merge_applied else lora_scale
-
-        if isinstance(trainer.pipeline, NativeVideoPipeline):
-            trainer.pipeline.prepare_inference_runtime()
-
-        if getattr(cfg.inference, "flashinfer_dit_ops", False):
-            if not isinstance(trainer.pipeline, NativeVideoPipeline):
-                raise ValueError("FlashInfer DiT operations require a supported native video pipeline.")
-            trainer.pipeline.configure_flashinfer_dit_ops()
-
-        if cfg.inference.sparse_attention_mode != "dense":
-            if str(compile_mode or "").strip():
-                raise ValueError("Sparse attention is incompatible with --compile-mode.")
-            if cfg.inference.sparse_attention_mode == "basa":
-                from mirai.core.models.basa_attention import BasaPolicy
-
-                policy = BasaPolicy(mode="basa", layout=cfg.inference.sparse_attention_layout,
-                                    window=cfg.inference.sparse_attention_window,
-                                    window_1d=cfg.inference.sparse_attention_window_1d)
-            else:
-                from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
-
-                policy = BlockSparsePolicy(cfg.inference.sparse_attention_mode,
-                                           cfg.inference.sparse_attention_density,
-                                           cfg.inference.sparse_attention_selector,
-                                           cfg.inference.sparse_attention_west_prior_path,
-                                           cfg.inference.bsa_execution_planner,
-                                           cfg.inference.bsa_execution_profile_path,
-                                           hva_anchor_backend=cfg.inference.hva_anchor_backend,
-                                           spade_mass_target=cfg.inference.spade_mass_target)
-            trainer.pipeline.configure_sparse_attention(policy)
-
-        if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":
-            if not getattr(trainer.pipeline, "supports_sparse_cache_coupling", False):
-                raise ValueError(f"{type(trainer.pipeline).__name__} does not support sparse-cache coupling.")
-            if str(compile_mode or "").strip():
-                raise ValueError("Sparse-cache coupling is incompatible with --compile-mode.")
-
-        inference_mode = resolve_inference_mode(trainer.pipeline)
-        compute_device = paged_device if paged else _device_fn()
-        compute_dtype = paged_dtype if paged else _dtype_fn(cfg)
-        stage_text_encoder = bool(
-            cfg.inference.stage_text_encoder_before_denoiser
-        )
-        if stage_text_encoder and bool(cfg.inference.keep_text_encoder_resident):
-            raise ValueError(
-                "inference.stage_text_encoder_before_denoiser=true is incompatible "
-                "with inference.keep_text_encoder_resident=true."
-            )
-        if stage_text_encoder and str(compile_mode or "").strip():
-            raise ValueError(
-                "inference.stage_text_encoder_before_denoiser=true is currently "
-                "incompatible with --compile-mode."
-            )
-        stage_vae_after_denoiser = bool(
-            cfg.inference.stage_vae_after_denoiser
-        )
-        if stage_vae_after_denoiser and inference_mode != "native":
-            raise ValueError(
-                "inference.stage_vae_after_denoiser=true requires a native pipeline."
-            )
-        if stage_vae_after_denoiser and str(compile_mode or "").strip():
-            raise ValueError(
-                "inference.stage_vae_after_denoiser=true is incompatible "
-                "with --compile-mode."
-            )
-        # Weight residency is a property of the run, not of the trainer that
-        # built the pipeline: the trainer resolves it from the training keys,
-        # which an inference config leaves at their defaults. Opting in through
-        # inference.blocks_to_swap re-arms the same residency owner for a
-        # no-grad forward; without the opt-in nothing is reconfigured and the
-        # trainer-resolved strategy stands.
-        inference_residency_strategy = configure_inference_weight_residency(
-            trainer.pipeline,
-            config=cfg,
-        )
-        refiner_residency_configured = configure_inference_refiner_weight_residency(
-            trainer.pipeline,
-            config=cfg,
-        )
-        residency_strategy = (
-            inference_residency_strategy
-            if inference_residency_strategy is not None
-            else (
-                "disabled"
-                if refiner_residency_configured
-                else str(getattr(trainer, "weight_residency_strategy", "disabled"))
-            )
-        )
         session = None
+        paged_started = False
         try:
+            configure_vae_tiling = getattr(trainer.pipeline, "configure_vae_tiling", None)
+            if bool(cfg.inference.vae_tiling):
+                if not callable(configure_vae_tiling):
+                    raise ValueError(
+                        f"model.type='{cfg.model.type}' does not implement inference VAE tiling."
+                    )
+                configure_vae_tiling(
+                    enabled=True,
+                    tile_size=int(cfg.inference.vae_tile_size),
+                    tile_stride=int(cfg.inference.vae_tile_stride),
+                )
+
+            if checkpoint:
+                ckpt = load_checkpoint(checkpoint)
+                trainer.load_state_dict(ckpt.get("trainer_state", {}))
+            if adapter_path:
+                adapter_payload = load_adapter_payload(adapter_path)
+                normalize_native = getattr(trainer.pipeline, "normalize_adapter_payload", None)
+                adapter_state = (
+                    normalize_native(adapter_payload, lora_format=lora_format)
+                    if callable(normalize_native)
+                    else None
+                )
+                if adapter_state is None:
+                    adapter_state = normalize_adapter_state(adapter_payload, lora_format=lora_format)
+                trainer.pipeline.validate_adapter_payload(adapter_state)
+                trainer.pipeline.load_adapter_state(adapter_state)
+            trainer.pipeline.eval()
+            trainer.pipeline.set_lora_scale(lora_scale)
+            merge_applied = False
+            if merge:
+                if not bool(trainer.pipeline.supports_adapter_merge_unmerge()):
+                    raise RuntimeError(
+                        f"{type(trainer.pipeline).__name__} does not support adapter "
+                        "merge/unmerge; --merge cannot be honored."
+                    )
+                merge_applied = bool(trainer.pipeline.merge_adapter())
+                if not merge_applied:
+                    raise RuntimeError("Adapter merge was requested but did not complete.")
+            effective_scale = 1.0 if merge_applied else lora_scale
+
+            if isinstance(trainer.pipeline, NativeVideoPipeline):
+                trainer.pipeline.prepare_inference_runtime()
+
+            if getattr(cfg.inference, "flashinfer_dit_ops", False):
+                if not isinstance(trainer.pipeline, NativeVideoPipeline):
+                    raise ValueError("FlashInfer DiT operations require a supported native video pipeline.")
+                trainer.pipeline.configure_flashinfer_dit_ops()
+
+            if cfg.inference.sparse_attention_mode != "dense":
+                if str(compile_mode or "").strip():
+                    raise ValueError("Sparse attention is incompatible with --compile-mode.")
+                if cfg.inference.sparse_attention_mode == "basa":
+                    from mirai.core.models.basa_attention import BasaPolicy
+
+                    policy = BasaPolicy(mode="basa", layout=cfg.inference.sparse_attention_layout,
+                                        window=cfg.inference.sparse_attention_window,
+                                        window_1d=cfg.inference.sparse_attention_window_1d)
+                else:
+                    from mirai.core.models.block_sparse_video_attention import BlockSparsePolicy
+
+                    policy = BlockSparsePolicy(cfg.inference.sparse_attention_mode,
+                                               cfg.inference.sparse_attention_density,
+                                               cfg.inference.sparse_attention_selector,
+                                               cfg.inference.sparse_attention_west_prior_path,
+                                               cfg.inference.bsa_execution_planner,
+                                               cfg.inference.bsa_execution_profile_path,
+                                               hva_anchor_backend=cfg.inference.hva_anchor_backend,
+                                               spade_mass_target=cfg.inference.spade_mass_target)
+                trainer.pipeline.configure_sparse_attention(policy)
+
+            if getattr(cfg.inference, "sparse_cache_coupling", "off") != "off":
+                if not getattr(trainer.pipeline, "supports_sparse_cache_coupling", False):
+                    raise ValueError(f"{type(trainer.pipeline).__name__} does not support sparse-cache coupling.")
+                if str(compile_mode or "").strip():
+                    raise ValueError("Sparse-cache coupling is incompatible with --compile-mode.")
+
+            inference_mode = resolve_inference_mode(trainer.pipeline)
+            compute_device = paged_device if paged else _device_fn()
+            compute_dtype = paged_dtype if paged else _dtype_fn(cfg)
+            stage_text_encoder = bool(
+                cfg.inference.stage_text_encoder_before_denoiser
+            )
+            if stage_text_encoder and bool(cfg.inference.keep_text_encoder_resident):
+                raise ValueError(
+                    "inference.stage_text_encoder_before_denoiser=true is incompatible "
+                    "with inference.keep_text_encoder_resident=true."
+                )
+            if stage_text_encoder and str(compile_mode or "").strip():
+                raise ValueError(
+                    "inference.stage_text_encoder_before_denoiser=true is currently "
+                    "incompatible with --compile-mode."
+                )
+            stage_vae_after_denoiser = bool(
+                cfg.inference.stage_vae_after_denoiser
+            )
+            if stage_vae_after_denoiser and inference_mode != "native":
+                raise ValueError(
+                    "inference.stage_vae_after_denoiser=true requires a native pipeline."
+                )
+            if stage_vae_after_denoiser and str(compile_mode or "").strip():
+                raise ValueError(
+                    "inference.stage_vae_after_denoiser=true is incompatible "
+                    "with --compile-mode."
+                )
+            # Weight residency is a property of the run, not of the trainer that
+            # built the pipeline: the trainer resolves it from the training keys,
+            # which an inference config leaves at their defaults. Opting in through
+            # inference.blocks_to_swap re-arms the same residency owner for a
+            # no-grad forward; without the opt-in nothing is reconfigured and the
+            # trainer-resolved strategy stands.
+            inference_residency_strategy = configure_inference_weight_residency(
+                trainer.pipeline,
+                config=cfg,
+            )
+            refiner_residency_configured = configure_inference_refiner_weight_residency(
+                trainer.pipeline,
+                config=cfg,
+            )
+            residency_strategy = (
+                inference_residency_strategy
+                if inference_residency_strategy is not None
+                else (
+                    "disabled"
+                    if refiner_residency_configured
+                    else str(getattr(trainer, "weight_residency_strategy", "disabled"))
+                )
+            )
             if paged:
+                paged_started = True
                 trainer.pipeline.prepare_inference_paged_experts(
                     device=compute_device,
                     arena_bytes=paged_arena_bytes,
@@ -886,11 +894,14 @@ class InferenceSession:
                 session._make_vae_resident()
             return session
         except BaseException:
-            if paged:
-                if session is not None:
-                    session.close()
-                else:
-                    trainer.pipeline.release_inference_paged_experts()
+            if session is not None:
+                session.close()
+            else:
+                try:
+                    if paged_started:
+                        trainer.pipeline.release_inference_paged_experts()
+                finally:
+                    _close_packed_streams(trainer.pipeline)
             raise
 
     # -- expert-branch feature cache ----------------------------------------
@@ -959,7 +970,13 @@ class InferenceSession:
         self._resident_vae = True
 
     def close(self) -> None:
-        """Restore any resident-weight hooks and offload the held modules."""
+        """Release runtime resources, including persistent packed readers."""
+        try:
+            self._offload_modules()
+        finally:
+            _close_packed_streams(self.pipeline)
+
+    def _offload_modules(self) -> None:
         if getattr(self, "_paged_arena_bytes", 0):
             self.pipeline.release_inference_paged_experts()
             self._base_placement_dirty = True

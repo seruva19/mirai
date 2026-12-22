@@ -949,6 +949,108 @@ def _use_tiled_indexed_kernel(
     )
 
 
+@cache
+def _sorted_gather_backward_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def sorted_gather_backward_kernel(
+        grad_sorted_ptr,
+        order_ptr,
+        row_ends_ptr,
+        out_ptr,
+        stride_gm,
+        stride_gd,
+        stride_om,
+        stride_od,
+        cols: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        ACCUMULATE: tl.constexpr,
+    ):
+        src_row = tl.program_id(0)
+        col_block = tl.program_id(1)
+        start = tl.where(src_row == 0, 0, tl.load(row_ends_ptr + src_row - 1, mask=src_row > 0, other=0))
+        end = tl.load(row_ends_ptr + src_row)
+        if start >= end:
+            return
+        d_offs = col_block.to(tl.int64) * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+        d_mask = d_offs < cols
+        out_ptrs = out_ptr + src_row.to(tl.int64) * stride_om + d_offs * stride_od
+        if ACCUMULATE:
+            acc = tl.load(out_ptrs, mask=d_mask, other=0.0).to(tl.float32)
+        else:
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for pos in range(start, end):
+            slot = tl.load(order_ptr + pos).to(tl.int64)
+            val = tl.load(
+                grad_sorted_ptr + slot * stride_gm + d_offs * stride_gd,
+                mask=d_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += val
+        tl.store(out_ptrs, acc, mask=d_mask)
+
+    return sorted_gather_backward_kernel, triton
+
+
+def sorted_gather_backward(
+    grad_sorted: torch.Tensor,
+    gather_rows: torch.Tensor,
+    num_source_rows: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Atomic-free deterministic gather backward: out[gather_rows[i]] += grad_sorted[i].
+
+    Builds a device-only inverse CSR mapping (zero host syncs) and accumulates
+    each source row sequentially in a single Triton program on CUDA, avoiding
+    non-deterministic CUDA atomics in ``index_add_`` / ``index_put_``.
+    """
+    cols = int(grad_sorted.shape[-1])
+    accumulate = out is not None
+    if out is None:
+        out = grad_sorted.new_zeros((int(num_source_rows), cols))
+    if int(grad_sorted.shape[0]) == 0 or int(num_source_rows) == 0 or cols == 0:
+        return out
+    gather_i64 = gather_rows.reshape(-1).to(device=grad_sorted.device, dtype=torch.int64)
+    if grad_sorted.is_cuda:
+        try:
+            kernel, triton = _sorted_gather_backward_kernel()
+        except Exception:
+            kernel = triton = None
+        if kernel is not None and triton is not None:
+            order = gather_i64.argsort(stable=True)
+            counts = torch.zeros(int(num_source_rows), device=grad_sorted.device, dtype=torch.int32)
+            counts.index_add_(
+                0,
+                gather_i64,
+                torch.ones(gather_i64.numel(), device=grad_sorted.device, dtype=torch.int32),
+            )
+            row_ends = counts.cumsum(0, dtype=torch.int32)
+            grad_c = grad_sorted.contiguous()
+            block_d = min(256, max(32, triton.next_power_of_2(cols)))
+            grid = (int(num_source_rows), triton.cdiv(cols, block_d))
+            with torch.cuda.device(grad_c.device):
+                kernel[grid](
+                    grad_c,
+                    order.contiguous(),
+                    row_ends,
+                    out,
+                    int(grad_c.stride(0)),
+                    int(grad_c.stride(1)),
+                    int(out.stride(0)),
+                    int(out.stride(1)),
+                    cols=cols,
+                    BLOCK_D=block_d,
+                    ACCUMULATE=accumulate,
+                    num_warps=4,
+                )
+            return out
+    out.index_add_(0, gather_i64, grad_sorted)
+    return out
+
+
 class _RoutedProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, activation, weight, boundaries, gather_rows, scatter_rows):
@@ -974,8 +1076,9 @@ class _RoutedProjection(torch.autograd.Function):
                 role="dx",
             )
             if gather_rows.numel():
-                grad_input = grouped_dx.new_zeros((ctx.input_rows, grouped_dx.shape[1]))
-                grad_input.index_add_(0, gather_rows.to(torch.int64), grouped_dx)
+                grad_input = sorted_gather_backward(
+                    grouped_dx, gather_rows, ctx.input_rows
+                )
             else:
                 grad_input = grouped_dx
         grad_weight = None

@@ -16,6 +16,40 @@ from itertools import chain
 from typing import Any
 
 
+# Occupancy, high-water marks and policy settings describe the current reader.
+_GAUGES = frozenset("""
+    cache_capacity_bytes cache_resident_bytes cache_peak_bytes cache_entries
+    cache_shared_rows cache_reserved_keys cache_active_reservations cache_scoped_device_rows
+    cache_hot_scale_rows cache_scheduled_fields cache_pinned_bytes cache_exclusive_vram
+    cache_vram_resident_keys cache_scan_resistant cache_ghost_entries cache_s3_small_entries
+    cache_s3_main_entries cache_s3_ghost_entries cache_layer_quotas_active cache_tail_protected_keys
+    worst_layer_miss_rate worst_layer_miss_bytes cache_churn_rate backward_gpu_pending
+    backward_first_gemm_pending backward_first_gemm_ms backward_warm_depth backward_warm_budget_bytes
+    prefetch_depth prefetch_inline prefetch_active prefetch_queued prefetch_peak_queued
+    prefetch_far_outstanding pinned_in_flight_bytes pinned_peak_bytes noatime_shards random_advice_shards
+    page_prefix_reserved_bytes io_uring_fixed_buffer_bytes io_uring_queue_depth io_uring_device_queues
+    cuda_staging_arena_bytes cuda_prefetch_dense_arena_bytes cuda_prefetch_packed_arena_bytes
+    wave_arena_bytes overlap_stall_ratio overlap_blocks_recorded replica_shards replica_inflight_bytes
+    gds_compatibility_mode gds_direct_shards gds_batch_depth gds_alignment_bytes gds_ring_slots
+    gds_ring_slot_bytes gds_raw_arena gds_vram_lookahead_slots gds_vram_lookahead_active_slots
+""".split())
+
+
+def snapshot_delta(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
+    """Subtract cumulative counters between two snapshots in the same reset interval."""
+    result = {
+        key: value - before.get(key, 0) if type(value) in (int, float) and key not in _GAUGES else value
+        for key, value in after.items()
+    }
+    if "overlap_stall_ratio" in after and (
+        "overlap_exposed_io_wait_ms" in before or "overlap_t_block_compute_ms" in before
+    ):
+        exposed = result.get("overlap_exposed_io_wait_ms", 0.0)
+        total = exposed + result.get("overlap_t_block_compute_ms", 0.0)
+        result["overlap_stall_ratio"] = exposed / total if total > 0 else 0.0
+    return result
+
+
 PackedStreamCacheKey = tuple[str, str, tuple[int, ...]]
 PackedStreamCacheValue = tuple[Any, ...]
 
@@ -242,6 +276,8 @@ class PackedStreamHostCache:
         capacity_bytes: int = 0,
         *,
         eviction_policy: str = "lru",
+        pin_layers: int = 0,
+        streamed_fields: Sequence[str] = (),
         pinned_fraction: float = 0.0,
         scan_resistant: bool = False,
         exclusive_vram: bool = False,
@@ -254,13 +290,22 @@ class PackedStreamHostCache:
         capacity = int(capacity_bytes)
         if capacity < 0:
             raise ValueError("Packed stream cache capacity must be >= 0 bytes.")
-        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo"}:
+        if eviction_policy not in {"lru", "pinned_fraction", "schedule_opt", "scan_resistant", "hot_scales", "s3_fifo", "static_pin"}:
             raise ValueError(f"Unknown packed stream cache eviction policy {eviction_policy!r}.")
         self._pinned_fraction = float(pinned_fraction)
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
-        self._s3_small: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
+        self._static = eviction_policy == "static_pin"
+        self._static_skips = 0
+        self._pin_prefixes = None
+        if type(pin_layers) is not int or pin_layers < 0 or (pin_layers and not self._static):
+            raise ValueError("pin_layers must be nonnegative and requires static_pin when positive.")
+        if pin_layers:
+            prefixes = dict.fromkeys(field.partition(":")[0] for field in streamed_fields)
+            self._pin_prefixes = frozenset(tuple(prefixes)[:pin_layers])
+        self._s3_small: OrderedDict[PackedStreamCacheKey, int] = OrderedDict()
+        self._s3_small_bytes = 0
         self._s3_main: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
         self._s3_ghost: OrderedDict[PackedStreamCacheKey, None] = OrderedDict()
         self._s3_freq: dict[PackedStreamCacheKey, int] = {}
@@ -305,6 +350,7 @@ class PackedStreamHostCache:
             PackedStreamCacheKey, tuple[PackedStreamCacheValue, int]
         ] = OrderedDict()
         self.share_runs = share_runs
+        self.defer_row_copy = self._static and not share_runs
         self._slabs: dict[PackedStreamCacheKey, tuple[PackedStreamCacheKey, ...]] | None = {} if share_runs else None
         self._shared_bytes = self._compacted_bytes = 0
         self._unpinned: OrderedDict[PackedStreamCacheKey, bool | None] = OrderedDict()
@@ -512,7 +558,7 @@ class PackedStreamHostCache:
     def limit_capacity(self, available: int | None) -> None:
         """Shrink the cache before boundary allocation, or restore its ceiling."""
         with self._lock:
-            if self._eviction_policy == "pinned_fraction" or not self._configured_capacity:
+            if self._static or self._eviction_policy == "pinned_fraction" or not self._configured_capacity:
                 raise ValueError("Joint host budgeting requires a positive LRU, scan_resistant or schedule_opt cache.")
             limit = self._configured_capacity if available is None else min(
                 self._configured_capacity, max(0, int(available))
@@ -583,7 +629,7 @@ class PackedStreamHostCache:
             return token
 
     def _evict_for_vram_exclusivity_locked(self, key: PackedStreamCacheKey) -> bool:
-        if not self._exclusive_vram or key not in self._vram_resident_keys:
+        if self._static or not self._exclusive_vram or key not in self._vram_resident_keys:
             return False
         if self._reserved_counts.get(key, 0) > 0:
             return False
@@ -743,7 +789,9 @@ class PackedStreamHostCache:
             self._feedback.discard(key)
         self._unpinned.pop(key, None)
         self._versions.pop(key, None)
-        self._s3_small.pop(key, None)
+        removed_small = self._s3_small.pop(key, None)
+        if removed_small is not None:
+            self._s3_small_bytes = max(0, self._s3_small_bytes - removed_small)
         self._s3_main.pop(key, None)
         self._s3_freq.pop(key, None)
 
@@ -850,7 +898,7 @@ class PackedStreamHostCache:
 
     def _compact_slabs(self, victims):
         """Detach only surviving rows before removing any part of a shared allocation."""
-        if not self._slabs:
+        if self._static or not self._slabs:
             return
         removed = set(victims)
         groups = {id(group): group for key in removed if (group := self._slabs.get(key)) is not None}
@@ -960,6 +1008,17 @@ class PackedStreamHostCache:
             self._evicted_bytes += evicted_bytes
         return True
 
+    def can_admit(self, nbytes: int, key: PackedStreamCacheKey | None = None) -> bool:
+        """Check static admission under the caller's cache lock before copying a row."""
+        return not self._static or (
+            self._resident_bytes + nbytes <= self._capacity_bytes
+            and (key is None or (
+                key not in self._entries
+                and not (self._exclusive_vram and key in self._vram_resident_keys)
+                and (self._pin_prefixes is None or key[1].partition(":")[0] in self._pin_prefixes)
+            ))
+        )
+
     def admit_run(self, keys, rows, *, speculative, generation, fallback: bool = True):
         """Charge exact, complete contiguous runs by row while keeping one CPU allocation."""
         if self._slabs is None or not keys or len(keys) != len(rows) or len(set(keys)) != len(keys):
@@ -968,12 +1027,20 @@ class PackedStreamHostCache:
         size = _tensor_nbytes(values[0])
         total = len(keys) * size
         with self._lock:
-            if self._generation != generation:
+            if self._generation != generation and not (self._static and generation is None):
                 return values if fallback else None
+            if self._static and (
+                not self.can_admit(total) or not all(self.can_admit(0, key) for key in keys)
+            ):
+                # A merged read may still admit individual requested rows.
+                if not fallback:
+                    return None
+                self._static_skips += 1
+                return values
             can_share = (
                 self.enabled
-                and len(keys) > 1
-                and not self._layer_slot_quotas
+                and (self._static or len(keys) > 1)
+                and (self._static or not self._layer_slot_quotas)
                 and self._eviction_policy != "s3_fifo"
                 and total <= self._capacity_bytes
                 and rows.is_contiguous()
@@ -1056,6 +1123,9 @@ class PackedStreamHostCache:
                 cache_key = keys[offset]
                 if cache_key in self._entries or cache_key in self._loading:
                     continue
+                if self._static and not self.can_admit(_tensor_nbytes(rows[offset]), cache_key):
+                    self._static_skips += 1
+                    continue
                 row = rows[offset] if single else rows[offset].clone()
                 if self.put(cache_key, (row,), speculative=True, generation=generation):
                     any_put = True
@@ -1077,7 +1147,7 @@ class PackedStreamHostCache:
         with self._lock:
             if (
                 self.enabled
-                and self._eviction_policy == "lru"
+                and (self._static or self._eviction_policy == "lru")
                 and self._hot is None
                 and self._feedback is None
                 and not self._scan_resistant
@@ -1098,8 +1168,9 @@ class PackedStreamHostCache:
                     out.append(entry[0][0])
                     hit_bytes += int(entry[1])
                 if all_hit:
-                    for idx in indices:
-                        move_to_end(("slice", key_str, (idx,)))
+                    if not self._static:
+                        for idx in indices:
+                            move_to_end(("slice", key_str, (idx,)))
                     count = len(indices)
                     self._hits += count
                     self._hit_bytes += hit_bytes
@@ -1127,15 +1198,15 @@ class PackedStreamHostCache:
         owned = []
         with self._lock:
             generation = self._generation
-            fast_lru = (
+            fast_lookup = (
                 self.enabled
-                and self._eviction_policy == "lru"
+                and (self._static or self._eviction_policy == "lru")
                 and self._hot is None
                 and self._feedback is None
                 and not self._scan_resistant
                 and not self._displaced
             )
-            if fast_lru:
+            if fast_lookup:
                 entries = self._entries
                 entries_get = entries.get
                 move_to_end = entries.move_to_end
@@ -1158,7 +1229,8 @@ class PackedStreamHostCache:
                     peer = loading.get(key) if has_loading else None
                     entry = entries_get(key)
                     if entry is not None:
-                        move_to_end(key)
+                        if not self._static:
+                            move_to_end(key)
                         tensors_val, nbytes = entry
                         ready[index] = tensors_val[0]
                         nbytes_int = int(nbytes)
@@ -1259,6 +1331,10 @@ class PackedStreamHostCache:
                                 else:
                                     for offset, index in enumerate(indices):
                                         if index in owned_set:
+                                            if self._static and not self.can_admit(row_bytes, keys[index]):
+                                                self._static_skips += 1
+                                                fetched[index] = rows[offset]
+                                                continue
                                             row = rows[offset].clone()
                                             self.put(
                                                 keys[index], (row,), speculative=speculative, generation=generation
@@ -1266,7 +1342,7 @@ class PackedStreamHostCache:
                                             fetched[index] = row
                     else:
                         for index, tensor in fetched.items():
-                            self.put(keys[index], (tensor,), speculative=speculative)
+                            self.put_read_row(keys[index], tensor, speculative=speculative)
                     flight.set_result(fetched)
                 ready.update(fetched)
             except BaseException as exc:
@@ -1309,7 +1385,8 @@ class PackedStreamHostCache:
                 stats["misses"] += 1
                 stats["miss_bytes"] += max(0, int(miss_bytes))
                 return None
-            self._entries.move_to_end(key)
+            if not self._static:
+                self._entries.move_to_end(key)
             if self._eviction_policy == "s3_fifo":
                 self._s3_freq[key] = min(3, self._s3_freq.get(key, 0) + 1)
             if self._hot is None or not self._prefetching.get():
@@ -1320,6 +1397,21 @@ class PackedStreamHostCache:
             stats["hits"] += 1
             stats["hit_bytes"] += int(nbytes)
             return tensors
+
+    def put_read_row(self, key, row, *, speculative, generation=None) -> bool:
+        """Detach a non-shared read only if the cache will retain it."""
+        if self.defer_row_copy:
+            with self._lock:
+                if generation is not None and generation != self._generation:
+                    return False
+                size = _tensor_nbytes(row)
+                if not self.can_admit(size, key):
+                    self._static_skips += 1
+                    return False
+                if row.untyped_storage().nbytes() != size:
+                    row = row.clone()
+                return self.put(key, (row,), speculative=speculative, generation=generation)
+        return self.put(key, (row,), speculative=speculative, generation=generation)
 
     def put(
         self,
@@ -1346,6 +1438,16 @@ class PackedStreamHostCache:
                 self._displaced[key] = True
             if speculative and self._feedback is not None:
                 self._feedback.transferred += nbytes
+            if self._static:
+                if not self.can_admit(nbytes, key):
+                    self._static_skips += 1
+                    return False
+                self._entries[key] = (value, nbytes)
+                self._track_admission(key, speculative, nbytes)
+                self._resident_bytes += nbytes
+                self._pinned_bytes = self._resident_bytes
+                self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
+                return True
             if speculative and key in self._entries:
                 return False
             if not speculative and self._eviction_policy == "schedule_opt" and self._explicit_schedule:
@@ -1669,12 +1771,15 @@ class PackedStreamHostCache:
             self._generation += 1
             if self._feedback is not None:
                 self._feedback = _BackwardWindow()
+                if hasattr(self, "_telemetry_start"):
+                    self._telemetry_start.update(self._feedback.snapshot())
             for flight in set(self._loading.values()):
                 if not flight.done():
                     flight.set_exception(RuntimeError("Packed cache invalidated during row read."))
             self._loading.clear()
             self._entries.clear()
             self._s3_small.clear()
+            self._s3_small_bytes = 0
             self._s3_main.clear()
             self._s3_ghost.clear()
             self._s3_freq.clear()
@@ -1732,7 +1837,20 @@ class PackedStreamHostCache:
                 worst_bytes = miss_bytes
         return worst_key, worst_rate, worst_bytes
 
+    def reset_telemetry(self) -> None:
+        with self._lock:
+            self._layer_stats.clear()
+            # Preserve the adaptive policy's history and outstanding samples.
+            self._telemetry_start = self._raw_snapshot()
+
     def snapshot(self) -> dict[str, int | float | str]:
+        with self._lock:
+            stats = snapshot_delta(getattr(self, "_telemetry_start", {}), self._raw_snapshot())
+            admissions = stats["cache_admissions"]
+            stats["cache_churn_rate"] = stats["cache_churn_readmissions"] / admissions if admissions else 0.0
+            return stats
+
+    def _raw_snapshot(self) -> dict[str, int | float | str]:
         with self._lock:
             worst_key, worst_rate, worst_bytes = self._worst_layer()
             stats: dict[str, int | float | str] = {
@@ -1741,10 +1859,12 @@ class PackedStreamHostCache:
                 "cache_peak_bytes": int(self._peak_bytes),
                 "cache_entries": len(self._entries),
                 **({
+                    # Admissions are cumulative. Only the slab inventory tracks live rows.
                     "cache_shared_run_bytes": self._shared_bytes,
                     "cache_compacted_bytes": self._compacted_bytes,
                     "cache_shared_rows": len(self._slabs),
                 } if self.share_runs else {}),
+                "cache_static_skips": self._static_skips,
                 "cache_hits": int(self._hits),
                 "cache_misses": int(self._misses),
                 "cache_hit_bytes": int(self._hit_bytes),
@@ -1753,11 +1873,6 @@ class PackedStreamHostCache:
                 "cache_admissions": int(self._admissions),
                 "cache_churn_readmissions": int(self._churn_readmissions),
                 "cache_churn_readmitted_bytes": int(self._churn_readmitted_bytes),
-                "cache_churn_rate": (
-                    float(self._churn_readmissions) / float(self._admissions)
-                    if self._admissions
-                    else 0.0
-                ),
                 "cache_oversize_rejections": int(self._oversize_rejections),
                 "cache_reserved_keys": len(self._reserved_counts),
                 "cache_active_reservations": len(self._reservations),
@@ -1913,7 +2028,6 @@ class PackedStreamHostCache:
             return True
 
         small_budget = max(1, int(self._capacity_bytes * 0.1))
-        small_bytes = sum(int(self._entries[k][1]) for k in self._s3_small if k in self._entries)
 
         s3_evicted_backup: list[tuple[PackedStreamCacheKey, tuple[PackedStreamCacheValue, int], bool, int]] = []
 
@@ -1940,11 +2054,16 @@ class PackedStreamHostCache:
         def _restore_s3_evictions() -> None:
             for bkey, bentry, was_small, old_freq in reversed(s3_evicted_backup):
                 self._entries[bkey] = bentry
-                self._resident_bytes += int(bentry[1])
+                bsize = int(bentry[1])
+                self._resident_bytes += bsize
                 self._inc_layer_occupancy(bkey)
                 self._s3_freq[bkey] = old_freq
                 if was_small:
-                    self._s3_small[bkey] = None
+                    prev_s = self._s3_small.get(bkey)
+                    if prev_s is not None:
+                        self._s3_small_bytes = max(0, self._s3_small_bytes - prev_s)
+                    self._s3_small[bkey] = bsize
+                    self._s3_small_bytes += bsize
                 else:
                     self._s3_main[bkey] = None
 
@@ -1982,10 +2101,7 @@ class PackedStreamHostCache:
                     and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
                 ):
                     incoming_credit_available = False
-                was_in_small = cap_victim in self._s3_small
                 freed = _evict_one(cap_victim)
-                if was_in_small:
-                    small_bytes = max(0, small_bytes - freed)
                 needed -= freed
             if needed <= 0:
                 return True
@@ -2021,34 +2137,33 @@ class PackedStreamHostCache:
                     continue
                 _floor, cap = self._layer_slot_quotas[lid]
                 if self._layer_occupancy.get(lid, 0) > cap:
-                    was_in_small = candidate in self._s3_small
                     freed = _evict_one(candidate)
-                    if was_in_small:
-                        small_bytes = max(0, small_bytes - freed)
                     needed -= freed
 
         max_scans = max(16, (len(self._s3_small) + len(self._s3_main) + len(self._entries)) * 4 + 8)
         scans = 0
         while needed > 0 and scans < max_scans:
             scans += 1
-            if self._s3_small and (small_bytes >= small_budget or not self._s3_main):
-                cand, _ = self._s3_small.popitem(last=False)
+            if self._s3_small and (self._s3_small_bytes >= small_budget or not self._s3_main):
+                cand, cand_bytes = self._s3_small.popitem(last=False)
+                self._s3_small_bytes = max(0, self._s3_small_bytes - cand_bytes)
                 if cand not in self._entries:
                     self._s3_freq.pop(cand, None)
                     continue
                 if cand == key or self._reserved_counts.get(cand, 0) > 0 or (
                     speculative and cand[1] in self._active_fields
                 ):
-                    self._s3_small[cand] = None
+                    self._s3_small[cand] = cand_bytes
+                    self._s3_small_bytes += cand_bytes
                     continue
                 if _quota_blocks(cand):
-                    self._s3_small[cand] = None
+                    self._s3_small[cand] = cand_bytes
+                    self._s3_small_bytes += cand_bytes
                     continue
                 freq = self._s3_freq.get(cand, 0)
                 if freq > 1:
                     self._s3_freq[cand] = 0
                     self._s3_main[cand] = None
-                    small_bytes = max(0, small_bytes - int(self._entries[cand][1]))
                     continue
                 if (
                     incoming_credit_available
@@ -2059,7 +2174,6 @@ class PackedStreamHostCache:
                 ):
                     incoming_credit_available = False
                 freed = _evict_one(cand)
-                small_bytes = max(0, small_bytes - freed)
                 _record_s3_ghost(cand)
                 needed -= freed
             elif self._s3_main:
@@ -2210,6 +2324,9 @@ class PackedStreamHostCache:
         if previous is not None:
             self._entries[key] = (value, nbytes)
             self._entries.move_to_end(key)
+            if key in self._s3_small:
+                self._s3_small_bytes = max(0, self._s3_small_bytes - self._s3_small[key]) + nbytes
+                self._s3_small[key] = nbytes
             self._s3_freq[key] = min(3, self._s3_freq.get(key, 0) + 1)
             self._resident_bytes += nbytes - previous_bytes
             self._peak_bytes = max(self._peak_bytes, self._resident_bytes)
@@ -2220,7 +2337,11 @@ class PackedStreamHostCache:
             del self._s3_ghost[key]
             self._s3_main[key] = None
         else:
-            self._s3_small[key] = None
+            prev_s = self._s3_small.get(key)
+            if prev_s is not None:
+                self._s3_small_bytes = max(0, self._s3_small_bytes - prev_s)
+            self._s3_small[key] = nbytes
+            self._s3_small_bytes += nbytes
         self._s3_freq[key] = 0
         self._entries[key] = (value, nbytes)
         self._entries.move_to_end(key)

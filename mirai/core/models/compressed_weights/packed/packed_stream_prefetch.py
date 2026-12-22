@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Hashable
 
+from .packed_stream_cache import snapshot_delta
 from .packed_trace import backward_trace, save_packed_trace, trace_prefetch
 
 
@@ -301,37 +302,44 @@ class PackedStreamPrefetchRing:
             self._run_inline(inline)
         return True, value
 
+    def reset_telemetry(self) -> None:
+        with self._lock:
+            self._telemetry_start = self._snapshot_locked()
+
     def snapshot(self) -> dict[str, int | float]:
         with self._lock:
-            return {
-                "prefetch_depth": self._depth,
-                "prefetch_inline": int(self._inline),
-                "prefetch_submitted": self._submitted,
-                "prefetch_deduplicated": self._deduplicated,
-                "prefetch_consumed": self._consumed,
-                "prefetch_misses": self._misses,
-                "prefetch_rejected": self._rejected,
-                "prefetch_evicted": self._evicted,
-                "prefetch_active": self._active,
-                "prefetch_queued": len(self._entries) + self._claimed,
-                "prefetch_peak_queued": self._peak_entries,
-                "prefetch_wait_seconds": self._wait_seconds,
-                **({
-                    "prefetch_far_submitted": self._far_submitted,
-                    "prefetch_far_cancelled": self._far_cancelled,
-                    "prefetch_far_outstanding": sum(entry.distance == 2 for entry in self._entries.values()),
-                } if self._far_submitted else {}),
-                **({
-                    "prefetch_promoted": self._promoted,
-                    "prefetch_reserved_rejections": self._reserved_rejections,
-                    "prefetch_cancelled_pending": self._cancelled_pending,
-                } if self._promoted or self._reserved_rejections or self._cancelled_pending else {}),
-                **({
-                    "prefetch_layer_reads": self._layer_reads,
-                    "prefetch_layer_reuses": self._layer_reuses,
-                    "prefetch_layer_gathers": self._layer_gathers,
-                } if self._layer_reads else {}),
-            }
+            return snapshot_delta(getattr(self, "_telemetry_start", {}), self._snapshot_locked())
+
+    def _snapshot_locked(self) -> dict[str, int | float]:
+        return {
+            "prefetch_depth": self._depth,
+            "prefetch_inline": int(self._inline),
+            "prefetch_submitted": self._submitted,
+            "prefetch_deduplicated": self._deduplicated,
+            "prefetch_consumed": self._consumed,
+            "prefetch_misses": self._misses,
+            "prefetch_rejected": self._rejected,
+            "prefetch_evicted": self._evicted,
+            "prefetch_active": self._active,
+            "prefetch_queued": len(self._entries) + self._claimed,
+            "prefetch_peak_queued": self._peak_entries,
+            "prefetch_wait_seconds": self._wait_seconds,
+            **({
+                "prefetch_far_submitted": self._far_submitted,
+                "prefetch_far_cancelled": self._far_cancelled,
+                "prefetch_far_outstanding": sum(entry.distance == 2 for entry in self._entries.values()),
+            } if self._far_submitted else {}),
+            **({
+                "prefetch_promoted": self._promoted,
+                "prefetch_reserved_rejections": self._reserved_rejections,
+                "prefetch_cancelled_pending": self._cancelled_pending,
+            } if self._promoted or self._reserved_rejections or self._cancelled_pending else {}),
+            **({
+                "prefetch_layer_reads": self._layer_reads,
+                "prefetch_layer_reuses": self._layer_reuses,
+                "prefetch_layer_gathers": self._layer_gathers,
+            } if self._layer_reads else {}),
+        }
 
     def close(self) -> None:
         self._reject_callback_wait("close")

@@ -71,8 +71,52 @@ def attach_inference_router(transformer: torch.nn.Module) -> None:
             module._mirai_inference_router = sigmoid_topk
 
 
+def bitwise_topk_tie_keys(selection: torch.Tensor) -> torch.Tensor:
+    """Encode float32 scores + expert index into deterministic monotonic int64 keys.
+
+    Key layout: ``(float_key << 16) | (E - idx)`` where ``float_key`` maps IEEE-754
+    float32 values monotonically to unsigned 32-bit integers (NaN -> +inf, -0.0 -> +0.0)
+    so higher scores win and exact ties always break toward the lowest expert index.
+    """
+    experts = int(selection.shape[-1])
+    if experts >= (1 << 16):
+        raise ValueError(f"Bitwise tie-breaking supports < 65536 experts, got {experts}.")
+    vals = selection.to(torch.float32)
+    vals = torch.where(torch.isnan(vals), torch.full_like(vals, float("inf")), vals)
+    vals = torch.where(vals == 0.0, torch.zeros_like(vals), vals)
+    bits = vals.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    sign = (bits >> 31) & 1
+    float_key = torch.where(sign == 0, bits ^ 0x80000000, (~bits) & 0xFFFFFFFF)
+    lanes = torch.arange(experts, device=selection.device, dtype=torch.int64)
+    return (float_key << 16) | (experts - lanes)
+
+
+def bitwise_sigmoid_topk_reference(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    top_k: int,
+    normalize: bool,
+    norm_topk: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic PyTorch reference matching ``sigmoid_topk`` bitwise tie-breaking."""
+    if norm_topk is None:
+        norm_topk = top_k
+    scores = torch.sigmoid(logits.to(torch.float32))
+    selection = scores + bias.to(torch.float32)[:, None, :]
+    keys = bitwise_topk_tie_keys(selection)
+    chosen = torch.topk(keys, norm_topk, dim=-1, largest=True, sorted=True).indices
+    chosen_scores = scores.gather(-1, chosen)
+    if normalize:
+        total = chosen_scores.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
+        chosen_scores = chosen_scores / total
+    return chosen_scores[..., :top_k].to(logits.dtype), chosen[..., :top_k].to(torch.int64)
+
+
 def sigmoid_topk(logits, bias, *, top_k: int, normalize: bool, norm_topk: int | None = None):
     heads, tokens, experts = logits.shape
+    if experts >= (1 << 16):
+        raise ValueError(f"MAGI-2 Triton router supports < 65536 experts, got {experts}.")
     if norm_topk is None:
         norm_topk = top_k
     if norm_topk != top_k:
@@ -109,16 +153,26 @@ def _router_kernel():
         head = row // tokens
         selection = scores + tl.load(bias + head * experts + lanes, valid, other=0.0)
         # Match descending Torch top-k's NaN ordering while retaining the
-        # original score in the output. NaN equality cannot select a lane.
+        # original score in the output. Normalize -0.0 -> +0.0 before bitcast
+        # so equal zero scores tie deterministically by expert index.
         selection = tl.where(selection != selection, float("inf"), selection)
+        selection = tl.where(selection == 0.0, 0.0, selection)
+        # Deterministic bitwise tie-breaking: (float_key << 16) | (E - idx).
+        # Monotonic uint32 order-preserving key for IEEE-754 float32 packed into
+        # uint64 with (experts - lanes) in the low 16 bits so a single tl.max
+        # breaks exact ties in favor of the lowest expert index.
+        raw_bits = selection.to(tl.uint32, bitcast=True)
+        sign_mask = tl.full((block_experts,), 0x80000000, tl.uint32)
+        float_key = tl.where((raw_bits & sign_mask) == 0, raw_bits ^ sign_mask, ~raw_bits)
+        packed_key = (float_key.to(tl.uint64) << 16) | (experts - lanes).to(tl.uint64)
         available = valid
         ranks = tl.arange(0, block_routes)
         chosen_scores = tl.full((block_routes,), 0, tl.float32)
         chosen_indices = tl.full((block_routes,), 0, tl.int32)
+        zero_u64 = tl.full((block_experts,), 0, tl.uint64)
         for rank in tl.static_range(norm_topk):
-            ranked = tl.where(available, selection, -float("inf"))
-            best = tl.max(ranked, axis=0)
-            chosen = tl.min(tl.where(available & (ranked == best), lanes, block_experts), axis=0)
+            best_packed = tl.max(tl.where(available, packed_key, zero_u64), axis=0)
+            chosen = experts - (best_packed & 0xFFFF).to(tl.int32)
             score = tl.sum(tl.where(lanes == chosen, scores, 0.0), axis=0)
             chosen_scores = tl.where(ranks == rank, score, chosen_scores)
             chosen_indices = tl.where(ranks == rank, chosen, chosen_indices)

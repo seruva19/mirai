@@ -8,7 +8,7 @@ imports remain lazy so the rest of Mirai is usable without them.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -290,6 +290,77 @@ class Magi2ResidencyRequest:
     residency_exclusive_vram_ram: bool = False
 
 
+class _InferenceStageProfiler:
+    stages = ("attention", "moe", "block_swap")
+
+    def __init__(self, device, units):
+        from time import perf_counter
+
+        self.device = device if device is not None and device.type == "cuda" else None
+        self.clock = self._event if self.device else perf_counter
+        self.handles = []
+        self.layer_count = len(units)
+        self.reset()
+        try:
+            for _, layer in units:
+                self._attach(layer.attention, "attention")
+                self._attach(layer.mlp, "moe")
+        except BaseException:
+            self.close()
+            raise
+
+    def _event(self):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(torch.cuda.current_stream(self.device))
+        return event
+
+    def _attach(self, module, stage):
+        starts = []
+
+        def begin(_module, _args):
+            starts.append(self.clock())
+
+        def end(_module, _args, _output):
+            if starts:
+                self.finish(stage, starts.pop())
+
+        self.handles.append(module.register_forward_pre_hook(begin))
+        self.handles.append(module.register_forward_hook(end, always_call=True))
+
+    def finish(self, stage, start, *, count=True):
+        end = self.clock()
+        if count:
+            self.calls[stage] += 1
+        if self.device:
+            self.pending.append((stage, start, end))
+        else:
+            self.seconds[stage] += end - start
+
+    def reset(self):
+        self.seconds = dict.fromkeys(self.stages, 0.0)
+        self.calls = dict.fromkeys(self.stages, 0)
+        self.pending = []
+
+    def snapshot(self):
+        pending = []
+        for stage, start, end in self.pending:
+            if end.query() and start.query():
+                self.seconds[stage] += start.elapsed_time(end) / 1000
+            else:
+                pending.append((stage, start, end))
+        self.pending = pending
+        return dict(enabled=True, backend="cuda_events" if self.device else "cpu_perf_counter",
+                    layer_count=self.layer_count,
+                    **{f"{stage}_calls": self.calls[stage] for stage in self.stages},
+                    **{f"{stage}_seconds": self.seconds[stage] for stage in self.stages})
+
+    def close(self):
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+        self.pending.clear()
+
+
 class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
     """Native MAGI-2 denoiser with host-resident block streaming."""
 
@@ -393,6 +464,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_cache_eviction = str(
             getattr(memory_config, "packed_stream_cache_eviction", "lru") or "lru"
         ).strip().lower()
+        self._packed_stream_cache_pin_layers = getattr(memory_config, "packed_stream_cache_pin_layers", 0)
         self._packed_stream_cache_pinned_fraction = float(
             getattr(memory_config, "packed_stream_cache_pinned_fraction", 0.0)
         )
@@ -432,6 +504,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             getattr(memory_config, "frozen_weight_packed_state_path", "") or ""
         ).strip()
         self._expert_precision_plan_path = str(getattr(memory_config, "expert_precision_plan_path", "") or "").strip()
+        self._packed_vram_resident_layers = getattr(memory_config, "packed_vram_resident_layers", 0)
+        self._packed_vram_budget_gib = getattr(memory_config, "packed_vram_budget_gib", 0.0)
+        self._resolved_packed_vram_resident_layers = 0
+        if (self._packed_vram_resident_layers or self._packed_vram_budget_gib) and (
+            not self._stream_expert_artifact or not self._packed_expert_state_path
+            or self._packed_stream_backend not in {"staged", "direct_io", "io_uring", "gds"}
+        ):
+            raise ValueError("MAGI-2 packed VRAM pinning requires stream_disk, a packed artifact and a range reader.")
         if self._expert_precision_plan_path and self._packed_expert_state_path:
             raise ValueError("MAGI-2 precision plans require a source checkpoint without a packed expert artifact.")
         self._nf4_blocksize = int(
@@ -1607,9 +1687,16 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             from mirai.core.models.magi2_preview.basis_experts import MAGI2_BASIS_SOURCE_METADATA
 
             expected_metadata[MAGI2_BASIS_SOURCE_METADATA] = self._expert_basis_source_sha256
+
+        def validate_prefix(count: int, total: int) -> None:
+            self._validate_packed_prefix(count, total, self._residency_request)
+
         self._expert_stores = load_magi2_nf4_packed_state(
             self._packed_expert_state_path, transformer, blocksize=self._nf4_blocksize,
             quant_format=quant_format,
+            resident_layer_count=getattr(self, "_packed_vram_resident_layers", 0),
+            packed_vram_budget_gib=getattr(self, "_packed_vram_budget_gib", 0.0),
+            validate_resident_prefix=validate_prefix,
             expected_shared_basis_rank=shared_basis_rank,
             expected_mixture_basis=mixture_basis,
             retain_mapped_buffers=getattr(self, "_retain_mapped_expert_buffers", False),
@@ -1626,6 +1713,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_zero_copy_reads=getattr(self, "_packed_stream_zero_copy_reads", False),
             stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
             expert_read_gap_bytes=getattr(self, "_expert_read_gap_bytes", 0),
+            stream_cache_pin_layers=getattr(self, "_packed_stream_cache_pin_layers", 0),
             stream_cache_pinned_fraction=getattr(self, "_packed_stream_cache_pinned_fraction", 0.0),
             stream_lossless_pages=getattr(self, "_packed_lossless_pages", False),
             stream_adaptive_backward=getattr(self, "_packed_adaptive_backward", False),
@@ -1643,6 +1731,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             fused_iq1=getattr(self, "_expert_fused_iq1", False),
             expected_pruning_digest=pruning_digest, expected_consolidation_digest=consolidation_digest,
             expected_metadata=expected_metadata,
+        )
+        self._resolved_packed_vram_resident_layers = sum(
+            getattr(store, "_packed_range_reader", None) is None for store in self._expert_stores.values()
         )
         expected_mode = self._configured_expert_rotation_mode()
         configured_rotation = getattr(self, "_expert_quantization_rotation", "off")
@@ -1978,9 +2069,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         plan = resolve_magi2_moe_execution(
             policy,
             quantized_experts=quantized,
-            packed_stream_bound=quantized and all(
-                getattr(store, "_packed_range_reader", None) is not None
-                for store in self._expert_stores.values()
+            # A configured stream can have an empty suffix when the prefix fits.
+            packed_stream_bound=quantized and (
+                bool(getattr(self, "_packed_vram_resident_layers", 0) or getattr(self, "_packed_vram_budget_gib", 0))
+                or all(getattr(store, "_packed_range_reader", None) is not None
+                       for store in self._expert_stores.values())
             ),
         )
         if getattr(self, "_shared_expert_overlap", False) and (plan is None or not quantized):
@@ -2642,6 +2735,31 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         self._expert_working_set_window = window
 
+    _inference_stage_profiler: _InferenceStageProfiler | None = None
+
+    def set_inference_stage_profiler(self, enabled: bool) -> None:
+        """Enable after placement. Each swap call covers both callbacks for one block."""
+        profiler = self._inference_stage_profiler
+        if enabled and profiler is None:
+            self._inference_stage_profiler = _InferenceStageProfiler(
+                self._transformer_device(), self.get_block_swap_units(),
+            )
+        elif not enabled and profiler is not None:
+            profiler.close()
+            self._inference_stage_profiler = None
+
+    def reset_inference_stage_profile(self) -> None:
+        if self._inference_stage_profiler is not None:
+            self._inference_stage_profiler.reset()
+
+    def inference_stage_profile_snapshot(self) -> dict[str, Any]:
+        """Return submitted calls and elapsed times for completed intervals only."""
+        if self._inference_stage_profiler is not None:
+            return self._inference_stage_profiler.snapshot()
+        return dict(enabled=False, backend="cpu_perf_counter", layer_count=0,
+                    attention_seconds=0.0, moe_seconds=0.0, block_swap_seconds=0.0,
+                    attention_calls=0, moe_calls=0, block_swap_calls=0)
+
     def get_block_swap_units(self) -> list[tuple[int, Any]]:
         return list(enumerate(self.transformer.block.layers))
 
@@ -2662,6 +2780,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         ]
 
+    @staticmethod
+    def _validate_packed_prefix(count: int, total: int, request: Magi2ResidencyRequest | None) -> None:
+        if not (0 < count < total and request and request.enabled):
+            return
+        if (
+            request.block_residency_priority.strip().lower() != "index"
+            or request.block_swap_adaptive_budget
+            or count > total - request.blocks_to_swap
+        ):
+            raise ValueError(
+                "Hybrid packed VRAM residency requires block_residency_priority='index', "
+                "block_swap_adaptive_budget=False and K <= N - blocks_to_swap. "
+                "routing_hot, adaptive swapping or excessive swaps could move pinned experts to CPU."
+            )
+
     def set_weight_residency_strategy(
         self,
         *,
@@ -2680,13 +2813,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         execution_mode: WeightResidencyExecutionMode | str = (
             WeightResidencyExecutionMode.TRAINING
         ),
+        keep_blocks_resident: bool = False,
     ) -> None:
         phase = WeightResidencyExecutionMode.coerce(execution_mode)
         resolved = str(strategy).strip().lower()
         count = len(self.transformer.block.layers)
         requested_swap_count = int(blocks_to_swap)
         if resolved == "stream_disk" and requested_swap_count <= 0:
-            requested_swap_count = count
+            requested_swap_count = 0 if keep_blocks_resident else count
         swap_count = max(0, min(count, requested_swap_count))
         enabled = resolved != "disabled" and swap_count > 0
         resolved_offload_dir = (
@@ -2694,7 +2828,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             if resolved == "stream_disk" and offload_dir is not None
             else None
         )
-        if resolved == "stream_disk" and not resolved_offload_dir:
+        if resolved == "stream_disk" and (enabled or not keep_blocks_resident) and not resolved_offload_dir:
             raise ValueError("MAGI-2 stream_disk requires a non-empty offload_dir.")
         if enabled and getattr(self, "_packed_graph_cache_size", 0):
             raise ValueError("MAGI-2 packed expert CUDA Graphs require resident layers without block swapping.")
@@ -2718,6 +2852,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             block_swap_adaptive_budget=bool(block_swap_adaptive_budget),
             block_swap_adaptive_target_free_gib=float(block_swap_adaptive_target_free_gib),
             residency_exclusive_vram_ram=bool(residency_exclusive_vram_ram),
+        )
+        self._validate_packed_prefix(
+            getattr(self, "_resolved_packed_vram_resident_layers", 0),
+            len(getattr(self, "_expert_stores", {})) or count, request,
         )
         manager = BlockSwapManager(
             total_blocks=count,
@@ -2851,6 +2989,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def place_resident_modules(self, *, device: Any) -> None:
         if getattr(self, "_paged_expert_binding", None) is None:
+            if torch.device(device).type == "cuda":
+                # Replace each store's CPU buffers before moving the enclosing model.
+                for store in getattr(self, "_expert_stores", {}).values():
+                    if getattr(store, "_packed_range_reader", None) is None:
+                        store.to(device=device)
             self.transformer.to(device=device)
             return
         move_tensors_outside_modules(
@@ -2911,6 +3054,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 "requires training.gradient_checkpointing='standard'; without "
                 "recompute the backward pass reads host-resident block weights."
             )
+        if manager is None:
+            self.place_resident_modules(device=device)
+            return
         units = self.get_block_swap_units()
         routed = None
         if manager is not None and manager.uses_intra_block_split:
@@ -2930,9 +3076,6 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
         move_trainable_tensors(self.transformer, device=device)
         move_tensors_outside_modules(self.transformer, excluded_modules=excluded, device=device)
-        if self._block_swap_manager is None:
-            self.transformer.to(device)
-            return
         manager.bind(units, device=device, routed_units=routed)
         for handle in self._block_hook_handles:
             handle.remove()
@@ -2941,13 +3084,23 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._active_block_swap_indices = active_swaps
         for index, layer in units:
             def _swap_pre(_module: Any, _args: Any, idx: int = index) -> None:
+                profiler = self._inference_stage_profiler
+                if profiler is not None:
+                    start = profiler.clock()
                 self._block_swap_manager.before_block(idx)
+                if profiler is not None:
+                    profiler.finish("block_swap", start)
                 active_swaps.append(idx)
 
             def _swap_post(_module: Any, _args: Any, output: Any, idx: int = index) -> Any:
                 if active_swaps and active_swaps[-1] == idx:
                     active_swaps.pop()
+                profiler = self._inference_stage_profiler
+                if profiler is not None:
+                    start = profiler.clock()
                 self._block_swap_manager.after_block(idx)
+                if profiler is not None:
+                    profiler.finish("block_swap", start, count=False)
                 return output
 
             self._block_hook_handles.append(layer.register_forward_pre_hook(_swap_pre))
@@ -3826,6 +3979,31 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             return {}
         return self._refiner.cuda_graph_memory_report()
 
+    def close_packed_streams(self) -> None:
+        """Release shared readers once, including their host caches and workers."""
+        from .quantized_experts import PackedExpertRangeView
+
+        readers = {}
+        for root in getattr(self, "_expert_stores", {}).values():
+            for store in root.modules() if isinstance(root, nn.Module) else (root,):
+                view = getattr(store, "_packed_range_reader", None)
+                if view is None:
+                    continue
+                reader = getattr(view, "reader", view)
+                while isinstance(reader, PackedExpertRangeView):
+                    reader = reader.reader
+                readers[id(reader)] = reader
+                store._packed_range_reader = None
+        mapping = getattr(self, "_stream_mapping", None)
+        if mapping is not None:
+            readers[id(mapping)] = mapping
+            self._stream_mapping = None
+        with ExitStack() as cleanup:
+            for reader in readers.values():
+                close = getattr(reader, "close", None)
+                if callable(close):
+                    cleanup.callback(close)
+
     def release_base_transformer(self) -> None:
         """Move the preview transformer off the compute device for the refiner.
 
@@ -3833,6 +4011,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         current sampling session; the owning session restores its placement
         before the next generation.
         """
+        self.set_inference_stage_profiler(False)
         self.release_inference_paged_experts()
         self._release_block_swap_binding()
         self.transformer.to(device=torch.device("cpu"))

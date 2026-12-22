@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import os
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -30,7 +31,7 @@ from .packed_stream_prefetch import PackedStreamPrefetchRing
 from .packed_stream_prefetch import _layer_fields, bind_packed_reuse
 from .packed_stream_prefetch import packed_prefetch_identity
 from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
-from .packed_stream_cache import packed_stream_cache_key
+from .packed_stream_cache import packed_stream_cache_key, snapshot_delta
 from .packed_stream_gds import GdsBatchReadRequest, _SpeculationCancelled, validate_gds_options
 from .packed_stream_io import contiguous_runs as _contiguous_runs
 from .packed_stream_io import (
@@ -177,7 +178,10 @@ class PackedStreamOverlapTelemetry:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._stream_locks: dict[Any, threading.RLock] = {}
         self._blocks: dict[str, _OverlapBlock] = {}
+        self._copies: dict[Any, deque[tuple[Any, Any]]] = {}
+        self._copy_seconds = 0.0
         self._pending: list[tuple[str, bool, Any, Any, Any, float | None, float | None]] = []
         self._cuda_anchors: dict[Any, Any] = {}
         self._cuda_anchor_origins: dict[Any, float | None] = {}
@@ -277,8 +281,42 @@ class PackedStreamOverlapTelemetry:
     def block_compute_scope(self, block_id: str | int, *, stream: Any = None) -> AbstractContextManager[None]:
         return self._scope(block_id, True, stream)
 
+    @contextmanager
+    def h2d_scope(self, stream):
+        import torch
+
+        if stream is None or not torch.cuda.is_available():
+            yield
+            return
+        with self._lock:
+            self._harvest_copies(wait=False)
+            stream_lock = self._stream_locks.get(stream)
+            if stream_lock is None:
+                stream_lock = self._stream_locks[stream] = threading.RLock()
+        with stream_lock:
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record(stream)
+            yield
+            end.record(stream)
+            with self._lock:
+                self._copies.setdefault(stream, deque()).append((start, end))
+
+    def _harvest_copies(self, *, wait: bool) -> None:
+        # Events on one stream complete in submission order.
+        for queue in self._copies.values():
+            while queue:
+                start, end = queue[0]
+                if not end.query():
+                    if not wait:
+                        break
+                    end.synchronize()
+                self._copy_seconds += start.elapsed_time(end) / 1000.0
+                queue.popleft()
+
     def flush(self) -> None:
         with self._lock:
+            self._harvest_copies(wait=True)
             if not self._pending:
                 return
             # Coalesce synchronization per proven CUDA stream; synchronize every
@@ -357,8 +395,12 @@ class PackedStreamOverlapTelemetry:
         with self._lock:
             self._pending.clear()
             self._blocks.clear()
+            self._copies.clear()
+            self._copy_seconds = 0.0
             self._cuda_anchors.clear()
             self._cuda_anchor_origins.clear()
+
+    reset_telemetry = reset
 
     def snapshot(self) -> dict[str, Any]:
         def summarize(wait: float, compute: float, exposed: float) -> dict[str, float]:
@@ -376,6 +418,7 @@ class PackedStreamOverlapTelemetry:
                 for key, block in self._blocks.items()
             }
             return {
+                "h2d_cuda_seconds": self._copy_seconds,
                 **summarize(
                     sum((row["t_wait_io_ms"] for row in blocks.values()), 0.0),
                     sum((row["t_block_compute_ms"] for row in blocks.values()), 0.0),
@@ -639,6 +682,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         zero_copy_reads: bool = False,
         cache_eviction: str = "lru",
         scale_fields: Sequence[str] = (),
+        cache_pin_layers: int = 0,
         cache_pinned_fraction: float = 0.0,
         cache_scan_resistant: bool = False,
         lossless_pages: bool = False,
@@ -697,6 +741,9 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             cache_capacity_bytes,
             eviction_policy=cache_eviction,
             scale_fields=scale_fields,
+            pin_layers=cache_pin_layers,
+            # Alias insertion order preserves streamed module order across shards.
+            streamed_fields=tuple(tensor_aliases or self._regions) if cache_pin_layers else (),
             pinned_fraction=cache_pinned_fraction,
             scan_resistant=cache_scan_resistant,
             exclusive_vram=cache_exclusive_vram,
@@ -1819,11 +1866,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             with self._staging_lock, torch.cuda.stream(producer):
                 pool = self._pinned_staging_pool()
                 if pool is None:
-                    for idx, src in enumerate(slices):
-                        flat_slot[idx * slice_bytes : (idx + 1) * slice_bytes].copy_(
-                            src.view(-1).view(torch.uint8)
-                        )
-                    ops = len(slices)
+                    with self._h2d_scope(producer):
+                        for idx, src in enumerate(slices):
+                            flat_slot[idx * slice_bytes : (idx + 1) * slice_bytes].copy_(
+                                src.view(-1).view(torch.uint8)
+                            )
+                        ops = len(slices)
                 else:
                     ops = pool.copy_coalesced_into(
                         list(slices),
@@ -1848,7 +1896,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             with self._staging_lock, torch.cuda.stream(producer):
                 pool = self._pinned_staging_pool()
                 if pool is None:
-                    tensor.copy_(source)
+                    with self._h2d_scope(producer):
+                        tensor.copy_(source)
                 else:
                     pool.copy_into([source], [tensor], stream=producer)
             if producer != consumer:
@@ -2054,7 +2103,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     yield start, restored
                 else:
                     for offset, row in enumerate(restored):
-                        yield start + offset, row if count == 1 else row.clone()
+                        yield start + offset, row if count == 1 or self._cache.defer_row_copy else row.clone()
                 return
         budget = _MAX_RANGE_BYTES
         if priority == "low":
@@ -2101,7 +2150,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     if not self._cache.share_runs:
                         for offset, row in enumerate(rows):
                             if selected is None or start + offset in selected:
-                                yield start + offset, row if count == 1 else row.clone()
+                                yield start + offset, row if count == 1 or self._cache.defer_row_copy else row.clone()
                         del row
                     else:
                         yield start, rows
@@ -2567,7 +2616,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     for start, rows in self._read_expert_rows(key, missing, row_bytes, priority="low"):
                         if not self._cache.share_runs:
                             cache_key = packed_stream_cache_key(key, (start,), access="slice")
-                            self._cache.put(cache_key, (rows,), speculative=True, generation=generation)
+                            self._cache.put_read_row(cache_key, rows, speculative=True, generation=generation)
                             del rows
                             continue
                         keys = tuple(packed_stream_cache_key(key, (i,), access="slice")
@@ -2714,7 +2763,36 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             "churn_rate": float(cache_snap.get("cache_churn_rate", 0.0)),
         }
 
+    def reset_telemetry(self) -> None:
+        """Start a reporting interval at a step boundary without disturbing live I/O."""
+        self._cache.reset_telemetry()
+        if self._prefetch is not None:
+            self._prefetch.reset_telemetry()
+        if self._overlap_telemetry is not None:
+            self._overlap_telemetry.reset_telemetry()
+        # Shard, staging and device counters belong to long-lived resources.
+        self._telemetry_start = self._reader_snapshot()
+
     def snapshot(self) -> dict[str, int | float | str]:
+        snapshot = snapshot_delta(getattr(self, "_telemetry_start", {}), self._reader_snapshot())
+        snapshot.update(self._cache.snapshot())
+        if self._prefetch is not None:
+            snapshot.update(self._prefetch.snapshot())
+        if self._overlap_telemetry is not None:
+            overlap = self._overlap_telemetry.snapshot()
+            snapshot.update(
+                h2d_cuda_seconds=overlap["h2d_cuda_seconds"],
+                overlap_t_wait_io_ms=overlap["t_wait_io_ms"],
+                overlap_t_block_compute_ms=overlap["t_block_compute_ms"],
+                overlap_exposed_io_wait_ms=overlap["exposed_io_wait_ms"],
+                overlap_stall_ratio=overlap["stall_ratio"],
+                overlap_blocks_recorded=len(overlap["blocks"]),
+            )
+        else:
+            snapshot["h2d_cuda_seconds"] = 0.0
+        return snapshot
+
+    def _reader_snapshot(self) -> dict[str, int | float | str]:
         with self._stats_lock:
             snapshot: dict[str, int | float | str] = {
                 "backend": "direct_range" if self._backend == "staged" else self._backend,
@@ -2800,7 +2878,6 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 snapshot["cuda_prefetch_packed_arena_bytes"] = (
                     _CUDA_STAGING_SLOTS * _MAX_RANGE_BYTES if self._prefetch_packed_arena is not None else 0
                 )
-        snapshot.update(self._cache.snapshot())
         if self._report_read_optimizations:
             readers = self._all_shard_readers()
             arenas = {arena for reader in readers if (arena := getattr(reader, "_wave_arena", None)) is not None}
@@ -2810,15 +2887,6 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 zero_copy_read_ops=sum(getattr(reader, "zero_copy_ops", 0) for reader in readers),
                 zero_copy_read_bytes=sum(getattr(reader, "zero_copy_bytes", 0) for reader in readers),
                 zero_copy_fallbacks=sum(getattr(reader, "zero_copy_fallbacks", 0) for reader in readers),
-            )
-        if self._overlap_telemetry is not None:
-            overlap = self._overlap_telemetry.snapshot()
-            snapshot.update(
-                overlap_t_wait_io_ms=overlap["t_wait_io_ms"],
-                overlap_t_block_compute_ms=overlap["t_block_compute_ms"],
-                overlap_exposed_io_wait_ms=overlap["exposed_io_wait_ms"],
-                overlap_stall_ratio=overlap["stall_ratio"],
-                overlap_blocks_recorded=len(overlap["blocks"]),
             )
         if self._gds is not None:
             gds_snapshot = self._gds.snapshot()
@@ -2833,8 +2901,6 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         if self._replica_dispatcher is not None:
             snapshot.update(self._replica_dispatcher.snapshot())
             snapshot["replica_shards"] = len(self._shard_candidates)
-        if self._prefetch is not None:
-            snapshot.update(self._prefetch.snapshot())
         with self._warm_lock:
             if self._warm_submitted:
                 snapshot.update(
@@ -3267,6 +3333,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 if self._cuda_batch_copy is not None:
                     pool_kwargs["batch_copy"] = self._cuda_batch_copy
                 self._staging_pool = PinnedHostStagingPool(budget, **pool_kwargs)
+                if self._overlap_telemetry is not None:
+                    self._staging_pool.h2d_scope = self._overlap_telemetry.h2d_scope
             except (RuntimeError, MemoryError, OSError):
                 self._staging_unavailable = True
             else:
@@ -3274,6 +3342,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     self._pinned_in_flight = self._staging_pool.pinned_bytes
                     self._pinned_peak = self._pinned_in_flight
         return self._staging_pool
+
+    def _h2d_scope(self, stream):
+        telemetry = self._overlap_telemetry
+        return telemetry.h2d_scope(stream) if telemetry is not None else nullcontext()
 
     def _copy_staged_to_device(self, host_tensors, target, dtype, stream):
         with self._staging_lock:
@@ -3283,7 +3355,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if pool is not None:
                 copies = pool.copy_to_device(list(host_tensors), device=target, stream=stream)
                 return copies if dtype is None else [tensor.to(dtype=dtype) for tensor in copies]
-        return [tensor.to(device=target, dtype=dtype) for tensor in host_tensors]
+        with self._h2d_scope(stream):
+            return [tensor.to(device=target, dtype=dtype) for tensor in host_tensors]
 
     def _cuda_staging_arena(self, target, stream):
         from .fixed_cuda_arena import FixedCudaArena
@@ -3358,10 +3431,11 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     stacked if dtype is None else stacked.to(dtype=dtype),
                     max(int(ops), 1),
                 )
-        copies = [
-            tensor.to(device=target, dtype=dtype, non_blocking=bool(tensor.is_pinned()))
-            for tensor in slices
-        ]
+        with self._h2d_scope(stream):
+            copies = [
+                tensor.to(device=target, dtype=dtype, non_blocking=bool(tensor.is_pinned()))
+                for tensor in slices
+            ]
         return torch.stack(copies, dim=0), len(slices)
 
     @contextmanager
@@ -3381,24 +3455,29 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             offsets.append(total_bytes)
             total_bytes += int(source.numel()) * int(source.element_size())
         if not same_dtype or total_bytes > _MAX_RANGE_BYTES:
-            yield self._copy_through_cuda_arena(tensors, target, dtype, stream)
+            with self._staging_lock:
+                copies = self._copy_through_cuda_arena(tensors, target, dtype, stream)
+            yield copies
             return
-        arena = self._cuda_staging_arena(target, stream)
         stream_ctx = (
             torch.cuda.stream(stream)
             if stream is not None and torch.device(target).type == "cuda"
             else nullcontext()
         )
-        with stream_ctx, arena.lease(stream) as storage:
-            slot = storage[:total_bytes]
-            if self._staging_pool is not None:
-                self._staging_pool.copy_coalesced_into(
-                    tensors, slot, offsets, stream=stream, total_bytes=total_bytes
-                )
-            else:
-                for source, offset in zip(tensors, offsets, strict=True):
-                    nbytes = int(source.numel()) * int(source.element_size())
-                    slot[offset : offset + nbytes].copy_(source.view(-1).view(torch.uint8))
+        with stream_ctx, ExitStack() as leases:
+            with self._staging_lock:
+                arena = self._cuda_staging_arena(target, stream)
+                storage = leases.enter_context(arena.lease(stream))
+                slot = storage[:total_bytes]
+                if self._staging_pool is not None:
+                    self._staging_pool.copy_coalesced_into(
+                        tensors, slot, offsets, stream=stream, total_bytes=total_bytes
+                    )
+                else:
+                    with self._h2d_scope(stream):
+                        for source, offset in zip(tensors, offsets, strict=True):
+                            nbytes = int(source.numel()) * int(source.element_size())
+                            slot[offset : offset + nbytes].copy_(source.view(-1).view(torch.uint8))
             views = [
                 slot[offset : offset + int(source.numel()) * int(source.element_size())]
                 .view(source.dtype)
@@ -3427,7 +3506,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                         if self._staging_pool is not None:
                             self._staging_pool.copy_into([chunk], [slot], stream=stream)
                         else:
-                            slot.copy_(chunk)
+                            with self._h2d_scope(stream):
+                                slot.copy_(chunk)
                         result_bytes[start:start + chunk.numel()].copy_(slot)
                 copies.append(result if dtype is None else result.to(dtype=dtype))
         return copies

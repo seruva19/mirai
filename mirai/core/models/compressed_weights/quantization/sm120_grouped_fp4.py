@@ -712,6 +712,10 @@ def _grouped_fp8_fp4(
     layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt=payload.meta.format)
     if len(layout.ends) != int(payload.codes.shape[0]):
         raise ValueError("group count must match packed expert weights")
+    if native == "flashinfer_nvfp4" and torch.is_inference_mode_enabled():
+        return _flashinfer_nvfp4_forward(
+            inputs, payload.codes, payload.scales, payload.global_scales, payload.meta, layout.ends,
+        )
     return _GroupedFP8FP4Reference.apply(
         inputs, payload.codes, payload.scales, payload.global_scales, payload.meta, layout.ends, native,
     )

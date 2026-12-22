@@ -148,13 +148,13 @@ def _decode_e8m0(codes: "torch.Tensor") -> "torch.Tensor":
     return torch.pow(2.0, codes.float() - 127.0)
 
 
-def validate_microscaling_payload(
+def validate_microscaling_layout(
     packed: "torch.Tensor",
     scales: "torch.Tensor",
     global_scale: "torch.Tensor",
     meta: MicroscalingMeta,
 ) -> None:
-    """Validate one tensor or a leading batch of tensors at an artifact boundary."""
+    """Validate storage metadata without accessing payload values."""
     _require_torch()
     fmt = normalize_microscaling_format(meta.format)
     canonical_block_size = 16 if fmt == "nvfp4" else 32
@@ -176,6 +176,17 @@ def validate_microscaling_payload(
         raise ValueError("microscaling global-scale shape does not match payload.")
     if packed.dtype != torch.uint8 or scales.dtype != torch.uint8:
         raise ValueError("microscaling payload and block scales must use uint8 storage.")
+
+
+def validate_microscaling_payload(
+    packed: "torch.Tensor",
+    scales: "torch.Tensor",
+    global_scale: "torch.Tensor",
+    meta: MicroscalingMeta,
+) -> None:
+    """Validate one tensor or a leading batch of tensors at an artifact boundary."""
+    validate_microscaling_layout(packed, scales, global_scale, meta)
+    fmt = normalize_microscaling_format(meta.format)
     if fmt in {"mxfp8_e4m3", "mxfp4"}:
         if bool((scales == 0xFF).any().item()):
             raise ValueError("UE8M0 scale code 255 is NaN and cannot decode weights.")

@@ -50,14 +50,38 @@ def _safetensors_dtype_nbytes(dtype: str) -> int:
 class LazyPackedTensorMapping(Mapping[str, Any]):
     """Disk-backed safetensors mapping; each access opens only its owning shard."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, backend: str = "mmap", drop_page_cache: bool = True) -> None:
+        normalized_backend = str(backend or "mmap").strip().lower()
+        if normalized_backend not in {"mmap", "pread"}:
+            raise ValueError(
+                f"Unsupported safetensors load backend {backend!r}; expected 'mmap' or 'pread'."
+            )
+        self._backend = normalized_backend
+        self._drop_page_cache = bool(drop_page_cache)
+        self._root = path.parent
+        self._shard_locations: dict[str, str] = {}
+        if normalized_backend == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            self._safe_open = None
+            if path.name.endswith(".index.json"):
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                raw_map = payload.get("weight_map", {})
+                if not isinstance(raw_map, dict) or not raw_map:
+                    raise ValueError("Packed compressed_weights index has no weight_map.")
+                self._weight_map = {str(key): str(value) for key, value in raw_map.items()}
+                from .packed_stream_layout import load_local_shard_locations
+
+                self._shard_locations = load_local_shard_locations(path, payload)
+            else:
+                with PreadSafetensorsReader(path, drop_page_cache=self._drop_page_cache) as reader:
+                    self._weight_map = {str(key): path.name for key in reader.keys()}
+            return
         try:
             from safetensors import safe_open
         except ModuleNotFoundError as exc:  # pragma: no cover
             raise RuntimeError("safetensors is required to load packed states.") from exc
         self._safe_open = safe_open
-        self._root = path.parent
-        self._shard_locations: dict[str, str] = {}
         if path.name.endswith(".index.json"):
             payload = json.loads(path.read_text(encoding="utf-8"))
             raw_map = payload.get("weight_map", {})
@@ -78,11 +102,25 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
 
     def __getitem__(self, key: str) -> Any:
         shard_name = self._weight_map[str(key)]
+        if getattr(self, "_backend", "mmap") == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            with PreadSafetensorsReader(
+                self._shard_path(shard_name), drop_page_cache=getattr(self, "_drop_page_cache", True)
+            ) as reader:
+                return reader.get_tensor(str(key))
         with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_tensor(str(key))
 
     def get_slice(self, key: str, index: int) -> Any:
         shard_name = self._weight_map[str(key)]
+        if getattr(self, "_backend", "mmap") == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            with PreadSafetensorsReader(
+                self._shard_path(shard_name), drop_page_cache=getattr(self, "_drop_page_cache", True)
+            ) as reader:
+                return reader.get_slice(str(key), index)
         with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_slice(str(key))[int(index)]
 
@@ -90,6 +128,13 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
         """Read a contiguous leading-axis range without loading the tensor."""
 
         shard_name = self._weight_map[str(key)]
+        if getattr(self, "_backend", "mmap") == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            with PreadSafetensorsReader(
+                self._shard_path(shard_name), drop_page_cache=getattr(self, "_drop_page_cache", True)
+            ) as reader:
+                return reader.get_range(str(key), start, end)
         with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             return handle.get_slice(str(key))[int(start) : int(end)]
 
@@ -97,7 +142,15 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
         """Return safetensors metadata without materializing payload bytes."""
 
         shard_name = self._weight_map[str(key)]
-        with self._safe_open(str(self._root / shard_name), framework="pt", device="cpu") as handle:
+        if getattr(self, "_backend", "mmap") == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            with PreadSafetensorsReader(
+                self._shard_path(shard_name), drop_page_cache=getattr(self, "_drop_page_cache", True)
+            ) as reader:
+                meta = reader.metadata(str(key))
+                return meta.shape, meta.dtype_name
+        with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             handle_slice = handle.get_slice(str(key))
             return (
                 tuple(int(value) for value in handle_slice.get_shape()),
@@ -106,7 +159,14 @@ class LazyPackedTensorMapping(Mapping[str, Any]):
 
     def tensor_nbytes(self, key: str) -> int:
         shard_name = self._weight_map[str(key)]
-        with self._safe_open(str(self._root / shard_name), framework="pt", device="cpu") as handle:
+        if getattr(self, "_backend", "mmap") == "pread":
+            from .safetensors_pread import PreadSafetensorsReader
+
+            with PreadSafetensorsReader(
+                self._shard_path(shard_name), drop_page_cache=getattr(self, "_drop_page_cache", True)
+            ) as reader:
+                return reader.metadata(str(key)).nbytes
+        with self._safe_open(str(self._shard_path(shard_name)), framework="pt", device="cpu") as handle:
             handle_slice = handle.get_slice(str(key))
             shape = handle_slice.get_shape()
             dtype = handle_slice.get_dtype()
@@ -188,9 +248,14 @@ class PackedStateResidencyPolicy:
     gds_batch_depth: int = 0
     gds_vram_lookahead_slots: int = 0
     gds_allow_compat: bool = False
+    safetensors_load_backend: str = "mmap"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", normalize_packed_state_preload(self.mode))
+        load_backend = str(self.safetensors_load_backend or "mmap").strip().lower()
+        if load_backend not in {"mmap", "pread"}:
+            raise ValueError("safetensors_load_backend must be 'mmap' or 'pread'.")
+        object.__setattr__(self, "safetensors_load_backend", load_backend)
         backend = normalize_packed_stream_backend(self.stream_backend)
         validate_gds_options(backend, self.gds_batch_depth, self.gds_vram_lookahead_slots, self.gds_allow_compat)
         cache_gib = float(self.stream_cache_gib)
@@ -222,7 +287,7 @@ class PackedStateResidencyPolicy:
                 gds_allow_compat=self.gds_allow_compat,
             )
         else:
-            source = LazyPackedTensorMapping(path)
+            source = LazyPackedTensorMapping(path, backend=self.safetensors_load_backend)
         return self.materialize(source)
 
     def materialize(self, base: Mapping[str, Any]) -> tuple[Mapping[str, Any], dict[str, Any]]:

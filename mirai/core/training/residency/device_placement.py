@@ -80,18 +80,18 @@ class InferenceWeightResidency:
     mode: str
     offload_dir: str
     stream_disk_direct_shards: bool = False
+    keep_blocks_resident: bool = False
 
     @property
     def enabled(self) -> bool:
-        return self.strategy not in _RESIDENT_STRATEGIES and self.blocks_to_swap > 0
+        return self.strategy not in _RESIDENT_STRATEGIES and (self.blocks_to_swap > 0 or self.keep_blocks_resident)
 
 
 def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
     """Resolve and cross-validate the inference-entrypoint residency request.
 
-    ``inference.blocks_to_swap`` is the sole opt-in: at ``0`` nothing here
-    applies and the caller keeps whatever the trainer runtime resolved, so an
-    existing config is untouched. Above ``0``,
+    Zero preserves the training policy unless disk streaming explicitly
+    requests resident blocks. Above zero,
     ``memory.weight_residency_strategy`` must name a transport, because a
     swap count with no transport would otherwise be a silently ignored key.
     """
@@ -101,6 +101,13 @@ def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
     if blocks_to_swap < 0:
         raise ValueError("inference.blocks_to_swap must be >= 0.")
     if blocks_to_swap == 0:
+        if getattr(config.memory, "stream_disk_keep_blocks_resident", False):
+            if str(config.memory.weight_residency_strategy).strip().lower() != "stream_disk":
+                raise ValueError("stream_disk_keep_blocks_resident requires stream_disk.")
+            return InferenceWeightResidency(
+                strategy="stream_disk", blocks_to_swap=0, mode="sync", offload_dir="",
+                keep_blocks_resident=True,
+            )
         return InferenceWeightResidency(
             strategy="disabled", blocks_to_swap=0, mode="sync", offload_dir=""
         )
@@ -134,6 +141,7 @@ def resolve_inference_weight_residency(config: Any) -> InferenceWeightResidency:
         mode=str(getattr(config.inference, "block_swap_mode", "sync")).strip().lower(),
         offload_dir="" if direct_shards else str(getattr(config.logging, "output_dir", "")) + "/weight_stream",
         stream_disk_direct_shards=direct_shards,
+        keep_blocks_resident=bool(getattr(config.memory, "stream_disk_keep_blocks_resident", False)),
     )
 
 
@@ -176,6 +184,12 @@ def configure_inference_weight_residency(pipeline: Any, *, config: Any) -> str |
         execution_mode=WeightResidencyExecutionMode.INFERENCE,
     )
     setter = pipeline.set_weight_residency_strategy
+    if request.keep_blocks_resident:
+        options["keep_blocks_resident"] = True
+        try:
+            signature(setter).bind(**options)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("The pipeline does not support stream_disk_keep_blocks_resident.") from exc
     if bool(getattr(config.memory, "block_swap_adaptive_budget", False)):
         options["block_swap_adaptive_budget"] = True
         target_free_gib = float(

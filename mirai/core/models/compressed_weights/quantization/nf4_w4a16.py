@@ -60,8 +60,8 @@ def _grouped_nf4(
     n = tl.program_id(2) * BN + tl.arange(0, BN)
     live = (m >= 0) & (m < end) & (m < M)
     elements: tl.constexpr = HEIGHT * WIDTH
-    blocks: tl.constexpr = tl.cdiv(elements, BLOCK)
-    nested_blocks: tl.constexpr = tl.cdiv(blocks, NESTED_BLOCK)
+    blocks: tl.constexpr = (elements + BLOCK - 1) // BLOCK
+    nested_blocks: tl.constexpr = (blocks + NESTED_BLOCK - 1) // NESTED_BLOCK
     acc = tl.full((BM, BN), 0, tl.float32)
     for tile in range(tl.cdiv(K, BK)):
         k = tile * BK + tl.arange(0, BK)

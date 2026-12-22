@@ -2636,15 +2636,19 @@ def test_magi2_int8_checkpoint_saves_only_expert_activations(monkeypatch, block_
     with capture_packed_traffic(max_rows=32, saves=saves):
         actual = run(compressed)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert len(observed) == 2
+    assert len(observed) == 3
     dtype, original_bytes, packed = observed[0]
+    assert original_bytes == rows.numel() * rows.element_size()
     assert [(s.operation, s.role, s.logical_bytes) for s in saves] == [
-        ("segmented_mlp", "activation", original_bytes), ("segmented_mlp", "routing", observed[1][1]),
+        ("segmented_mlp", "activation", original_bytes),
+        ("segmented_mlp", "routing", observed[1][1]),
+        ("segmented_mlp", "routing", observed[2][1]),
     ]
     assert dtype == rows.dtype
     assert packed.codes.dtype == torch.int8
     assert packed.codes.numel() + 4 * packed.scales.numel() < original_bytes
     assert not observed[1][2].is_floating_point()
+    assert not observed[2][2].is_floating_point()
     expected_dx = torch.autograd.grad(expected.square().sum(), rows, retain_graph=True)[0]
     actual_dx = torch.autograd.grad(actual.square().sum(), rows)[0]
     assert (actual_dx - expected_dx).norm() < 0.02 * expected_dx.norm()

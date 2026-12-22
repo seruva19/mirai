@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from collections.abc import Callable
 import re
 from pathlib import Path
 from typing import Any
@@ -350,6 +352,9 @@ def load_magi2_nf4_packed_state(
     expected_mixture_basis: tuple[int, int, str] | None = None,
     retain_mapped_buffers: bool = False,
     range_read_backend: str | None = None,
+    resident_layer_count: int = 0,
+    packed_vram_budget_gib: float = 0.0,
+    validate_resident_prefix: Callable[[int, int], None] | None = None,
     stream_cache_bytes: int = 0,
     stream_staging_bytes: int | None = None,
     stream_prefetch_depth: int = 0,
@@ -358,6 +363,7 @@ def load_magi2_nf4_packed_state(
     stream_zero_copy_reads: bool = False,
     stream_cache_eviction: str = "lru",
     expert_read_gap_bytes: int = 0,
+    stream_cache_pin_layers: int = 0,
     stream_cache_pinned_fraction: float = 0.0,
     stream_lossless_pages: bool = False,
     stream_adaptive_backward: bool = False,
@@ -375,7 +381,7 @@ def load_magi2_nf4_packed_state(
     expected_learned_rotation_fingerprints: dict[str, str] | None = None,
     fused_iq1: bool = False,
 ) -> dict[str, Magi2Nf4ExpertStore]:
-    """Restore NF4 stores directly and reject topology or schema mismatches."""
+    """Restore expert stores in model order, optionally streaming after a resident prefix."""
 
     if stream_lossless_pages and range_read_backend != "staged":
         raise Magi2PackedExpertStateError("Lossless pages require a staged range reader.")
@@ -490,7 +496,47 @@ def load_magi2_nf4_packed_state(
             raise Magi2PackedExpertStateError("Mixed MAGI-2 artifact has inconsistent rotation metadata.")
     stores = {}
     tensor_aliases = {}
-    for module_name, layer in layers.items():
+    if type(resident_layer_count) is not int or not 0 <= resident_layer_count <= len(layers):
+        raise Magi2PackedExpertStateError("Invalid resident expert layer count.")
+    if type(packed_vram_budget_gib) not in (int, float) or not 0 <= packed_vram_budget_gib < math.inf:
+        raise Magi2PackedExpertStateError("packed_vram_budget_gib must be finite and nonnegative.")
+    if resident_layer_count and packed_vram_budget_gib:
+        raise Magi2PackedExpertStateError("resident_layer_count and packed_vram_budget_gib are mutually exclusive.")
+
+    def layer_shard(name: str) -> Path:
+        shard = str(layer_specs[name].get("shard", ""))
+        if not shard or Path(shard).name != shard:
+            raise Magi2PackedExpertStateError(f"Packed MAGI-2 layer '{name}' has an invalid shard path.")
+        path = source / shard
+        if not path.is_file():
+            raise Magi2PackedExpertStateError(f"Packed MAGI-2 layer '{name}' is missing shard '{shard}'.")
+        return path
+
+    if packed_vram_budget_gib:
+        numerator, denominator = packed_vram_budget_gib.as_integer_ratio()
+        remaining = (numerator << 30) // denominator
+        for name in layers:
+            shard = layer_shard(name)
+            # Each layer owns one contiguous safetensors data region. Header
+            # length includes alignment padding, which consumes no VRAM.
+            with shard.open("rb") as stream:
+                header_size = int.from_bytes(stream.read(8), "little")
+            size = shard.stat().st_size - 8 - header_size
+            if size < 0:
+                raise Magi2PackedExpertStateError(f"Invalid safetensors header for '{name}'.")
+            if size > remaining:
+                break
+            remaining -= size
+            resident_layer_count += 1
+    if validate_resident_prefix is not None:
+        validate_resident_prefix(resident_layer_count, len(layers))
+    streamed_layers = set()
+    for index, (module_name, layer) in enumerate(layers.items()):
+        streamed = range_read_backend is not None and index >= resident_layer_count
+        metadata_only = (
+            streamed and not (mixed or shared_basis or mixture_basis)
+            and quant_format in {"nf4", "nvfp4", "mxfp4"}
+        )
         spec = layer_specs[module_name]
         if "head_layout" in spec and spec["head_layout"] != _head_layout(layer):
             raise Magi2PackedExpertStateError(f"Packed MAGI-2 layer '{module_name}' has incompatible head topology.")
@@ -521,16 +567,8 @@ def load_magi2_nf4_packed_state(
         fused = spec.get("fused_gate_up", False)
         if not isinstance(fused, bool) or (version != MAGI2_PACKED_EXPERT_SCHEMA_VERSION and fused):
             raise Magi2PackedExpertStateError("Packed MAGI-2 layer has an invalid gate/up layout.")
-        shard_name = str(spec.get("shard", ""))
-        if not shard_name or Path(shard_name).name != shard_name:
-            raise Magi2PackedExpertStateError(
-                f"Packed MAGI-2 layer '{module_name}' has an invalid shard path."
-            )
-        shard_path = source / shard_name
-        if not shard_path.is_file():
-            raise Magi2PackedExpertStateError(
-                f"Packed MAGI-2 layer '{module_name}' is missing shard '{shard_name}'."
-            )
+        shard_path = layer_shard(module_name)
+        shard_name = shard_path.name
         if alignment:
             read_safetensors_storage_alignment(shard_path, required_alignment=alignment)
         with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
@@ -558,14 +596,15 @@ def load_magi2_nf4_packed_state(
                     f"Packed MAGI-2 layer '{module_name}' shard inventory is invalid."
                 )
             restored_buffers: dict[str, torch.Tensor] = {}
-            for buffer_name in sorted(expected_buffers):
+            payload_names = () if metadata_only else sorted(expected_buffers)
+            for buffer_name in payload_names:
                 try:
                     value = handle.get_tensor(buffer_name)
                 except KeyError as exc:
                     raise Magi2PackedExpertStateError(
                         f"Packed MAGI-2 layer '{module_name}' is missing '{buffer_name}'."
                     ) from exc
-                restored_buffers[buffer_name] = value if retain_mapped_buffers or range_read_backend is not None else value.clone().contiguous()
+                restored_buffers[buffer_name] = value if retain_mapped_buffers or streamed else value.clone().contiguous()
             if mixed:
                 try:
                     packed = Magi2MixedExpertStore.from_packed_state(
@@ -577,7 +616,11 @@ def load_magi2_nf4_packed_state(
                 store = packed
             else:
                 try:
-                    if mixture_basis:
+                    if metadata_only:
+                        if isinstance(store, Magi2PackedExpertStore):
+                            store.expected_shapes = shapes
+                        store.restore_packed_metadata_only(descriptor=spec, handle=handle)
+                    elif mixture_basis:
                         rank, count = expected_mixture_basis[:2] if expected_mixture_basis is not None else (None, None)
                         store.restore_mixture_state(spec, restored_buffers, expected_rank=rank, expected_count=count)
                     elif shared_basis:
@@ -588,10 +631,11 @@ def load_magi2_nf4_packed_state(
                         store.restore_packed_state(descriptor=spec, buffers=restored_buffers)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise Magi2PackedExpertStateError(f"Invalid packed MAGI-2 layer '{module_name}': {exc}") from exc
-        if range_read_backend is not None:
+        if streamed:
+            streamed_layers.add(module_name)
             tensor_aliases.update({f"{module_name}:{key}": (shard_name, key) for key in expected_buffers})
         stores[module_name] = store
-    if range_read_backend is not None:
+    if streamed_layers:
         from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
 
         reader = StreamingPackedTensorMapping(
@@ -608,6 +652,7 @@ def load_magi2_nf4_packed_state(
                                   "_affine_peak", "_positions"))
             ) if stream_cache_eviction == "hot_scales" else (),
             expert_read_gap_bytes=expert_read_gap_bytes,
+            cache_pin_layers=stream_cache_pin_layers,
             cache_pinned_fraction=stream_cache_pinned_fraction,
             lossless_pages=stream_lossless_pages,
             adaptive_backward=stream_adaptive_backward,
@@ -624,6 +669,8 @@ def load_magi2_nf4_packed_state(
                            if len(manifest_bytes) <= _CHECKPOINT_PROFILE_MANIFEST_LIMIT else None)
         try:
             for module_name, store in stores.items():
+                if module_name not in streamed_layers:
+                    continue
                 store.bind_packed_range_reader(PackedExpertRangeView(
                     reader, f"{module_name}:", manifest_sha256=manifest_sha256,
                     manifest_size=len(manifest_bytes),

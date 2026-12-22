@@ -383,3 +383,217 @@ def _finite_nonnegative(value: object) -> bool:
     except (TypeError, ValueError):
         return False
     return number >= 0 and number != float("inf") and number == number
+
+
+ROUTED_GEMM_PROMOTION_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class RoutedGemmBankSummary:
+    bank_id: str
+    median_speedup: float
+    geomean_speedup: float
+    ci_low: float
+    samples: int
+
+    def __post_init__(self) -> None:
+        if not str(self.bank_id).strip():
+            raise ValueError("bank summary bank_id must be non-empty")
+        for field_name in ("median_speedup", "geomean_speedup", "ci_low"):
+            if not _finite_nonnegative(getattr(self, field_name)):
+                raise ValueError(f"bank summary {field_name} must be finite and non-negative")
+        if type(self.samples) is not int or self.samples < 2:
+            raise ValueError("bank summary samples must be an integer >= 2")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bank_id": self.bank_id,
+            "median_speedup": self.median_speedup,
+            "geomean_speedup": self.geomean_speedup,
+            "ci_low": self.ci_low,
+            "samples": self.samples,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> "RoutedGemmBankSummary":
+        _exact(
+            value,
+            {"bank_id", "median_speedup", "geomean_speedup", "ci_low", "samples"},
+            "bank summary",
+        )
+        return cls(
+            bank_id=_text(value["bank_id"], "bank_id"),
+            median_speedup=_number(value["median_speedup"], "median_speedup"),
+            geomean_speedup=_number(value["geomean_speedup"], "geomean_speedup"),
+            ci_low=_number(value["ci_low"], "ci_low"),
+            samples=_integer(value["samples"], "samples"),
+        )
+
+
+@dataclass(frozen=True)
+class RoutedGemmTwoBankPromotionEntry:
+    shape_key: RoutedGemmShapeKey
+    baseline: RoutedGemmKernelConfig
+    candidate: RoutedGemmKernelConfig
+    winner: RoutedGemmKernelConfig
+    promoted: bool
+    reason: str
+    min_ci_low: float
+    bank_a: RoutedGemmBankSummary
+    bank_b: RoutedGemmBankSummary
+    created_at: str
+
+    def __post_init__(self) -> None:
+        if type(self.promoted) is not bool:
+            raise ValueError("promotion entry promoted must be a boolean")
+        if not str(self.reason).strip():
+            raise ValueError("promotion entry reason must be non-empty")
+        if not _finite_nonnegative(self.min_ci_low) or self.min_ci_low < 1.0:
+            raise ValueError("promotion entry min_ci_low must be finite and >= 1.0")
+        expected_winner = self.candidate if self.promoted else self.baseline
+        if self.winner != expected_winner:
+            raise ValueError("promotion entry winner disagrees with promoted flag")
+        if self.promoted:
+            if self.bank_a.bank_id == self.bank_b.bank_id:
+                raise ValueError("promoted entry requires distinct bank_id values")
+            if not (self.bank_a.ci_low > self.min_ci_low and self.bank_b.ci_low > self.min_ci_low):
+                raise ValueError(
+                    "promoted entry requires both bank_a.ci_low and bank_b.ci_low > min_ci_low"
+                )
+        try:
+            parsed = datetime.fromisoformat(str(self.created_at).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("promotion entry created_at must be an ISO-8601 timestamp") from exc
+        if parsed.tzinfo is None:
+            raise ValueError("promotion entry created_at must include a timezone")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "shape_key": self.shape_key.to_dict(),
+            "baseline": self.baseline.to_dict(),
+            "candidate": self.candidate.to_dict(),
+            "winner": self.winner.to_dict(),
+            "promoted": self.promoted,
+            "reason": self.reason,
+            "min_ci_low": self.min_ci_low,
+            "bank_a": self.bank_a.to_dict(),
+            "bank_b": self.bank_b.to_dict(),
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> "RoutedGemmTwoBankPromotionEntry":
+        _exact(value, set(cls.__dataclass_fields__), "two-bank promotion entry")
+        for key in ("shape_key", "baseline", "candidate", "winner", "bank_a", "bank_b"):
+            if not isinstance(value[key], dict):
+                raise ValueError(f"promotion entry {key} must be a JSON object")
+        promoted_raw = value["promoted"]
+        if type(promoted_raw) is not bool:
+            raise ValueError("promotion entry promoted must be a boolean")
+        return cls(
+            shape_key=RoutedGemmShapeKey.from_dict(value["shape_key"]),  # type: ignore[arg-type]
+            baseline=RoutedGemmKernelConfig.from_dict(value["baseline"]),  # type: ignore[arg-type]
+            candidate=RoutedGemmKernelConfig.from_dict(value["candidate"]),  # type: ignore[arg-type]
+            winner=RoutedGemmKernelConfig.from_dict(value["winner"]),  # type: ignore[arg-type]
+            promoted=promoted_raw,
+            reason=_text(value["reason"], "reason"),
+            min_ci_low=_number(value["min_ci_low"], "min_ci_low"),
+            bank_a=RoutedGemmBankSummary.from_dict(value["bank_a"]),  # type: ignore[arg-type]
+            bank_b=RoutedGemmBankSummary.from_dict(value["bank_b"]),  # type: ignore[arg-type]
+            created_at=_text(value["created_at"], "created_at"),
+        )
+
+
+@dataclass(frozen=True)
+class RoutedGemmTwoBankPromotionArtifact:
+    environment_fingerprint: RoutedGemmEnvironmentFingerprint
+    entries: tuple[RoutedGemmTwoBankPromotionEntry, ...] = ()
+    schema_version: int = ROUTED_GEMM_PROMOTION_SCHEMA_VERSION
+    kernel_contract_version: int = KERNEL_CONTRACT_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema_version != ROUTED_GEMM_PROMOTION_SCHEMA_VERSION:
+            raise ValueError(f"unsupported promotion schema_version {self.schema_version}")
+        if self.kernel_contract_version != KERNEL_CONTRACT_VERSION:
+            raise ValueError(
+                f"incompatible promotion kernel_contract_version {self.kernel_contract_version}"
+            )
+        entries = tuple(self.entries)
+        canonical = [entry.shape_key.canonical() for entry in entries]
+        if len(canonical) != len(set(canonical)):
+            raise ValueError("two-bank promotion artifact contains duplicate shape keys")
+        object.__setattr__(self, "entries", entries)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "kernel_contract_version": self.kernel_contract_version,
+            "environment_fingerprint": self.environment_fingerprint.to_dict(),
+            "entries": {
+                entry.shape_key.canonical(): entry.to_dict()
+                for entry in sorted(self.entries, key=lambda item: item.shape_key.canonical())
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> "RoutedGemmTwoBankPromotionArtifact":
+        _exact(
+            value,
+            {"schema_version", "kernel_contract_version", "environment_fingerprint", "entries"},
+            "two-bank promotion artifact",
+        )
+        environment = value["environment_fingerprint"]
+        entries = value["entries"]
+        if not isinstance(environment, dict) or not isinstance(entries, dict):
+            raise ValueError("environment_fingerprint and entries must be JSON objects")
+        parsed: list[RoutedGemmTwoBankPromotionEntry] = []
+        for canonical, payload in entries.items():
+            if not isinstance(canonical, str) or not isinstance(payload, dict):
+                raise ValueError("promotion entries must map string keys to JSON objects")
+            entry = RoutedGemmTwoBankPromotionEntry.from_dict(payload)
+            if canonical != entry.shape_key.canonical():
+                raise ValueError("promotion entry key does not match its semantic shape key")
+            parsed.append(entry)
+        return cls(
+            schema_version=_integer(value["schema_version"], "schema_version"),
+            kernel_contract_version=_integer(
+                value["kernel_contract_version"], "kernel_contract_version"
+            ),
+            environment_fingerprint=RoutedGemmEnvironmentFingerprint.from_dict(environment),
+            entries=tuple(parsed),
+        )
+
+
+def save_routed_gemm_promotion_artifact(
+    path: str | Path, artifact: RoutedGemmTwoBankPromotionArtifact
+) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    content = json.dumps(artifact.to_dict(), indent=2, sort_keys=True) + "\n"
+    with routed_gemm_cache_lock(target):
+        try:
+            with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def load_routed_gemm_promotion_artifact(
+    path: str | Path,
+    expected_environment: RoutedGemmEnvironmentFingerprint,
+) -> RoutedGemmTwoBankPromotionArtifact:
+    target = Path(path)
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("two-bank promotion artifact root must be a JSON object")
+    artifact = RoutedGemmTwoBankPromotionArtifact.from_dict(raw)
+    if artifact.environment_fingerprint != expected_environment:
+        raise ValueError("two-bank promotion artifact environment fingerprint mismatch")
+    return artifact
