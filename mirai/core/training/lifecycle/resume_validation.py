@@ -39,6 +39,123 @@ def _with_defaults(payload: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_RESIDENCY_TRANSPORT_MEMORY_FIELDS: frozenset[str] = frozenset(
+    {
+        "hardware_policy",
+        "weight_residency_strategy",
+        "stream_disk_keep_blocks_resident",
+        "packed_pinned_host_layers",
+        "packed_host_ring_slots",
+        "packed_vram_resident_layers",
+        "packed_vram_budget_gib",
+        "stream_disk_direct_shards",
+        "frozen_weight_packed_state_path",
+        "expert_weight_access",
+        "expert_dequant_chunk_size",
+        "expert_device_cache_gib",
+        "expert_device_cache_policy",
+        "expert_device_cache_hysteresis_ratio",
+        "expert_device_cache_hysteresis_margin",
+        "expert_device_cache_hot_fraction",
+        "expert_device_cache_cost_profile_path",
+        "expert_cpu_offload_policy",
+        "expert_cpu_roofline_profile_path",
+        "expert_cpu_fp8_library_path",
+        "microbatch_weight_cache",
+        "microbatch_weight_cache_gib",
+        "expert_transfer_profile_path",
+        "device_residency_budget_gib",
+        "unified_paged_vram_pool",
+        "unified_paged_vram_pool_training",
+        "unified_paged_vram_direct_fp4",
+        "unified_paged_vram_pool_gib",
+        "cuda_memory_fraction",
+        "minimum_system_memory_gib",
+        "block_swap_memory_check_interval_seconds",
+        "max_pinned_host_gib",
+        "trainable_parameter_offload",
+        "packed_state_preload",
+        "packed_shard_size_mb",
+        "int8_workspace_mb",
+        "require_disk_streaming_budget",
+        "block_residency_planner",
+        "block_swap_prefetch_depth",
+        "block_residency_priority",
+        "block_swap_transfer_strategy",
+        "block_swap_adaptive_budget",
+        "block_swap_adaptive_target_free_gib",
+        "residency_exclusive_vram_ram",
+        "residency_unified_boundary_budget",
+    }
+)
+
+_RESIDENCY_TRANSPORT_TRAINING_FIELDS: frozenset[str] = frozenset(
+    {
+        "blocks_to_swap",
+        "block_swap_mode",
+        "block_swap_backward",
+        "pinned_memory_budget_fraction",
+        "optimizer_cpu_offload",
+        "gradient_cpu_offload",
+        "activation_cpu_offload",
+        "activation_cpu_offload_min_mib",
+        "activation_cpu_offload_max_gib",
+        "activation_cpu_offload_pin_memory",
+        "activation_cpu_offload_defer_layers",
+        "activation_cpu_offload_prefetch_layers",
+        "activation_cpu_offload_view_replay",
+        "moe_token_chunk_size",
+        "compile",
+        "compile_scope",
+        "compile_mode",
+        "compile_dynamic",
+        "compile_token_buckets",
+    }
+)
+
+_RESIDENCY_TRANSPORT_DATASET_FIELDS: frozenset[str] = frozenset(
+    {
+        "path",
+        "cache_path",
+        "auto_preprocess_cache",
+        "preprocess_raw_media_to_pt",
+        "num_workers",
+        "prefetch_factor",
+        "persistent_workers",
+    }
+)
+
+
+def _is_residency_transport_memory_field(key: str) -> bool:
+    return key in _RESIDENCY_TRANSPORT_MEMORY_FIELDS or key.startswith("packed_stream_")
+
+
+def _extract_residency_transport_knobs(config: Any) -> dict[str, dict[str, Any]]:
+    payload = _config_dict(config)
+    training_payload = _with_defaults(
+        payload.get("training", {}), asdict(TrainingSection())
+    )
+    memory_payload = _with_defaults(payload.get("memory", {}), asdict(MemoryConfig()))
+    dataset_payload = _with_defaults(payload.get("dataset", {}), asdict(DatasetConfig()))
+    return {
+        "training": {
+            key: value
+            for key, value in training_payload.items()
+            if key in _RESIDENCY_TRANSPORT_TRAINING_FIELDS
+        },
+        "memory": {
+            key: value
+            for key, value in memory_payload.items()
+            if _is_residency_transport_memory_field(key)
+        },
+        "dataset": {
+            key: value
+            for key, value in dataset_payload.items()
+            if key in _RESIDENCY_TRANSPORT_DATASET_FIELDS
+        },
+    }
+
+
 def _resume_contract_from_config(config: Any) -> dict[str, Any]:
     payload = _config_dict(config)
     model_payload = payload.get("model", {})
@@ -60,9 +177,23 @@ def _resume_contract_from_config(config: Any) -> dict[str, Any]:
     # Extending a constant-scheduler run does not alter any already-applied
     # update. Other schedulers derive their trajectory from max_steps, so their
     # horizon is checkpoint-bound.
-    training_contract = dict(training_payload)
+    training_contract = {
+        key: value
+        for key, value in training_payload.items()
+        if key not in _RESIDENCY_TRANSPORT_TRAINING_FIELDS
+    }
     if scheduler == "constant":
         training_contract.pop("max_steps", None)
+    memory_contract = {
+        key: value
+        for key, value in memory_payload.items()
+        if not _is_residency_transport_memory_field(key)
+    }
+    dataset_contract = {
+        key: value
+        for key, value in dataset_payload.items()
+        if key not in _RESIDENCY_TRANSPORT_DATASET_FIELDS
+    }
     return {
         "model": {
             "type": model_payload.get("type"),
@@ -79,8 +210,8 @@ def _resume_contract_from_config(config: Any) -> dict[str, Any]:
             if key not in {"init_from"}
         },
         "training": training_contract,
-        "dataset": dataset_payload,
-        "memory": memory_payload,
+        "dataset": dataset_contract,
+        "memory": memory_contract,
     }
 
 
@@ -232,6 +363,20 @@ def validate_resume_checkpoint_compatibility(
                 errors.append(
                     f"resume contract mismatch in section '{section}'."
                 )
+        current_transport = _extract_residency_transport_knobs(config)
+        checkpoint_transport = _extract_residency_transport_knobs(checkpoint_config)
+        changed_transport: list[str] = []
+        for section, fields in current_transport.items():
+            prev_fields = checkpoint_transport.get(section, {})
+            for key in sorted(fields):
+                if prev_fields.get(key) != fields[key]:
+                    changed_transport.append(f"{section}.{key}")
+        if changed_transport:
+            warnings.append(
+                "Resume checkpoint residency/transport settings changed ("
+                + ", ".join(changed_transport)
+                + "); math-affecting training contract matched, so cross-hardware resume remains allowed."
+            )
 
     if optimizer_result is not None:
         observed_identity = payload.get("optimizer_identity")

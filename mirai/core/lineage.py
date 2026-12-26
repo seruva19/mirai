@@ -77,7 +77,7 @@ def snapshot_descriptor_for_path(
             identity = sha256_file(file_path)
         else:
             stat = file_path.stat()
-            identity = f"{int(stat.st_size)}:{int(stat.st_mtime_ns)}"
+            identity = str(int(stat.st_size))
         h.update(identity.encode("ascii"))
         h.update(b"\0")
     return SnapshotDescriptor(

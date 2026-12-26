@@ -117,6 +117,61 @@ class TrainingRuntimePolicyTests(unittest.TestCase):
                 optimizer_result=result,
             )
 
+    def test_resume_allows_cross_hardware_residency_and_transport_changes(self) -> None:
+        checkpoint_config = TrainingConfig()
+        checkpoint_config.memory.weight_residency_strategy = "layer_pingpong"
+        checkpoint_config.memory.packed_vram_resident_layers = 10
+        checkpoint_config.memory.max_pinned_host_gib = 4.0
+        checkpoint_config.memory.minimum_system_memory_gib = 8.0
+        checkpoint_config.memory.packed_stream_cache_gib = 24.0
+        checkpoint_config.memory.frozen_weight_packed_state_path = "/vm_a/packed"
+        checkpoint_config.training.blocks_to_swap = 8
+        checkpoint_config.training.block_swap_mode = "sync"
+        checkpoint_config.dataset.path = "/vm_a/datasets/kpdh"
+
+        current = TrainingConfig()
+        current.memory.weight_residency_strategy = "disabled"
+        current.memory.packed_vram_resident_layers = 36
+        current.memory.max_pinned_host_gib = 16.0
+        current.memory.minimum_system_memory_gib = 4.0
+        current.memory.packed_stream_cache_gib = 0.0
+        current.memory.frozen_weight_packed_state_path = "/vm_b/packed"
+        current.training.blocks_to_swap = 0
+        current.training.block_swap_mode = "async"
+        current.dataset.path = "/vm_b/datasets/kpdh"
+
+        result = validate_resume_checkpoint_compatibility(
+            payload=self._resume_payload(checkpoint_config),
+            config=current,
+            resume_path="checkpoint.pt",
+            dataset_snapshot_id="dataset",
+            cache_snapshot_id="cache",
+            model_snapshot_id="model",
+        )
+        self.assertEqual(result.checkpoint_global_step, 1)
+        self.assertTrue(result.lineage_verified)
+        self.assertTrue(
+            any("residency/transport settings changed" in msg for msg in result.warnings)
+        )
+        joined = "\n".join(result.warnings)
+        self.assertIn("memory.weight_residency_strategy", joined)
+        self.assertIn("memory.packed_vram_resident_layers", joined)
+        self.assertIn("training.blocks_to_swap", joined)
+
+    def test_resume_still_rejects_math_affecting_memory_changes(self) -> None:
+        checkpoint_config = TrainingConfig()
+        current = TrainingConfig()
+        current.memory.frozen_weight_quantization = "nvfp4"
+        with self.assertRaisesRegex(ValueError, "memory"):
+            validate_resume_checkpoint_compatibility(
+                payload=self._resume_payload(checkpoint_config),
+                config=current,
+                resume_path="checkpoint.pt",
+                dataset_snapshot_id="dataset",
+                cache_snapshot_id="cache",
+                model_snapshot_id="model",
+            )
+
     def test_non_finite_loss_is_returned_to_the_configured_skip_policy(self) -> None:
         import torch
 
