@@ -40,10 +40,11 @@ python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://downl
 python -m pip install -e .
 ```
 
+The project installs `accelerate` for device-mapped text encoders.
 Install system `ffmpeg` and put it on your `PATH` for video and audio muxing.
 
 - **Linux** — The install command pulls in `triton` automatically. On Debian
-  or Ubuntu, install `liburing-dev` for the optional `io_uring` disk-streaming
+  or Ubuntu, run `sudo apt install ffmpeg liburing-dev` for the optional `io_uring` disk-streaming
   fast path with `O_DIRECT`.
 - **Windows** — [`pyproject.toml`](pyproject.toml) installs `triton` only on
   Linux. For Triton-accelerated MoE or attention kernels, install a
@@ -59,18 +60,8 @@ Check the reported GPU, VRAM and system RAM. For storage benchmarks, add
 `--path` followed by an existing checkpoint shard or directory. On Linux,
 add `--format json` to see the PCIe topology of GPUs and NVMe controllers.
 
-Match the filename suffix to your hardware. These are profile targets,
-not measured memory requirements.
-
-| Config suffix | GPU VRAM | System RAM |
-|---|---:|---:|
-| `*_24gb_64gb_ram.toml` | 24 GiB | 64 GiB |
-| `*_32gb_96gb_ram.toml` | 32 GiB | 96 GiB |
-| `*_80gb_fast.toml` | 80–96 GiB | 160+ GiB |
-
-Fast profiles keep weights on the GPU or offload only part of the model.
-Choose a [model](#model-support) and follow its checkpoint instructions,
-then pick a profile for [training](#training) or [inference](#inference).
+Choose a model below. Follow its download instructions, then match the profile
+to **both** VRAM and host RAM. Check the measured workload before scaling up.
 
 ## Model support
 
@@ -86,11 +77,26 @@ Video-to-Video `V2V`, Audio-to-Video `A2V`):
 | [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | LoRA (`BF16`/`FP16`/`FP32`) | [Profiles](model_support/agnes_video.md#configurations) · [`configs/agnes_video/`](configs/agnes_video/) |
 | [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | Experimental opt-in QLoRA-W4A8 | [Profiles](model_support/vidu_s3.md#configurations) · [`configs/vidu_s3/`](configs/vidu_s3/) |
 
+## Inference
+
+Run the examples from the repository root in Bash or PowerShell.
+Set `INFER_CONFIG` to a text-to-video profile and update its checkpoint paths.
+
+```bash
+python scripts/infer.py --config "$INFER_CONFIG" --dry-run
+python scripts/infer.py --config "$INFER_CONFIG" --prompt "Waves breaking on a rocky shore" --out outputs/clip.mp4
+```
+
+To load an adapter, set `ADAPTER` to its checkpoint path and append
+`--adapter "$ADAPTER"`. See the [model guides](#model-support) for tasks
+that require image, video or audio inputs.
+
 ## Training
 
 Set `TRAIN_CONFIG` to the path of your training TOML file. Edit its model,
 dataset and output paths using the [configuration reference](CONFIG_REFERENCE.md).
-Run one synthetic step before launching training.
+Training `--dry-run` runs one synthetic step and needs the model and GPU.
+Inference `--dry-run` checks configuration only.
 
 ```bash
 python scripts/train.py --config "$TRAIN_CONFIG" --dry-run
@@ -102,18 +108,6 @@ To resume, set `CHECKPOINT` to the saved checkpoint path and run:
 ```bash
 python scripts/train.py --config "$TRAIN_CONFIG" --resume "$CHECKPOINT"
 ```
-
-## Inference
-
-Set `INFER_CONFIG` to a text-to-video profile and update its checkpoint paths.
-
-```bash
-python scripts/infer.py --config "$INFER_CONFIG" --prompt "Waves breaking on a rocky shore" --out outputs/clip.mp4
-```
-
-To load an adapter, set `ADAPTER` to its checkpoint path and append
-`--adapter "$ADAPTER"`. See the [model guides](#model-support) for tasks
-that require image, video or audio inputs.
 
 ## Features
 
@@ -171,11 +165,11 @@ configuration and compatibility rules are documented in
 - **Loss controls** — Masks, prior preservation, noise offset, and bucket normalization.
 - **Frozen-reference representation preservation** — Cosine objective comparing LoRA predictions against a resident frozen-base forward on identical inputs (experimental). [(paper)](https://arxiv.org/abs/2608.17402)
 - **SAGE CFG alignment** — Training-time MoE write alignment for supported providers (experimental). [(paper)](https://arxiv.org/abs/2609.34525)
-- **Sharded offline teacher and reference cache (offline_teacher_cache)** — Lineage-bound safetensors shard writer/reader foundation with `manifest_sha256`, `eps_sha256`, and `realization_id` integrity checks.
-- **Offline Diffusion-DPO objective (dpo_offline)** — Loss/contract foundation for preference optimization over precomputed `dpo_pi_ref` MSE pairs (fail-closed until trainer and real-model dumper wiring land).
-- **Offline teacher velocity distillation (offline_teacher_distill)** — Loss/contract foundation for `teacher_velocity` distillation (fail-closed until trainer and real-model dumper wiring land).
-- **Offline VideoREPA cosine alignment (videorepa_alignment)** — Auxiliary cosine alignment loss and projector foundation for cached `videorepa` teacher features (fail-closed until trainer and real-model dumper wiring land).
-- **Velocity-Diff Transfer objective (velocity_diff_transfer)** — Carrier artifact, alignment math, and target foundation for velocity-delta transfer (fail-closed until trainer and real-model dumper wiring land).
+- **Sharded offline teacher and reference cache (offline_teacher_cache)** — Lineage-bound safetensors shard writer and reader with `manifest_sha256`, `eps_sha256`, and `realization_id` integrity checks, populated by `scripts/dump_offline_cache.py`.
+- **Offline Diffusion-DPO objective (dpo_offline)** — Preference optimization over precomputed `dpo_pi_ref` MSE pairs using cached reference shards (experimental).
+- **Offline teacher velocity distillation (offline_teacher_distill)** — Velocity distillation against precomputed `teacher_velocity` cache shards (experimental).
+- **Offline VideoREPA cosine alignment (videorepa_alignment)** — Auxiliary cosine alignment loss and trainable projector for cached `videorepa` teacher features (experimental).
+- **Velocity-Diff Transfer objective (velocity_diff_transfer)** — Carrier artifact (`scripts/dump_velocity_diff.py`), alignment math, and target construction for velocity-delta transfer (experimental).
 
 #### Adapters & Optimizers
 
@@ -209,6 +203,7 @@ configuration and compatibility rules are documented in
 - **RhymeFlow Euler reference** — Asynchronous selected-frame Euler sampling for video and joint audio/video providers using full-context approximations (experimental). [(paper)](https://arxiv.org/abs/2606.06309)
 - **CFG scheduling and unconditional reuse** — Active guidance interval and unconditional prediction refresh cadence controls (experimental).
 - **Diffusion timestep caching** — Whole-prediction reuse for compatible native denoisers within a configurable drift bound (experimental).
+- **TeaCache and MagCache** — Experimental prediction reuse from consecutive input changes or magnitude ratios.
 - **Adaptive prediction caching** — Optional accumulated drift thresholds and first-order forecasts for scalar solver times (experimental). [ACID](https://arxiv.org/abs/2607.12358) · [TaylorSeer](https://arxiv.org/abs/2503.06923)
 - **Higher-order diffusion prediction forecasting** — Opt-in quadratic and cubic Lagrange extrapolation (`inference.diffusion_cache_forecast_order=2|3`) on monotonic scalar solver grids (experimental).
 - **Picard step-batching inference policy** — Opt-in K=2 fixed-point Picard solver batching for single-step ODE and rectified-flow samplers with explicit convergence fallbacks (experimental).

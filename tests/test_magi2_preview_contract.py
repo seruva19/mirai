@@ -4657,3 +4657,58 @@ def test_magi2_sage2_rejects_frozen_grad_and_training_entrypoints_and_restores_f
     probs = torch.cat([logits, sink_logits], dim=-1).softmax(dim=-1)[..., :4]
     expected = (probs @ v_bf16[0].transpose(0, 1).float()).transpose(0, 1)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def test_local_audio_codec_and_joint_export(tmp_path, monkeypatch):
+    import wave
+    from mirai.core.models.magi2_preview.audio_ab import export_magi2_audio_wav
+    from mirai.core.models.native_video import DecodedMedia, JointMediaLatents
+    from mirai.vendors.magi2_preview.pipeline import audio_decoder
+
+    pipeline = _bare_pipeline()
+    pipeline.model_config = types.SimpleNamespace(path=str(tmp_path))
+    frames = torch.zeros(2, 3, 4, 4)
+    video = torch.zeros(48, 1, 2, 2)
+    latent = torch.arange(5 * 64).reshape(5, 64).float()
+    joint = JointMediaLatents(video=video, audio=latent)
+    native = pipeline.decode_latents_native
+    monkeypatch.setattr(pipeline, "decode_latents_native", lambda values: frames)
+    assert pipeline.decode_media_native(joint).audio is None
+    with pytest.raises(FileNotFoundError, match="audio_vae"):
+        pipeline.decode_audio_latents(latent)
+    with pytest.raises(ValueError, match="64"):
+        pipeline.decode_audio_latents(latent.T)
+
+    loaded = []
+
+    class Codec:
+        device = "cpu"
+        sample_rate = 44100
+
+        def __init__(self, path):
+            loaded.append(path)
+
+        def decode(self, value):
+            torch.testing.assert_close(value[0], latent.T)
+            return torch.tensor([2., -2., float("nan"), .5]).expand(value.size(0), 2, 4)
+
+    monkeypatch.setattr(audio_decoder, "SAAudioFeatureExtractor", Codec)
+    root = tmp_path / "codec"
+    root.mkdir()
+    pipeline._audio_vae_path = str(root)
+    (root / "model_config.json").touch()
+    with pytest.raises(FileNotFoundError, match="model.safetensors"):
+        pipeline.decode_latents(joint)
+    (root / "model.safetensors").touch()
+    media = native([joint])
+    assert isinstance(media, DecodedMedia) and media.frames is frames and media.sample_rate == 44100
+    torch.testing.assert_close(media.audio, torch.tensor([1., -1., 0., .5]).expand(2, 4))
+    assert pipeline.decode_audio_latents(latent.expand(2, -1, -1))[0].shape == (2, 2, 4)
+    path = tmp_path / "audio.wav"
+    export_magi2_audio_wav(pipeline, latent, path)
+    with wave.open(str(path), "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (44100, 2, 2, 4)
+        assert wav.readframes(1) == bytes.fromhex("ff7fff7f")
+    assert loaded == [str(root)]
+    pipeline.unload_audio_vae()
+    assert pipeline._audio_vae is None

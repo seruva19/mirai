@@ -31,6 +31,12 @@ jobs:
       - name: Ruff static gate
         run: ruff check .
 
+      - name: Architecture and catalog contracts
+        run: |
+          python scripts/agent/architecture.py
+          python scripts/agent/feature.py validate
+          python scripts/agent/config_ref.py check
+
       - name: Publication and config contracts
         run: >-
           python -m pytest

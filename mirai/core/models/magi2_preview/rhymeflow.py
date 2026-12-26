@@ -338,4 +338,8 @@ def sample_magi2_rhymeflow(pipeline, *, request, prepared, noise, context, conte
     finally:
         evaluator.close()
     pipeline._refiner_context_pair = (context.detach().cpu(), context_null.detach().cpu())
+    if pipeline._audio_enabled():
+        from mirai.core.models.native_video import JointMediaLatents
+
+        return JointMediaLatents(video=video[0], audio=_audio[0])
     return video[0]

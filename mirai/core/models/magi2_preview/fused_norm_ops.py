@@ -1386,8 +1386,10 @@ def _sinkhorn_knopp_reversible_backward_ref(
     return dx, dalpha, dbias
 
 
-_MHC_SAVES_DISABLED_FLAG = torch.tensor(0, dtype=torch.uint8)
-_MHC_SAVES_ENABLED_FLAG = torch.tensor(1, dtype=torch.uint8)
+# A lazy import during inference must still create flags that autograd can save.
+with torch.inference_mode(False):
+    _MHC_SAVES_DISABLED_FLAG = torch.tensor(0, dtype=torch.uint8)
+    _MHC_SAVES_ENABLED_FLAG = torch.tensor(1, dtype=torch.uint8)
 
 
 def _mhc_zero_storage_sentinel(

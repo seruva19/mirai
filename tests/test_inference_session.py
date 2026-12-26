@@ -617,6 +617,14 @@ class InferenceSessionEquivalenceTests(unittest.TestCase):
                 cfg_scale=2.0,
             )
             self.assertEqual(stub.encoded, ["positive guided", "blurry, distorted"])
+            for mode in ("teacache", "magcache"):
+                session.cfg.inference.diffusion_cache_mode = mode
+                session.cfg.inference.diffusion_cache_threshold = 10.
+                session.cfg.inference.diffusion_cache_magcache_ratios = (1., 1.) if mode == "magcache" else ()
+                result = session.generate(prompt="test", out_path=tmpdir / f"{mode}.mp4", seed=7,
+                                          frames=5, height=64, width=64, steps=3, cfg_scale=1.)
+                self.assertEqual(result["diffusion_cache"]["hits"], 1)
+                self.assertEqual(result["diffusion_cache"]["misses"], 2)
 
     def test_session_close_releases_active_block_swap_residency(self) -> None:
         from mirai.core.inference.session import InferenceSession

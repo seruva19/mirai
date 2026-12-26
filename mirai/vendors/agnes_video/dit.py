@@ -555,7 +555,11 @@ class TransformerBlock(nn.Module):
         self.gradient_checkpointing = False
 
     def forward(self, x, rope, dispatcher, cu_seqlens):
-        for layer in self.layers:
+        side = getattr(self, "_mirai_ladder_side", None)
+        state = None
+        if side is not None and self._mirai_ladder_side_mode == "standalone":
+            x = x.detach()
+        for index, layer in enumerate(self.layers):
             layer.attention.prepare_backend(device=x.device, needs_backward=torch.is_grad_enabled())
             if torch.is_grad_enabled():
                 # A frozen QKV path may not require gradients even when later
@@ -565,7 +569,9 @@ class TransformerBlock(nn.Module):
                 x = checkpoint(layer, x, rope, dispatcher, cu_seqlens, use_reentrant=False)
             else:
                 x = layer(x, rope, dispatcher, cu_seqlens)
-        return x
+            if side is not None:
+                state = side.tap(index, x, state)
+        return x if side is None else x + side.finalize(state, target_dtype=x.dtype)
 
 
 class AgnesDiT(nn.Module):

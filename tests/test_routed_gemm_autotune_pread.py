@@ -47,7 +47,7 @@ def _env() -> RoutedGemmEnvironmentFingerprint:
         cuda_driver_class="12.8",
         torch_version="2.8.0",
         triton_version="3.4.0",
-        kernel_abi_fingerprint="sha256:wr07",
+        kernel_abi_fingerprint="sha256:autotune_abi_v1",
         compiler_target="sm120",
     )
 

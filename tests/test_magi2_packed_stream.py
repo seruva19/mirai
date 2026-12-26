@@ -19,6 +19,38 @@ from mirai.core.models.magi2_preview import quantized_experts as experts
 from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
 
 
+@pytest.mark.parametrize("policy", ["static_pin", "lru"])
+def test_cached_expert_spans(tmp_path, policy):
+    from safetensors.torch import save_file
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+    values = torch.arange(640 * 8, dtype=torch.int32).reshape(640, 8)
+    path = tmp_path / "experts.safetensors"
+    save_file({"experts": values}, path)
+    with StreamingPackedTensorMapping(
+        path, cache_capacity_bytes=values.nbytes, cache_expert_slices=True,
+        cache_eviction=policy, share_host_runs=True,
+    ) as reader:
+        key = "experts"
+        for start, end in ((0, 384), (384, 640)):
+            reader._host_expert_slice_tensors(key, tuple(range(start, end)))
+        cache = reader._cache
+        before = cache.snapshot()["cache_hits"]
+        slabs = cache._slabs
+        cache._slabs = Mock(wraps=slabs)
+        ids = tuple(range(64, 576))
+        spans = reader._cached_expert_runs(key, ids, sorted_unique=True)
+        assert cache._slabs.get.call_count == len(spans) == 2
+        cache._slabs = slabs
+        assert 10 * len(spans) <= len(ids)
+        assert cache.snapshot()["cache_hits"] - before == len(ids)
+        assert torch.equal(torch.cat(spans), values[64:576])
+        for indices in (ids, ids[:120] + ids[170:], (12, 4, 12)):
+            actual = reader.get_slices_to_device(key, indices, device="cpu")
+            assert torch.equal(actual, values[list(indices)])
+    assert not cache._run_views
+
+
 def test_cache_reset_keeps_rows_after_eviction():
     cache = PackedStreamHostCache(8, share_runs=True)
     keys = [("shard", "field", (n,)) for n in range(3)]
@@ -168,7 +200,7 @@ def _artifact(tmp_path, monkeypatch, fmt, fused, native):
 
 @pytest.mark.parametrize("fmt,fused,native", [
     ("nf4", False, False), ("nf4", True, False), ("nvfp4", False, False),
-    ("nvfp4", False, True), ("mxfp4", False, False),
+    ("nvfp4", False, True), ("nvfp4", True, True), ("mxfp4", False, False),
 ])
 def test_streamed_layout_and_step_counters(tmp_path, monkeypatch, fmt, fused, native):
     path, model = _artifact(tmp_path, monkeypatch, fmt, fused, native)
@@ -713,3 +745,32 @@ def test_resident_store_transfer_order(packed_pipeline, monkeypatch, streaming):
     else:
         pipe.place_resident_modules(device="cuda")
     assert moves == [*list(pipe._expert_stores.values())[:2 if streaming else 7], pipe.transformer]
+
+
+@pytest.mark.parametrize("fmt,fused", [("nf4", False), ("nf4", True), ("nvfp4", True)])
+def test_pingpong_learned_rotation(tmp_path, monkeypatch, fmt, fused):
+    path, layer = _artifact(tmp_path, monkeypatch, fmt, fused, fmt == "nvfp4")
+    model = torch.nn.Module()
+    model.block = torch.nn.Module()
+    model.block.layers = torch.nn.ModuleList([layer])
+    options = dict(blocksize=64, quant_format=fmt, rotation_selection="learned")
+    full = packed.load_magi2_nf4_packed_state(path, model, resident_layer_count=1, **options)["layer"]
+    store = packed.load_magi2_nf4_packed_state(
+        path, model, **options, resident_layer_count=0, pinned_host_layers=0,
+        weight_residency_strategy="layer_pingpong", residency_device="cpu",
+    )["layer"]
+    c = model._mirai_layer_residency
+    try:
+        assert store.has_fused_gate_up == fused
+        assert store.learned_rotation_fingerprint == full.learned_rotation_fingerprint
+        assert store.rotation_mode == "learned"
+        for name, value in full.named_buffers():
+            if name.startswith("learned_rotation_"):
+                assert torch.equal(getattr(store, name), value)
+        with c.forward_layer(0):
+            args = dict(device=torch.device("cpu"), dtype=torch.float32, group_ids=torch.tensor([2, 0, 1]))
+            for key in ("W_gate", "W_up", "W_down"):
+                assert torch.equal(store.materialize_segment(key, 0, 3, **args),
+                                   full.materialize_segment(key, 0, 3, **args))
+    finally:
+        c.close()

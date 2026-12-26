@@ -1,4 +1,4 @@
-"""Versioned safetensors persistence for MAGI-2 NF4 routed experts."""
+"""Versioned safetensors persistence for MAGI-2 packed routed experts."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def save_magi2_nf4_packed_state(
             quant_format != store.quant_format or mixed != isinstance(store, Magi2MixedExpertStore)
             or native_nvfp4_layout != bool(getattr(store, "native_nvfp4_layout", False))
             or nvfp4_scale_rule != getattr(store, "nvfp4_scale_rule", "standard")
-            or (fuse_gate_up and (mixed or quant_format != "nf4"))
+            or (fuse_gate_up and (mixed or quant_format not in {"nf4", "nvfp4"}))
         ):
             raise Magi2PackedExpertStateError("Incompatible gate/up or packed format across expert layers.")
         if mixed and (
@@ -148,7 +148,7 @@ def save_magi2_nf4_packed_state(
         for buffer_name, value in buffers:
             tensors[buffer_name] = value.detach().cpu().contiguous()
         descriptor["buffers"] = sorted(tensors)
-        descriptor["fused_gate_up"] = f"{MAGI2_FUSED_GATE_UP}_nf4" in tensors
+        descriptor["fused_gate_up"] = any(name.startswith(f"{MAGI2_FUSED_GATE_UP}_") for name in tensors)
         shard_name = f"layer_{layer_index:03d}.safetensors"
         save_safetensors_with_storage_alignment(
             save_file, tensors, target / shard_name, metadata=None, alignment_bytes=storage_alignment_bytes,
@@ -353,6 +353,11 @@ def load_magi2_nf4_packed_state(
     retain_mapped_buffers: bool = False,
     range_read_backend: str | None = None,
     resident_layer_count: int = 0,
+    pinned_host_layers: int | None = None,
+    host_ring_slots: int = 2,
+    disk_backend: str = "staged",
+    weight_residency_strategy: str = "disabled",
+    residency_device: torch.device | str | None = None,
     packed_vram_budget_gib: float = 0.0,
     validate_resident_prefix: Callable[[int, int], None] | None = None,
     stream_cache_bytes: int = 0,
@@ -530,10 +535,53 @@ def load_magi2_nf4_packed_state(
             resident_layer_count += 1
     if validate_resident_prefix is not None:
         validate_resident_prefix(resident_layer_count, len(layers))
+    pingpong = weight_residency_strategy == "layer_pingpong"
+    controller = None
+    dynamic_modules = {}
+    if pingpong:
+        from mirai.core.models.compressed_weights.packed.layer_residency import LayerLayout, PackedLayerPingPongResidency
+
+        if ((not mixed and quant_format not in {"nf4", "nvfp4"}) or shared_basis or mixture_basis or range_read_backend is not None
+                or packed_vram_budget_gib or resident_layer_count >= len(layers)):
+            raise Magi2PackedExpertStateError("layer_pingpong requires a packed NF4, NVFP4 or mixed artifact and a dynamic suffix.")
+        residency_device = residency_device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        from mirai.core.models.compressed_weights.packed.packed_stream_layout import load_packed_shard_replicas
+
+        replicas = load_packed_shard_replicas(manifest_path, local_only=True) if pinned_host_layers is not None else {}
+
+        def make_controller(layout):
+            return PackedLayerPingPongResidency(
+                layout, residency_device, resident_layer_count, pinned_host_layers=pinned_host_layers,
+                host_ring_slots=host_ring_slots, variable_layouts=mixed, disk_backend=disk_backend,
+                shard_replicas=replicas,
+            )
+
+        if mixed:
+            from mirai.core.models.compressed_weights.packed.packed_stream_layout import torch_dtype
+
+            def metadata(handle, key):
+                view = handle.get_slice(key)
+                return torch.empty(tuple(view.get_shape()), dtype=torch_dtype(view.get_dtype()), device="meta")
+
+            lazy_buckets = tuple(
+                f"buckets.{key}_{fmt}." for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES
+                for fmt in ("nvfp4", "mxfp4", "bf16", "nf4", "gguf_iq1", "gguf_iq2", "gguf_iq3", "gguf_iq4")
+            )
+
+            # Bucket inventories can differ. Size both rings from headers only.
+            def mixed_layout(name):
+                with safe_open(str(layer_shard(name)), framework="pt", device="cpu") as handle:
+                    return LayerLayout.from_tensors({key: metadata(handle, key) for key in handle.keys()})
+
+            controller = make_controller(max(
+                (mixed_layout(name) for name in list(layers)[resident_layer_count:]), key=lambda layout: layout.total_bytes,
+            ))
     streamed_layers = set()
     for index, (module_name, layer) in enumerate(layers.items()):
         streamed = range_read_backend is not None and index >= resident_layer_count
-        metadata_only = (
+        dynamic = pingpong and index >= resident_layer_count
+        metadata_only = dynamic or (
             streamed and not (mixed or shared_basis or mixture_basis)
             and quant_format in {"nf4", "nvfp4", "mxfp4"}
         )
@@ -565,7 +613,10 @@ def load_magi2_nf4_packed_state(
                 nvfp4_scale_rule=artifact_rule, fused_iq1=fused_iq1,
             )
         fused = spec.get("fused_gate_up", False)
-        if not isinstance(fused, bool) or (version != MAGI2_PACKED_EXPERT_SCHEMA_VERSION and fused):
+        if not isinstance(fused, bool) or (fused and not (
+            version == MAGI2_PACKED_EXPERT_SCHEMA_VERSION
+            or (quant_format == "nvfp4" and version in {_MULTIFORMAT_SCHEMA_VERSION, _NATIVE_NVFP4_SCHEMA_VERSION})
+        )):
             raise Magi2PackedExpertStateError("Packed MAGI-2 layer has an invalid gate/up layout.")
         shard_path = layer_shard(module_name)
         shard_name = shard_path.name
@@ -580,7 +631,9 @@ def load_magi2_nf4_packed_state(
                 )
                 for suffix in (*MAGI2_NF4_GROUP_FIELDS, *MAGI2_NF4_CODE_FIELDS)
             }
-            if isinstance(store, (Magi2PackedExpertStore, Magi2SharedBasisExpertStore)):
+            if fused and isinstance(store, Magi2PackedExpertStore):
+                expected_from_keys = store.expected_buffers(keys=(MAGI2_FUSED_GATE_UP, "W_down"))
+            elif isinstance(store, (Magi2PackedExpertStore, Magi2SharedBasisExpertStore)):
                 expected_from_keys = store.expected_buffers()
             if not (mixed or shared_basis or mixture_basis):
                 try:
@@ -604,11 +657,24 @@ def load_magi2_nf4_packed_state(
                     raise Magi2PackedExpertStateError(
                         f"Packed MAGI-2 layer '{module_name}' is missing '{buffer_name}'."
                     ) from exc
-                restored_buffers[buffer_name] = value if retain_mapped_buffers or streamed else value.clone().contiguous()
+                if pingpong:
+                    restored_buffers[buffer_name] = value.to(residency_device, copy=True)
+                    del value
+                else:
+                    restored_buffers[buffer_name] = value if retain_mapped_buffers or streamed else value.clone().contiguous()
+            disk_layer = dynamic and pinned_host_layers is not None and index >= resident_layer_count + pinned_host_layers
+            if dynamic and not disk_layer:
+                fields = {name: handle.get_tensor(name) for name in expected_buffers}
+            elif disk_layer and mixed:
+                # Read only constants and codecs requiring value validation.
+                fields = {
+                    name: metadata(handle, name) if name.startswith(lazy_buckets) else handle.get_tensor(name)
+                    for name in expected_buffers
+                }
             if mixed:
                 try:
                     packed = Magi2MixedExpertStore.from_packed_state(
-                        descriptor=spec, buffers=restored_buffers, blocksize=blocksize,
+                        descriptor=spec, buffers=fields if dynamic else restored_buffers, blocksize=blocksize,
                         base_format=quant_format, group_shapes=shapes, fused_iq1=fused_iq1,
                     )
                 except (KeyError, TypeError, ValueError) as exc:
@@ -619,7 +685,9 @@ def load_magi2_nf4_packed_state(
                     if metadata_only:
                         if isinstance(store, Magi2PackedExpertStore):
                             store.expected_shapes = shapes
-                        store.restore_packed_metadata_only(descriptor=spec, handle=handle)
+                        metadata_fields = store.restore_packed_metadata_only(descriptor=spec, handle=handle)
+                        if disk_layer:
+                            fields = metadata_fields
                     elif mixture_basis:
                         rank, count = expected_mixture_basis[:2] if expected_mixture_basis is not None else (None, None)
                         store.restore_mixture_state(spec, restored_buffers, expected_rank=rank, expected_count=count)
@@ -631,10 +699,21 @@ def load_magi2_nf4_packed_state(
                         store.restore_packed_state(descriptor=spec, buffers=restored_buffers)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise Magi2PackedExpertStateError(f"Invalid packed MAGI-2 layer '{module_name}': {exc}") from exc
+            if dynamic:
+                if controller is None:
+                    controller = make_controller(LayerLayout.from_tensors(fields))
+                controller.register_layer(index, fields, shard_path=shard_path)
+                del fields
+                store.bind_layer_residency(controller, index)
+                dynamic_modules[layer] = index
         if streamed:
             streamed_layers.add(module_name)
             tensor_aliases.update({f"{module_name}:{key}": (shard_name, key) for key in expected_buffers})
         stores[module_name] = store
+    if controller is not None:
+        from .layer_pingpong import install_layer_schedule
+
+        install_layer_schedule(transformer, controller, dynamic_modules)
     if streamed_layers:
         from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
 

@@ -26,10 +26,13 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 import re
 from math import prod
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence
 
 import torch
 from torch import nn
+
+if TYPE_CHECKING:
+    from mirai.core.models.compressed_weights.packed.layer_residency import PackedLayerPingPongResidency
 
 from mirai.core.models.compressed_weights.packed.fixed_cuda_arena import (
     current_scoped_weight_borrow_scope,
@@ -533,14 +536,24 @@ class Magi2Nf4ExpertStore(nn.Module):
         }
 
     def fused_gate_up_buffers(self) -> dict[str, torch.Tensor]:
-        """Pack two independently scaled NF4 projections as interleaved lanes."""
+        """Pack independently scaled projections as adjacent lanes per group."""
         if not self.is_fully_loaded():
-            raise Magi2QuantizedExpertError("Fused gate/up requires a complete NF4 store.")
+            raise Magi2QuantizedExpertError("Fused gate/up requires a complete packed store.")
         if self.expert_weight_shape("W_gate") != self.expert_weight_shape("W_up"):
             raise Magi2QuantizedExpertError("Fused gate/up requires equal projection shapes.")
         if self.expert_weight_dtype("W_gate") != self.expert_weight_dtype("W_up"):
             raise Magi2QuantizedExpertError("Fused gate/up requires equal projection dtypes.")
 
+        if self.quant_format == "nvfp4":
+            result = {
+                name: value for name, value in self._buffers.items()
+                if name.startswith(("W_down_", _ROTATION_BUFFER_PREFIX))
+            }
+            for suffix in ("codes", "scales", "global_scale"):
+                result[f"{MAGI2_FUSED_GATE_UP}_{suffix}"] = torch.stack(
+                    (getattr(self, f"W_gate_{suffix}"), getattr(self, f"W_up_{suffix}")), dim=1,
+                )
+            return result
         result = {}
         for suffix in MAGI2_NF4_GROUP_FIELDS:
             gate = getattr(self, f"W_gate_{suffix}")
@@ -561,11 +574,13 @@ class Magi2Nf4ExpertStore(nn.Module):
 
     @property
     def has_fused_gate_up(self) -> bool:
-        key = f"{MAGI2_FUSED_GATE_UP}_nf4"
+        if self._layer_residency is not None:
+            return self._fused_gate_up
+        key = f"{MAGI2_FUSED_GATE_UP}_codes" if self.quant_format == "nvfp4" else f"{MAGI2_FUSED_GATE_UP}_nf4"
         reader = getattr(self, "_packed_range_reader", None)
         return key in self._buffers or (reader is not None and key in reader)
 
-    def restore_packed_metadata_only(self, *, descriptor, handle) -> None:
+    def restore_packed_metadata_only(self, *, descriptor, handle) -> dict[str, torch.Tensor]:
         """Validate streamed layouts on meta, retaining only shard-independent constants."""
         from mirai.core.models.compressed_weights.packed.packed_stream_layout import torch_dtype
 
@@ -591,6 +606,7 @@ class Magi2Nf4ExpertStore(nn.Module):
             else:
                 buffers[name] = torch.empty(shape, dtype=dtype, device="meta")
         self.restore_packed_state(descriptor=descriptor, buffers=buffers, _metadata_only=True)
+        return buffers
 
     def restore_packed_state(
         self,
@@ -651,6 +667,7 @@ class Magi2Nf4ExpertStore(nn.Module):
                 "Packed MAGI-2 store buffer inventory does not match its descriptor."
             )
         fused = descriptor.get("fused_gate_up", False)
+        self._fused_gate_up = fused
         if fused:
             if restored_shapes["W_gate"] != restored_shapes["W_up"] or restored_dtypes["W_gate"] != restored_dtypes["W_up"]:
                 raise Magi2QuantizedExpertError("Packed MAGI-2 fused projections have incompatible metadata.")
@@ -717,6 +734,8 @@ class Magi2Nf4ExpertStore(nn.Module):
         return self._shapes[key]
 
     def expert_weight_dtype(self, key: str) -> torch.dtype:
+        if key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up:
+            key = "W_gate"
         self._require_loaded(key)
         return self._dtypes[key]
 
@@ -740,7 +759,22 @@ class Magi2Nf4ExpertStore(nn.Module):
             device="meta",
         )
 
+    _layer_residency = None
+
+    _fused_gate_up = False
+
+    def bind_layer_residency(self, residency: PackedLayerPingPongResidency, layer_id: int, prefix="") -> None:
+        self._layer_prefix = prefix
+        self._layer_residency = residency
+        self._layer_residency_id = int(layer_id)
+        self._packed_range_reader = None
+        for name in tuple(self._buffers):
+            if not name.startswith(_ROTATION_BUFFER_PREFIX):
+                delattr(self, name)
+
     def payload_bytes(self) -> int:
+        if self._layer_residency is not None:
+            return 0
         reader = getattr(self, "_packed_range_reader", None)
         if reader is not None:
             return sum(reader.tensor_nbytes(key) for key in reader)
@@ -761,7 +795,14 @@ class Magi2Nf4ExpertStore(nn.Module):
             ):
                 delattr(self, name)
 
+    def _packed_buffer(self, name):
+        if self._layer_residency is not None:
+            return self._layer_residency.active_field(self._layer_residency_id, self._layer_prefix + name)
+        return getattr(self, name)
+
     def _shared_buffer(self, name, *, device, dtype=None):
+        if self._layer_residency is not None:
+            return self._packed_buffer(name).to(device=device, dtype=dtype)
         from mirai.core.models.compressed_weights.packed.packed_stream import layer_shared_tensor
 
         view = getattr(self, "_packed_range_reader", None)
@@ -772,7 +813,7 @@ class Magi2Nf4ExpertStore(nn.Module):
         if reader is not None:
             ids = range(start, stop) if group_ids is None else group_ids[start:stop].tolist()
             return reader.get_slices_to_device(name, ids, device=device, dtype=dtype)
-        value = getattr(self, name)
+        value = self._packed_buffer(name)
         selected = value[start:stop] if group_ids is None else value.index_select(
             0, group_ids[start:stop].to(device=value.device, dtype=torch.long),
         )
@@ -966,7 +1007,7 @@ class Magi2Nf4ExpertStore(nn.Module):
                     if both:
                         field = field.flatten(0, 1)
                     return field.contiguous()
-                field = getattr(self, name)
+                field = self._packed_buffer(name)
                 if lane is not None:
                     field = field[:, lane]
                 if indices is None:
@@ -1141,13 +1182,16 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         return tuple(f"{key}_{suffix}" for suffix in suffixes)
 
     def resident_graph_weights(self, device):
+        if self._layer_residency is not None:
+            return ()
         if (
             self.expert_weight_access != "full_dequant" or getattr(self, "_packed_range_reader", None) is not None
             or self.rotation_mode != "off"
             or (self.quant_format == "gguf_iq1" and not self.fused_iq1)
         ):
             return ()
-        weights = tuple(getattr(self, name) for key in MAGI2_ROUTED_EXPERT_TENSOR_NAMES for name in self._buffer_names(key))
+        keys = (MAGI2_FUSED_GATE_UP, "W_down") if self.has_fused_gate_up else MAGI2_ROUTED_EXPERT_TENSOR_NAMES
+        weights = tuple(getattr(self, name) for key in keys for name in self._buffer_names(key))
         return weights if all(weight.device == device and weight.is_contiguous() for weight in weights) else ()
 
     def expected_buffers(self, *, keys=MAGI2_ROUTED_EXPERT_TENSOR_NAMES) -> set[str]:
@@ -1217,9 +1261,13 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         shapes, dtypes = descriptor.get("expert_shapes"), descriptor.get("expert_dtypes")
         key_set = set(keys)
         rotation_names = self._rotation_buffer_names(descriptor, buffers)
+        fused = descriptor.get("fused_gate_up", False)
+        if fused and (self.quant_format != "nvfp4" or key_set != set(MAGI2_ROUTED_EXPERT_TENSOR_NAMES)):
+            raise Magi2QuantizedExpertError("Invalid paired NVFP4 projections.")
+        storage_keys = (MAGI2_FUSED_GATE_UP, "W_down") if fused else keys
         if (
             descriptor.get("num_groups") != self.num_groups
-            or set(buffers) - rotation_names != self.expected_buffers(keys=keys)
+            or set(buffers) - rotation_names != self.expected_buffers(keys=storage_keys)
             or not isinstance(shapes, dict) or set(shapes) != key_set
             or not isinstance(dtypes, dict) or set(dtypes) != key_set
         ):
@@ -1238,7 +1286,16 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             group_shape = shape[1:]
             if key in self.expected_shapes and shape != self.expected_shapes[key]:
                 raise Magi2QuantizedExpertError(f"Packed shape for '{key}' does not match the model.")
-            fields = tuple(buffers[name] for name in self._buffer_names(key))
+            if fused and key in {"W_gate", "W_up"}:
+                if shapes["W_gate"] != shapes["W_up"] or dtypes["W_gate"] != dtypes["W_up"]:
+                    raise Magi2QuantizedExpertError("Paired NVFP4 metadata mismatch.")
+                pair = tuple(buffers[name] for name in self._buffer_names(MAGI2_FUSED_GATE_UP))
+                if (pair[0].ndim != 4 or pair[2].dtype != torch.float32
+                        or any(field.shape[:2] != (self.num_groups, 2) for field in pair)):
+                    raise Magi2QuantizedExpertError("Invalid paired NVFP4 layout.")
+                fields = tuple(field[:, int(key == "W_up")] for field in pair)
+            else:
+                fields = tuple(buffers[name] for name in self._buffer_names(key))
             if any(field.ndim < 1 or field.shape[0] != self.num_groups for field in fields):
                 raise Magi2QuantizedExpertError(f"Invalid packed group axis for '{key}'.")
             if self.quant_format in PEAK_BITS:
@@ -1264,6 +1321,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             restored_shapes[key] = shape
             restored_dtypes[key] = dtype
         self._restore_expert_rotation(descriptor, buffers, restored_shapes)
+        self._fused_gate_up = fused
         for name, value in buffers.items():
             if name not in rotation_names and not (_metadata_only and value.is_meta):
                 self._set_buffer(name, value)
@@ -1291,6 +1349,12 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
 
     @torch.no_grad()
     def _materialize_packed_fields(self, key, fields, *, dtype, device, out=None):
+        if key == MAGI2_FUSED_GATE_UP:
+            lanes = [
+                self._materialize_packed_fields(name, tuple(field[:, i] for field in fields), dtype=dtype, device=device)
+                for i, name in enumerate(("W_gate", "W_up"))
+            ]
+            return torch.cat(lanes, dim=-1, out=out)
         if self.rotation_mode == "off":
             return self._dequantize_segment(key, fields, dtype=dtype, device=device, out=out)
         weight = self._dequantize_segment(key, fields, dtype=torch.float32, device=device)
@@ -1339,6 +1403,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def native_fp4_projection(self, key, group, x):
         from mirai.core.models.compressed_weights.quantization.native_fp4 import native_fp4_linear
 
+        if key == MAGI2_FUSED_GATE_UP:
+            return torch.cat([self.native_fp4_projection(k, group, x) for k in ("W_gate", "W_up")], dim=-1)
         if not self.has_native_fp4_layout:
             raise Magi2QuantizedExpertError("Native MAGI-2 FP4 GEMM requires contraction-major FP4 weights.")
         if self.rotation_mode != "off":
@@ -1419,6 +1485,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         return _grouped_fp4_projection(
             x, *packed, ends, columns=rows if transposed else columns, max_group_rows=max_group_rows,
             transposed_storage=self.has_native_fp4_layout != transposed, format=self.quant_format, persistent=persistent,
+            **({"paired_transpose": transposed} if key == MAGI2_FUSED_GATE_UP else {}),
             out=out, tile_ends=tile_ends, use_tuned=use_tuned, lora=lora,
         )
 
@@ -1428,6 +1495,12 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             sm120_grouped_forward_w4a16_backward,
         )
 
+        if key == MAGI2_FUSED_GATE_UP:
+            return torch.cat([
+                self.native_grouped_activation_projection(
+                    lane, start, stop, x, ends, group_ids=group_ids, activation_quant=activation_quant,
+                ) for lane in ("W_gate", "W_up")
+            ], dim=-1)
         if not self.has_native_fp4_layout or (activation_quant == "nvfp4" and self.quant_format != "nvfp4"):
             raise Magi2QuantizedExpertError("Native sm_120a activation quantization requires compatible contraction-major FP4 weights.")
         if self.rotation_mode != "off":
@@ -1443,7 +1516,13 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
     def _packed_segment(
         self, key, group_start, group_stop, *, device, group_ids=None, leases=None, decode_dtype=None, fused=False, ends=None,
     ):
-        self._require_loaded(key)
+        if self.has_fused_gate_up and key in {"W_gate", "W_up"}:
+            pair = self._packed_segment(
+                MAGI2_FUSED_GATE_UP, group_start, group_stop, device=device, group_ids=group_ids,
+                leases=leases, decode_dtype=decode_dtype, fused=fused, ends=ends,
+            )
+            return tuple(value[:, int(key == "W_up")] for value in pair)
+        self._require_loaded("W_gate" if key == MAGI2_FUSED_GATE_UP and self.has_fused_gate_up else key)
         count = self.num_groups if group_ids is None else group_ids.numel()
         if not 0 <= group_start < group_stop <= count:
             raise Magi2QuantizedExpertError("MAGI-2 packed expert segment is out of bounds.")
@@ -1464,7 +1543,7 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
             if reader is not None:
                 fields.append(reader.get_slices_to_device(name, ids, device=device))
                 continue
-            value = getattr(self, name)
+            value = self._packed_buffer(name)
             if group_ids is None:
                 value = value[group_start:group_stop]
             else:
@@ -1477,6 +1556,8 @@ class Magi2PackedExpertStore(Magi2Nf4ExpertStore):
         if reader is None:
             return
         ids = range(start, stop) if group_ids is None else group_ids[start:stop].tolist()
+        if self.has_fused_gate_up and key in {"W_gate", "W_up"}:
+            key = MAGI2_FUSED_GATE_UP
         keys = self._buffer_names(key)
         if isinstance(reader, PackedExpertRangeView):
             reader.prefetch_packed_fields(keys, ids, device=device)

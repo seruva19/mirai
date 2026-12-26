@@ -175,7 +175,9 @@ def compute_training_loss(
         prepare_kwargs["training"] = bool(training)
     if strategy_prepare_accepts_objective:
         prepare_kwargs["objective"] = objective
-    inputs = strategy.prepare_inputs(**prepare_kwargs)
+    replay = getattr(objective, "replay", None)
+    inputs = (strategy.prepare_inputs(**prepare_kwargs) if replay is None
+              else replay.prepare(batch, pipeline))
     objective_timesteps = (
         inputs.timestep
         if inputs.objective_timestep is None
@@ -209,13 +211,16 @@ def compute_training_loss(
             if callable(update_loss):
                 update_loss(override.timesteps, override.per_sample_loss)
             return override
-    prediction = objective.predict(
-        inputs=inputs,
-        predict=predict,
-        pipeline=pipeline,
-        config=config,
-        training=bool(training),
-    )
+    if replay is not None:
+        prediction, target = replay.evaluate(inputs, pipeline, predict, objective)
+    else:
+        prediction = objective.predict(
+            inputs=inputs,
+            predict=predict,
+            pipeline=pipeline,
+            config=config,
+            training=bool(training),
+        )
     policy_auxiliary_losses = (
         {}
         if prediction_auxiliary_losses is None
@@ -234,13 +239,14 @@ def compute_training_loss(
     )
     if is_torch_tensor(prediction) and is_torch_tensor(loss_timesteps):
         loss_timesteps = loss_timesteps.to(device=prediction.device)
-    target = objective.compute_target(
-        pipeline=pipeline,
-        prediction=prediction,
-        clean_latents=inputs.clean_latents,
-        noise=inputs.noise,
-        timesteps=loss_timesteps,
-    )
+    if replay is None:
+        target = objective.compute_target(
+            pipeline=pipeline,
+            prediction=prediction,
+            clean_latents=inputs.clean_latents,
+            noise=inputs.noise,
+            timesteps=loss_timesteps,
+        )
     if training and str(getattr(config.training, "backward_compaction_mode", "off")) != "off":
         from mirai.core.training.objectives.backward_compaction import (
             current_backward_compaction,

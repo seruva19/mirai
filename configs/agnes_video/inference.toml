@@ -1,4 +1,5 @@
 # Inference — 80–96 GiB VRAM / 160+ GiB RAM (measured on 96 GB Blackwell).
+# RTX PRO 6000 Blackwell (96 GiB): 0.11 s @ 53.8 GiB VRAM. Bit-exact across all three inference tiers.
 [model]
 type = "agnes-video"
 path = "./models/agnes-video"

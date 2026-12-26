@@ -100,11 +100,11 @@ def test_runtime_checkpoint_preserves_audio_and_projection_generators():
 def test_routed_expert_lora_rejects_dense_execution():
     config = _config()
     config.adapter.target_preset = "attn_router_routed_experts"
-    with pytest.raises(ValueError, match="resident FP8"):
+    with pytest.raises(ValueError, match="FP8, NF4"):
         Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
 
 
-def _packed_fixture(device="cpu"):
+def _packed_fixture(device="cpu", quant_format="fp8", *, moe_layers=(1,)):
     from mirai.core.models.magi2_preview.grouped_moe import (
         Magi2GroupedMoEPlan, Magi2QuantizedGroupedMoEBackend, attach_grouped_moe_backend,
     )
@@ -119,7 +119,7 @@ def _packed_fixture(device="cpu"):
         num_query_groups=1, video_in_channels=48, audio_in_channels=64, text_in_channels=5120,
         mm_layers=[0, 1], mhc_config=MHCConfig(num_stream=2),
         moe_config=MoEConfig(
-            moe_layers=[1], num_heads=2, num_experts=3, top_k=2,
+            moe_layers=list(moe_layers), num_heads=2, num_experts=3, top_k=2,
             expert_intermediate_size=64, shared_expert_intermediate_size=64,
             modality_specific_expert_intermediate_size=64,
         ),
@@ -134,7 +134,7 @@ def _packed_fixture(device="cpu"):
     pipeline.transformer = model
     pipeline.data_proxy = Magi2DataProxy(DataProxyConfig(time_channel_dim=0))
     pipeline.options = SimpleNamespace(audio_tokens=3)
-    pipeline._expert_stores = quantize_magi2_experts_in_place(model, quant_format="fp8")
+    pipeline._expert_stores = quantize_magi2_experts_in_place(model, quant_format=quant_format)
     pipeline._packed_companion_linears = ()
     pipeline._expert_working_set = SimpleNamespace(fraction=1.0)
     pipeline._audio_noise_generator = torch.Generator().manual_seed(153)
@@ -146,7 +146,7 @@ def _packed_fixture(device="cpu"):
     config.adapter.target_preset = "attn_router_routed_experts"
     config.adapter.rank = 2
     config.adapter.alpha = 2.0
-    config.memory.frozen_weight_quantization = "fp8"
+    config.memory.frozen_weight_quantization = quant_format
     config.memory.quantize_experts_on_load = True
     config.memory.moe_gemm_backend = "bmm"
     pipeline.set_adapter_config(config.adapter)
@@ -173,7 +173,7 @@ def test_packed_config_rejects_unsupported_execution(field, value):
     config.memory.quantize_experts_on_load = True
     config.memory.moe_gemm_backend = "bmm"
     setattr(config.memory, field, value)
-    with pytest.raises(ValueError, match="resident FP8"):
+    with pytest.raises(ValueError, match="FP8, NF4"):
         Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
 
 
@@ -184,7 +184,7 @@ def test_packed_config_rejects_disk_streamed_artifact():
     config.memory.frozen_weight_packed_state_path = "packed"
     config.memory.packed_state_preload = "off"
     config.memory.moe_gemm_backend = "bmm"
-    with pytest.raises(ValueError, match="resident FP8"):
+    with pytest.raises(ValueError, match="FP8, NF4"):
         Magi2SageRuntime(object(), config=config, split_factor=64, epsilon=1e-12)
 
 
@@ -278,7 +278,7 @@ def test_packed_runtime_allows_only_static_resident_expert_lora(unsafe):
         runtime._validate_runtime(inputs)
 
 
-@pytest.mark.parametrize("unsupported", ["checkpoint", "route", "cache", "dropout", "mask", "time_token", "extra"])
+@pytest.mark.parametrize("unsupported", ["route", "cache", "dropout", "mask", "time_token", "extra"])
 def test_native_runtime_rejects_mutable_and_unsupported_execution(unsupported):
     from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
     from mirai.vendors.magi2_preview.common.magi2_config import DataProxyConfig, MHCConfig, ModelConfig, MoEConfig
@@ -305,9 +305,7 @@ def test_native_runtime_rejects_mutable_and_unsupported_execution(unsupported):
     latent = torch.ones(1, 48, 1, 1, 1)
     inputs = TrainingInputs(latent, torch.ones(1), latent, latent, {"t5": torch.ones(1, 1, 5120)})
     assert runtime._validate_runtime(inputs)
-    if unsupported == "checkpoint":
-        pipeline.transformer.block.gradient_checkpointing = True
-    elif unsupported == "route":
+    if unsupported == "route":
         pipeline.transformer.block.layers[0].mlp.moe_mlp._mirai_router_candidates = torch.zeros(2, 1, dtype=torch.long)
     elif unsupported == "cache":
         pipeline._expert_feature_cache = object()
@@ -410,3 +408,70 @@ def test_native_policy_pairs_media_and_preserves_conditional_rng(monkeypatch):
     gradients = [parameter.grad for parameter in pipeline.get_trainable_parameters() if parameter.grad is not None]
     assert gradients and all(torch.isfinite(gradient).all() for gradient in gradients)
     assert any(torch.count_nonzero(gradient) for gradient in gradients)
+
+
+@pytest.mark.parametrize("checkpoint", ["standard", "on"])
+def test_magi2_policy_accepts_checkpointed_layer_pingpong(checkpoint):
+    from mirai.core.training.policies.sage_cfg_alignment import build_sage_cfg_alignment_policy
+
+    config = _config()
+    config.model.type = "magi2-preview"
+    config.training.gradient_checkpointing = checkpoint
+    config.memory.weight_residency_strategy = "layer_pingpong"
+    assert build_sage_cfg_alignment_policy(config) is not None
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "nf4"])
+@pytest.mark.parametrize("aux_only", [False, True])
+def test_packed_sage_checkpoint_and_pingpong_parity(fmt, aux_only, monkeypatch):
+    from mirai.core.models.compressed_weights.packed.layer_residency import LayerLayout, PackedLayerPingPongResidency
+    from mirai.core.models.magi2_preview.layer_pingpong import install_layer_schedule
+    from mirai.core.models.magi2_preview import sage_runtime
+
+    if fmt == "nf4":
+        if not torch.cuda.is_available():
+            pytest.skip("NF4 packing requires CUDA")
+        pytest.importorskip("bitsandbytes")
+    torch.manual_seed(7)
+    pipeline, runtime, inputs, _ = _packed_fixture(quant_format=fmt, moe_layers=(0, 1))
+    state = runtime.state_dict()
+    model = pipeline.transformer
+    captures = []
+    original = sage_runtime.Magi2SagePackedWrite
+
+    def record(*args):
+        captures.append(args[0].detach())
+        return original(*args)
+
+    monkeypatch.setattr(sage_runtime, "Magi2SagePackedWrite", record)
+
+    def run():
+        captures.clear()
+        runtime.load_state_dict(state)
+        model.zero_grad(set_to_none=True)
+        prediction, loss = runtime.predict(inputs, lambda v: pipeline(v.noisy_latents, v.timestep, v.text_embeds))
+        assert torch.isfinite(loss)
+        (loss if aux_only else loss + prediction.float().square().mean()).backward()
+        assert len(captures) == 2 * len(pipeline._expert_stores)
+        grads = {k: v.grad.clone() for k, v in model.named_parameters() if v.grad is not None}
+        assert all(g.isfinite().all() for g in grads.values())
+        assert any(g.count_nonzero() for k, g in grads.items() if "expert_lora" in k)
+        return prediction.detach(), loss.detach(), grads, list(captures)
+
+    baseline = run()
+    pipeline.set_gradient_checkpointing(True)
+    torch.testing.assert_close(run(), baseline, rtol=0, atol=0)
+    store = next(iter(pipeline._expert_stores.values()))
+    tensors = dict(store.named_buffers())
+    residency = PackedLayerPingPongResidency(LayerLayout.from_tensors(tensors), "cpu")
+    dynamic = {}
+    for index, store in enumerate(pipeline._expert_stores.values()):
+        residency.register_layer(index, dict(store.named_buffers()))
+        store.bind_layer_residency(residency, index)
+        dynamic[model.block.layers[index].mlp.moe_mlp] = index
+    install_layer_schedule(model, residency, dynamic)
+    runtime.config.memory.weight_residency_strategy = "layer_pingpong"
+    for enabled in (False, True):
+        pipeline.set_gradient_checkpointing(enabled)
+        torch.testing.assert_close(run(), baseline, rtol=0, atol=0)
+        assert residency.active is None

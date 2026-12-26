@@ -88,10 +88,13 @@ def _pack_companion_linear(module, source, *, quant_format, blocksize):
     module._mirai_lora_executor = execute_companion_linear
 
 
-def _companion_targets(transformer, quant_format):
+def _companion_targets(transformer, quant_format, *, skip_attention_gate=False):
     if quant_format not in MAGI2_COMPANION_FORMATS:
         raise ValueError(f"Unsupported MAGI-2 companion format {quant_format!r}.")
     targets = tuple(_companion_linears(transformer)) if quant_format != "none" else ()
+    if skip_attention_gate:
+        gates = {getattr(layer.attention, "linear_g", None) for layer in transformer.block.layers}
+        targets = tuple(module for module in targets if module not in gates)
     if quant_format != "none" and not targets:
         raise ValueError("MAGI-2 companion packing matched no grouped linear projections.")
     return targets
@@ -105,13 +108,13 @@ def pack_magi2_companion_weights(transformer, *, quant_format: str, blocksize: i
 
 
 def stream_pack_magi2_companion_weights(
-    transformer, *, checkpoint_dir: str, quant_format: str, blocksize: int,
+    transformer, *, checkpoint_dir: str, quant_format: str, blocksize: int, skip_attention_gate: bool = False,
 ) -> tuple[tuple[nn.Module, ...], set[str]]:
     from safetensors import safe_open
 
     from mirai.vendors.magi2_preview.infra.checkpoint.magi2_checkpointing import read_safetensors_weight_map
 
-    targets = _companion_targets(transformer, quant_format)
+    targets = _companion_targets(transformer, quant_format, skip_attention_gate=skip_attention_gate)
     if not targets:
         return (), set()
     names = {module: name for name, module in transformer.named_modules()}

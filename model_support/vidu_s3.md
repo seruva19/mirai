@@ -1,29 +1,20 @@
 # Vidu-S3
 
-Native single-GPU integration for
-[GensPI/Vidu-S3](https://huggingface.co/GensPI/Vidu-S3) Editing-Pro (`125B`
-total / `16B` active sparse-MoE) and the `refiner/editing` (`6B` INT8) stage.
-All modules in [`mirai/core/models/vidu_s3/`](../mirai/core/models/vidu_s3/)
-are a clean-room Apache-2.0 implementation following the published tensor
-specification and `arXiv:2612.05429`, with no vendored upstream Vidu-S3 source
-and no Diffusers dependency.
-
 | Property | Value |
 |---|---|
 | **Model type** | `vidu-s3` |
 | **Scale** | `125B` total / `16B` active sparse-MoE Editing-Pro + `6B` INT8 `refiner/editing` |
-| **Backbone** | 29-layer multimodal DiT (`hidden_size = 4096`, `32` attention heads, `head_dim = 128`, `48` latent channels, `patch_size = (1, 1, 1)`, `24` fps): dense GELU FFN (`24576`) on layer `0` + top-8 routed `256`-expert sparse-MoE layers `1–28` (`expert_hidden_dim = 1920`, padded to `512` per TP4 rank in W4A8), 4-chunk tanh AdaMod with sandwich RMSNorm, per-axis 3D video RoPE `(32, 48, 48)` (base `256.0`) + segment RoPE |
 | **Supported tasks** | `video_to_video` (`0..2` ordered `--reference-image`, `--preserve-input-audio`), optional `--refine` |
-| **Measured hardware envelopes** | SM120 (`13.21 GiB` VRAM / `87.21 GiB` VmHWM, `384×384 → 768×768`); A100 `40 GB` / `83 GiB` RAM (`19.91 GiB` VRAM / `57.74 GiB` VmHWM inference `1664×960`, `15.90 GiB` VRAM / `70.63 GiB` VmHWM 29-layer QLoRA) |
 | **Target VRAM / RAM (GiB)** | Direct-shard streaming for 24 / 64 and 32 / 96. Partial RAM swap for 80+ / 160+. |
 | **Training** | Fail-closed by default; experimental opt-in QLoRA-W4A8 (`model.params.allow_distilled_training = true`) |
 
 **On this page:**
-[Checkpoints and dependencies](#checkpoints-and-dependencies) ·
-[Configurations](#configurations) ·
-[Inference](#inference) ·
-[Training](#training) ·
-[Model-specific features](#model-specific-features) ·
+[1. Download weights](#checkpoints-and-dependencies) ·
+[2. Choose hardware](#configurations) ·
+[3. Run inference](#inference) ·
+[4. Train an adapter](#training) ·
+[5. Speed tuning and troubleshooting](#speed-tuning-and-troubleshooting) ·
+[6. Model-specific features](#model-specific-features) ·
 [Architecture and tuning](#architecture-and-tuning)
 
 ---
@@ -69,23 +60,32 @@ paths separately and include the refiner weights for `--refine`.
 
 ## Configurations
 
-Setting `model.type = "vidu-s3"` loads the native Vidu-S3 provider and defaults
-(`fps = 24.0`, `sink_frames = 1`, `cache_frames = 7`, `cfg_scale = 1.0`,
-`steps = 2`, `scheduler = "euler"`).
+**Measured hardware.** SM120 (`13.21 GiB` VRAM / `87.21 GiB` VmHWM, `384×384 → 768×768`); A100 `40 GB` / `83 GiB` RAM (`19.91 GiB` VRAM / `57.74 GiB` VmHWM inference `1664×960`, `15.90 GiB` VRAM / `70.63 GiB` VmHWM 29-layer QLoRA).
 
 ### Shipped profiles
 
 Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
 the hardware and workloads described below.
 
-| Profile | Mode | Target Hardware | Residency & Precision | Highlights |
+> [!NOTE]
+> Inference timings and VRAM below come from RTX PRO 6000 Blackwell (96 GiB).
+> The separate 6B INT8 Refiner measured **0.58 s @ 8.17 GiB VRAM**.
+> These measurements do not establish host RAM requirements or full video wall time.
+
+| Profile | Mode | VRAM / RAM (GiB) | Residency & Precision | Highlights |
 |---|---|---|---|---|
-| [`inference_editing_pro_24gb_64gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_24gb_64gb_ram.toml) | Inference (V2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | W4A8, Direct-shard `stream_disk`, 29 synchronous swaps | NF4 text encoder, 8 GiB pinned cap. Start with 9 frames without `--refine`. The cap does not limit total RSS. |
-| [`inference_editing_pro_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml) | Inference (V2V) | Target `16–32 GiB` VRAM, `96 GiB` RAM. **Measured** on SM120 and A100 | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Direct-shard NVMe mmap (0 block copies) + NF4 T5Gemma staging |
-| [`inference_editing_pro_80gb_fast.toml`](../configs/vidu_s3/inference_editing_pro_80gb_fast.toml) | Inference (V2V) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | W4A8, RAM `block_swap` | 7 asynchronous swaps leave 22 backbone blocks resident |
-| [`train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml) | Training (Experimental) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | W4A8, Direct-shard streaming | Rank-4 attention only, single-step grid loss. Host RSS depends on mapped pages. |
-| [`train_qlora_w4a8_80gb_fast.toml`](../configs/vidu_s3/train_qlora_w4a8_80gb_fast.toml) | Training (Experimental) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | W4A8, 9 asynchronous RAM swaps | Rank-8 expert and router adapters, two-step Euler |
-| [`train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml) | Training (Experimental) | Target 32 GiB VRAM / 96 GiB RAM. **Measured** on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
+| [`inference_editing_pro_24gb_64gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_24gb_64gb_ram.toml) | Inference (V2V) | 24 / 64 | W4A8, Direct-shard `stream_disk`, 29 synchronous swaps | NF4 text encoder, 8 GiB pinned cap. Start with 9 frames without `--refine`. The cap does not limit total RSS. **9.04 s @ 3.81 GiB VRAM** |
+| [`inference_editing_pro_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml) | Inference (V2V) | 32 / 96 (16–32 GiB VRAM range). **Measured** on SM120 and A100 | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Direct-shard NVMe mmap (0 block copies) + NF4 T5Gemma staging. **10.66 s @ 6.50 GiB VRAM** |
+| [`inference_editing_pro_80gb_fast.toml`](../configs/vidu_s3/inference_editing_pro_80gb_fast.toml) | Inference (V2V) | 80–96 / 160+ | W4A8, RAM `block_swap` | 7 asynchronous swaps leave 22 backbone blocks resident. **3.81 s @ 63.94 GiB VRAM** |
+| [`train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_24gb_64gb_ram.toml) | Training (Experimental) | 24 / 64 (unmeasured target) | W4A8, Direct-shard streaming | Rank-4 attention only, single-step grid loss. Host RSS depends on mapped pages. |
+| [`train_qlora_w4a8_80gb_fast.toml`](../configs/vidu_s3/train_qlora_w4a8_80gb_fast.toml) | Training (Experimental) | 80–96 / 160+ (unmeasured target) | W4A8, 9 asynchronous RAM swaps | Rank-8 expert and router adapters, two-step Euler |
+| [`train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml`](../configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml) | Training (Experimental) | 32 / 96. **Measured** on A100 `40 GB` / `83 GiB` RAM (`15.90 GiB` NVML VRAM, `70.63 GiB` VmHWM) | W4A8, `stream_disk` + `stream_disk_direct_shards = true` | Opt-in QLoRA-W4A8 (`allow_distilled_training = true`) with standard gradient checkpointing |
+
+### How settings resolve
+
+Setting `model.type = "vidu-s3"` loads the native Vidu-S3 provider and defaults
+(`fps = 24.0`, `sink_frames = 1`, `cache_frames = 7`, `cfg_scale = 1.0`,
+`steps = 2`, `scheduler = "euler"`).
 
 ---
 
@@ -101,7 +101,7 @@ python scripts/infer.py \
   --refine
 ```
 
-For a short run on the unmeasured 24 / 64 target, use
+For a short run on the 24 / 64 target, use
 
 ```bash
 python scripts/infer.py \
@@ -109,6 +109,18 @@ python scripts/infer.py \
   --input-video source.mp4 --frames 9 \
   --prompt "Turn the scene into a watercolor painting."
 ```
+
+### Profile validation and optional inputs
+
+Validate the profile before loading weights. For the adapter example, set
+`ADAPTER` to a compatible checkpoint and match its training preset.
+
+```bash
+python scripts/infer.py --config configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml --dry-run
+python scripts/infer.py --config configs/vidu_s3/inference_editing_pro_disk_stream_32gb_96gb_ram.toml --input-video source.mp4 --adapter "$ADAPTER" --prompt "A sailboat at sunset." --out outputs/adapter.mp4
+```
+
+### Inference settings
 
 - **Task & sampling:** `video_to_video` with `denoising_strength = 1.0`,
   `cfg_scale = 1.0`, fixed 2-pass causal Euler (`1.0 -> 0.75 -> 0.0`), and
@@ -127,14 +139,14 @@ python scripts/infer.py \
   `GroupInt8Linear` windowed refiner (`hidden_size = 4096`, `ffn_hidden_size = 10880`,
   SwiGLU `21760`) over `[previous_lr, current_lr]` with high-resolution
   reference conditioning.
-- **Precision & residency:** Supports single-GPU TP4-emulated planar K128 W4A8
+- **Precision:** Supports single-GPU TP4-emulated planar K128 W4A8
   weights (FP32 accumulation across ranks), unsharded BF16 weights, or
   experimental frozen NVFP4 projections and grouped experts
   (`family_params.gemm_backend = "nvfp4"`). NVFP4 requires a separately
   converted NVFP4 backbone checkpoint (from a BF16 backbone via
   `quantize_vidu_s3_backbone_nvfp4` and `save_vidu_s3_checkpoint`); the
   published W4A8 checkpoint uses incompatible tensor keys.
-  `memory.weight_residency_strategy = "stream_disk"` with
+- **Residency:** `memory.weight_residency_strategy = "stream_disk"` with
   `memory.stream_disk_direct_shards = true` streams read-only mmap slices
   directly from the published safetensors shards without duplicating per-block
   files on disk.
@@ -153,6 +165,15 @@ experts, `top-8`): zero-sync grouped Triton MoE fast path runs in `70.4 ms` vs
 ---
 
 ## Training
+
+### Prepare the dataset and cache
+
+> [!NOTE]
+> Point `dataset.path` at precomputed video latents and text embeddings.
+> This provider has no raw-media encoder for `scripts/cache.py`. Use paired
+> source and target latents for editing or a single-video cache for identity pairs.
+
+### Validate, launch and resume
 
 Set `model.path`, `dataset.path` and `logging.output_dir` for your run.
 For the resume command, set `CHECKPOINT` to a saved training checkpoint.
@@ -198,6 +219,14 @@ python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32
 
 ---
 
+## Speed tuning and troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Training rejected | Use a training profile with explicit distilled training consent and precomputed inputs. |
+| High disk traffic | Use local NVMe for direct shards. Check host RSS and test nine frames before adding the Refiner. |
+| Missing audio | Supply an input with an audio track and enable `--preserve-input-audio` with FFmpeg on PATH. |
+
 ## Model-specific features
 
 - **Vidu-S3 Editing-Pro native inference** — Native single-GPU `ViduS3Pipeline`
@@ -211,8 +240,20 @@ python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32
 
 ## Architecture and tuning
 
+Native single-GPU integration for
+[GensPI/Vidu-S3](https://huggingface.co/GensPI/Vidu-S3) Editing-Pro (`125B`
+total / `16B` active sparse-MoE) and the `refiner/editing` (`6B` INT8) stage.
+All modules in [`mirai/core/models/vidu_s3/`](../mirai/core/models/vidu_s3/)
+are a clean-room Apache-2.0 implementation following the published tensor
+specification and `arXiv:2612.05429`, with no vendored upstream Vidu-S3 source
+and no Diffusers dependency.
+
+### Backbone
+
+29-layer multimodal DiT (`hidden_size = 4096`, `32` attention heads, `head_dim = 128`, `48` latent channels, `patch_size = (1, 1, 1)`, `24` fps): dense GELU FFN (`24576`) on layer `0` + top-8 routed `256`-expert sparse-MoE layers `1–28` (`expert_hidden_dim = 1920`, padded to `512` per TP4 rank in W4A8), 4-chunk tanh AdaMod with sandwich RMSNorm, per-axis 3D video RoPE `(32, 48, 48)` (base `256.0`) + segment RoPE.
+
 ### Residency tuning
 
 Host-RAM `block_swap` without disk streaming on a 24–32 GiB GPU targets
-128+ GiB of RAM (unmeasured). The 80+ / 160+ profiles keep more blocks
+128+ GiB of RAM (unmeasured target). The 80+ / 160+ profiles keep more blocks
 resident. For short 24 / 64 trials, use direct-shard streaming.

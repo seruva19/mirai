@@ -665,6 +665,18 @@ class InferenceSession:
                 device_residency_budget_gib=0.0,
             ),
         ) if paged else cfg
+        # Apply explicit inference residency before the trainer validates packed prefixes.
+        if cfg.memory.stream_disk_keep_blocks_resident or (
+            cfg.inference.blocks_to_swap and cfg.memory.packed_vram_resident_layers
+        ):
+            trainer_cfg = replace(
+                trainer_cfg,
+                training=replace(
+                    trainer_cfg.training,
+                    blocks_to_swap=cfg.inference.blocks_to_swap,
+                    block_swap_mode=cfg.inference.block_swap_mode,
+                ),
+            )
         with shared_inference_model_constructor(entrypoint="infer"):
             trainer = Trainer(trainer_cfg)
 
@@ -1133,7 +1145,7 @@ class InferenceSession:
         """
         output_fps = resolve_output_fps(pipeline=self.pipeline, requested=fps)
         from mirai.core.inference.cfg_schedule import CfgSchedule
-        from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
+        from mirai.core.inference.diffusion_cache import build_prediction_cache
 
         cfg_schedule = CfgSchedule(
             tuple(getattr(self.cfg.inference, "cfg_interval", (0.0, 1.0))),
@@ -1162,22 +1174,7 @@ class InferenceSession:
                 raise ValueError("Diffusion caching requires native inference.")
             if cfg_schedule.enabled or self._expert_feature_cache is not None:
                 raise ValueError("Diffusion caching requires default CFG scheduling and expert-feature caching off.")
-            high = getattr(self.cfg.inference, "diffusion_cache_stable_threshold", 0.0)
-            forecast = getattr(self.cfg.inference, "diffusion_cache_linear_forecast", False)
-            if high or forecast:
-                from mirai.core.inference.diffusion_cache import AdaptivePredictionCache
-
-                diffusion_cache = AdaptivePredictionCache(
-                    threshold=cache_threshold, max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
-                    steps=steps, stable_threshold=high, linear_forecast=forecast,
-                    stability_delta=getattr(self.cfg.inference, "diffusion_cache_stability_delta", 0.0),
-                    forecast_order=int(getattr(self.cfg.inference, "diffusion_cache_forecast_order", 1)),
-                )
-            else:
-                diffusion_cache = DiffusionPredictionCache(
-                    threshold=cache_threshold,
-                    max_reuse=self.cfg.inference.diffusion_cache_max_reuse,
-                )
+            diffusion_cache = build_prediction_cache(self.cfg.inference, steps)
             schedule_kwargs["diffusion_cache"] = diffusion_cache
         coupling_mode = getattr(self.cfg.inference, "sparse_cache_coupling", "off")
         if coupling_mode != "off" and not decode_latent_path:

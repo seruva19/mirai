@@ -52,7 +52,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", required=True, help="Path to TOML config")
     p.add_argument("--checkpoint", default="", help="Checkpoint path")
     p.add_argument("--adapter", default="", help="Adapter-only path")
-    p.add_argument("--prompt", required=True, help="Prompt text")
+    p.add_argument("--prompt", help="Prompt text")
+    p.add_argument("--dry-run", action="store_true", help="Validate inference configuration without loading weights")
     p.add_argument(
         "--negative-prompt",
         default=None,
@@ -279,7 +280,10 @@ def parse_args() -> argparse.Namespace:
             "inference/analyze_routing.py."
         ),
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if args.prompt is None and not args.dry_run:
+        p.error("--prompt is required for inference")
+    return args
 
 
 def _sync_perf_counter() -> float:
@@ -374,6 +378,15 @@ def _memory_timings() -> dict:
 
 def main() -> int:
     args = parse_args()
+    if getattr(args, "dry_run", False):
+        from mirai.core.builtins import register_builtin_components
+        from mirai.core.training.runtime.cli import emit_runtime_policy_notes, validate_runtime_config
+
+        register_builtin_components()
+        _, notes = validate_runtime_config(args.config, entrypoint="infer")
+        emit_runtime_policy_notes(notes)
+        print(f"Validated inference configuration {args.config} (model files and hardware unchecked)")
+        return 0
     adapter_path = str(args.adapter).strip()
     config_path = str(args.config).strip()
     decode_latent_path = str(args.decode_latent).strip()

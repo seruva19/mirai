@@ -38,6 +38,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--num-carriers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
+    from mirai.core.training.offline_dump import add_arguments
+    add_arguments(parser)
     return parser
 
 
@@ -115,18 +117,18 @@ def _dump_synthetic(args: argparse.Namespace) -> Path:
     return writer.finalize()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, provider=None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.synthetic and args.dry_run:
+        return 0
     if args.synthetic:
         manifest_path = _dump_synthetic(args)
         print(f"Wrote synthetic Velocity-Diff manifest: {manifest_path}")
         return 0
     if not args.config:
         raise SystemExit("--config is required when --synthetic is not set.")
-    raise NotImplementedError(
-        "Real-model Velocity-Diff dumping requires a loaded ModelFamilyProvider config; "
-        "use --synthetic for CPU/fixture validation."
-    )
+    from mirai.core.training.offline_dump import dump
+    return dump(args, "velocity_diff", provider)
 
 
 if __name__ == "__main__":

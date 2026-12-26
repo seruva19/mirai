@@ -1,8 +1,8 @@
 """Cosine feature-alignment objective (repa_cosine) backed by offline teacher features.
 
-Honest scope: implements cosine feature alignment (``repa_cosine``) between a
-trainable projection of student hidden states and cached offline teacher
-features. Does NOT implement Token Relation Distillation.
+Implements cosine feature alignment (``repa_cosine``) between a trainable
+projection of student hidden states and cached offline teacher features.
+Token Relation Distillation is not included.
 """
 
 from __future__ import annotations

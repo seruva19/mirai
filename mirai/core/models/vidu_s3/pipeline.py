@@ -21,6 +21,7 @@ from mirai.core.models.base import (
     SyntheticBatchSpec,
 )
 from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
+from mirai.core.training.masking import VideoMasking
 from mirai.core.models.providers import (
     FamilyGenerationDefaults,
     ModelFamilyProvider,
@@ -83,7 +84,7 @@ class ViduS3RefinerContext:
     seed: int
 
 
-class ViduS3Pipeline(NativeVideoPipeline):
+class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
     """Native single-GPU pipeline for Vidu-S3 Editing-Pro (125B/16B MoE) + Refiner (6B)."""
 
     model_type = "vidu-s3"
@@ -189,6 +190,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
             family_params=family_params,
         )
 
+
     def _resolve_component_path(self, key: str, default_rel: str) -> Path:
         raw = self.options.get(key)
         if raw:
@@ -237,6 +239,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
             spec,
             variant=self.variant,
         )
+        if getattr(self, "_ladder_config", None) is not None:
+            from mirai.core.moe.adaptation.ladder_side import attach_ladder
+            cfg = self.transformer.config
+            self._adapter_lineage["adapter"]["ladder_side"] = attach_ladder(
+                self.transformer, self._ladder_config, cfg.num_layers, cfg.hidden_size)
+            self.transformer._mirai_ladder_side.set_lora_scale(self._lora_scale)
         set_vidu_s3_lora_scale(self.transformer, self._lora_scale)
         set_vidu_s3_adapter_runtime(
             self.transformer,
@@ -355,6 +363,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
                     "Vidu-S3 adapters are already configured with different targets or ranks."
                 )
             return
+        self._ladder_config = config if getattr(config, "ladder_side_enabled", False) else None
         self._pending_adapter_config = candidate
         if self.transformer is not None:
             self._apply_pending_adapter()
@@ -383,6 +392,9 @@ class ViduS3Pipeline(NativeVideoPipeline):
 
     def set_lora_scale(self, scale: float) -> None:
         self._lora_scale = float(scale)
+        side = getattr(self.transformer, "_mirai_ladder_side", None)
+        if side is not None:
+            side.set_lora_scale(scale)
         if self.transformer is not None:
             set_vidu_s3_lora_scale(self.transformer, self._lora_scale)
 
@@ -460,6 +472,7 @@ class ViduS3Pipeline(NativeVideoPipeline):
         else:
             source_latents = kwargs.pop("source_latents", None)
         objective_mode = kwargs.pop("vidu_s3_objective", None)
+        loss_mask = kwargs.pop("loss_mask", None)
         if kwargs:
             raise TypeError(f"Unexpected Vidu-S3 forward arguments: {sorted(kwargs)}")
         if objective_mode is not None and objective_mode not in {"euler_2step", "grid_velocity_1step"}:
@@ -490,6 +503,12 @@ class ViduS3Pipeline(NativeVideoPipeline):
                 "Vidu-S3 family_params.kv_cache_quantization is inference-only and must be "
                 "'disabled' during training."
             )
+        plan = self.video_mask(noisy_latents, self.transformer.config.patch_size, loss_mask)
+        if plan is not None:
+            if objective_mode == "euler_2step":
+                raise ValueError("Vidu-S3 masking requires grid_velocity_1step")
+            return self.transformer(noisy_latents, timesteps, caption, source_latents=source_latents,
+                                    mask_plan=plan)
         if objective_mode == "euler_2step":
             return self.transformer.forward_causal_euler(
                 noisy_latents,
@@ -629,6 +648,11 @@ class ViduS3Pipeline(NativeVideoPipeline):
         adapter_meta = lineage.get("adapter")
         if not isinstance(adapter_meta, Mapping):
             raise ValueError("Invalid Vidu-S3 adapter lineage: missing adapter metadata.")
+        if "ladder_side" in adapter_meta:
+            from types import SimpleNamespace
+            self._ladder_config = SimpleNamespace(**{
+                "ladder_side_" + key: value for key, value in adapter_meta["ladder_side"].items()
+            })
         dtype_lookup = {
             "torch.bfloat16": torch.bfloat16,
             "bfloat16": torch.bfloat16,
@@ -1322,7 +1346,10 @@ class ViduS3Pipeline(NativeVideoPipeline):
 
 
 class ViduS3ModelFamilyProvider(ModelFamilyProvider):
-    """Inference-only sparse-MoE family provider for GensPI/Vidu-S3 Editing-Pro + Refiner."""
+    """Vidu-S3 Editing-Pro and Refiner with operation-specific training support."""
+
+    def supports_token_masking(self, cfg=None):
+        return cfg is None or (self.is_trainable_config(cfg) and cfg.model.params.vidu_s3_training_objective == "grid_velocity_1step")
 
     def __init__(self) -> None:
         super().__init__(
@@ -1332,7 +1359,7 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
             strict_native_assets_by_default=True,
             native_cache_encoding=False,
             config_defaults_name="vidu_s3",
-            pipeline_type=ViduS3Pipeline,
+            pipeline_type=ViduS3Pipeline, ladder_side_tuning=True,
             batched_cfg_inference=False,
             inference_tasks=(VIDEO_TO_VIDEO,),
             supports_training=False,

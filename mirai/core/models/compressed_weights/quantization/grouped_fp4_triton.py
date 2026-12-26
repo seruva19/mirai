@@ -194,12 +194,12 @@ def _packed_tile(
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
     FP8: tl.constexpr = False,
-    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0, PAIR_AXIS: tl.constexpr = 0,
 ):
     rows = row_start.to(tl.int64) + tl.arange(0, BM).to(tl.int64)
     cols = column_tile.to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
     row_valid = (rows >= 0) & (rows >= begin) & (rows < end) & (rows < M)
-    if GGUF_BYTES == 0 and not INT4 and not FP8:
+    if GGUF_BYTES == 0 and not INT4 and not FP8 and PAIR_AXIS == 0:
         if PAGED:
             group_scale = _page_table_fp32(
                 Codes, Scales, group, GLOBAL_FIELD, GLOBAL_LENGTH_BYTES,
@@ -214,7 +214,27 @@ def _packed_tile(
         else:
             inputs = start * BK + tl.arange(0, BK)
         valid = (inputs[:, None] < K) & (cols[None, :] < N)
-        if TRANSPOSED_STORAGE:
+        # Gate and up retain separate padding and global scales. The paired
+        # dimension switches from output columns to contraction rows for dX.
+        if PAIR_AXIS == 1:
+            lane = cols[None, :] // (N // 2)
+            col = cols[None, :] % (N // 2)
+            if TRANSPOSED_STORAGE:
+                flat = col * K + inputs[:, None]
+            else:
+                flat = inputs[:, None] * (N // 2) + col
+            flat += lane * (BLOCKS // 2 * SCALE_WIDTH)
+            group_scale = tl.load(Global + group * 2 + lane, cols[None, :] < N, 0.0)
+        elif PAIR_AXIS == 2:
+            lane = inputs[:, None] // (K // 2)
+            row = inputs[:, None] % (K // 2)
+            if TRANSPOSED_STORAGE:
+                flat = cols[None, :] * (K // 2) + row
+            else:
+                flat = row * N + cols[None, :]
+            flat += lane * (BLOCKS // 2 * SCALE_WIDTH)
+            group_scale = tl.load(Global + group * 2 + lane, inputs[:, None] < K, 0.0)
+        elif TRANSPOSED_STORAGE:
             flat = cols[None, :] * K + inputs[:, None]
         else:
             flat = inputs[:, None] * N + cols[None, :]
@@ -280,7 +300,7 @@ def _grouped_fp4(
     GGUF_BYTES: tl.constexpr = 0,
     INT4: tl.constexpr = False,
     FP8: tl.constexpr = False,
-    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0, PAIR_AXIS: tl.constexpr = 0,
 ):
     group = tl.program_id(0)
     begin = tl.load(Ends + group - 1, mask=group > 0, other=0)
@@ -291,7 +311,7 @@ def _grouped_fp4(
             X, Codes, Scales, Global, Y, group, begin, row_start, end, tl.program_id(2),
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             False, 8, 1, 1, 0, 0, 0, 0, 0, 0, FP8,
-            Low, Right, Alpha, LORA_RANK, LoraRows,
+            Low, Right, Alpha, LORA_RANK, LoraRows, PAIR_AXIS,
         )
 
 
@@ -306,7 +326,7 @@ def _persistent_grouped_packed(
     CODE_FIELD: tl.constexpr, SCALE_FIELD: tl.constexpr, GLOBAL_FIELD: tl.constexpr,
     CODE_LENGTH_BYTES: tl.constexpr, SCALE_LENGTH_BYTES: tl.constexpr, GLOBAL_LENGTH_BYTES: tl.constexpr,
     FP8: tl.constexpr = False,
-    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0,
+    Low=None, Right=None, Alpha=1.0, LORA_RANK: tl.constexpr = 0, LoraRows=0, PAIR_AXIS: tl.constexpr = 0,
 ):
     column_tiles: tl.constexpr = tl.cdiv(N, BN)
     tile_count = tl.load(TileEnds + GROUPS - 1)
@@ -337,7 +357,7 @@ def _persistent_grouped_packed(
             K, N, M, BLOCKS, SCALE_WIDTH, TRANSPOSED_STORAGE, MX, BM, BN, BK, GGUF_BYTES, INT4,
             PAGED, PAGE_BYTES, MAX_PAGES, ARENA_PAGES, CODE_FIELD, SCALE_FIELD, GLOBAL_FIELD,
             CODE_LENGTH_BYTES, SCALE_LENGTH_BYTES, GLOBAL_LENGTH_BYTES, FP8,
-            Low, Right, Alpha, LORA_RANK, LoraRows,
+            Low, Right, Alpha, LORA_RANK, LoraRows, PAIR_AXIS,
         )
 
 
@@ -422,7 +442,7 @@ def _validate_group_ends(ends, rows, max_group_rows, *, persistent=False):
 def _launch_packed_projection(
     x, codes, scales, global_scales, ends, result, *, columns, blocks, width,
     transposed, mx=False, gguf_bytes=0, int4=False, max_group_rows, persistent, tile_ends=None, tune=False, use_tuned=False,
-    fp8=False, lora=None,
+    fp8=False, lora=None, pair_axis=0,
 ):
     groups = ends.numel()
     epilogue = {}
@@ -437,6 +457,8 @@ def _launch_packed_projection(
         _validate_group_ends(ends, x.shape[0], low.shape[1])
         epilogue = dict(Low=low.contiguous(), Right=right.transpose(1, 2).contiguous(),
                         Alpha=float(alpha), LORA_RANK=low.shape[2], LoraRows=low.shape[1])
+    if pair_axis:
+        epilogue["PAIR_AXIS"] = pair_axis
     args = (x.contiguous(), codes.contiguous(), scales.contiguous(), global_scales.contiguous(), ends.contiguous())
     dimensions = (x.shape[1], columns, blocks, width, transposed, mx, 16, 32, 32, gguf_bytes, int4)
     if persistent:
@@ -489,7 +511,7 @@ def _launch_packed_projection(
 def grouped_fp4_projection(
     x, codes, scales, global_scales, ends, *, columns: int, max_group_rows: int,
     transposed_storage: bool, format: str, persistent: bool = False, out=None, tile_ends=None, tune=False, use_tuned=False,
-    lora=None,
+    lora=None, paired_transpose=None,
 ):
     """Apply packed FP4 matrices to sorted rows delimited by cumulative group ends."""
     if format not in {"nvfp4", "mxfp4"}:
@@ -498,11 +520,19 @@ def grouped_fp4_projection(
         raise ValueError("Grouped FP4 needs a CUDA FP16 or BF16 activation matrix.")
     width = 32 if format == "mxfp4" else 16
     groups = ends.numel()
-    blocks = triton.cdiv(x.shape[1] * columns, width)
+    pair_axis = 0
+    leading = (groups,)
+    if paired_transpose is not None:
+        if format != "nvfp4" or (x.shape[1] if paired_transpose else columns) % 2:
+            raise ValueError("Paired NVFP4 requires equal projection widths.")
+        pair_axis = 2 if paired_transpose else 1
+        leading = (groups, 2)
+    lanes = 2 if pair_axis else 1
+    blocks = triton.cdiv(x.shape[1] * columns, width * lanes)
     if (
-        codes.shape != (groups, blocks, width // 2) or codes.dtype != torch.uint8
-        or scales.shape != (groups, blocks) or scales.dtype != torch.uint8
-        or global_scales.shape != (groups,) or global_scales.dtype != torch.float32
+        codes.shape != (*leading, blocks, width // 2) or codes.dtype != torch.uint8
+        or scales.shape != (*leading, blocks) or scales.dtype != torch.uint8
+        or global_scales.shape != leading or global_scales.dtype != torch.float32
         or ends.ndim != 1 or ends.dtype not in {torch.int32, torch.int64}
         or any(tensor.device != x.device for tensor in (codes, scales, global_scales, ends))
     ):
@@ -519,7 +549,7 @@ def grouped_fp4_projection(
     if min(groups, columns, x.shape[1]) <= 0 or (not persistent and max_group_rows <= 0):
         raise ValueError("Grouped FP4 projection dimensions must be positive.")
     _launch_packed_projection(
-        x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks, width=width,
+        x, codes, scales, global_scales, ends, result, columns=columns, blocks=blocks * lanes, width=width, pair_axis=pair_axis,
         transposed=transposed_storage, mx=format == "mxfp4", max_group_rows=max_group_rows, persistent=persistent,
         tile_ends=tile_ends, lora=lora,
         tune=tune, use_tuned=use_tuned,

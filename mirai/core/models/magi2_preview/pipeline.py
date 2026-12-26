@@ -57,7 +57,7 @@ from mirai.core.models.magi2_preview.refiner_cuda_graph import (
     Magi2RefinerGraphMode,
     parse_refiner_cuda_graph_mode,
 )
-from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
+from mirai.core.models.native_video import DecodedMedia, JointMediaLatents, NativeVideoPipeline, VideoLatentLayout
 from mirai.core.models.providers import (
     FamilyGenerationDefaults,
     ModelFamilyProvider,
@@ -90,7 +90,7 @@ MAGI2_TEXT_EMBED_WIDTH = 5120
 # The vendored ``TransformerBlock`` carries a single whole-block recompute flag,
 # so the family implements only the "off" family and "standard".
 MAGI2_GRADIENT_CHECKPOINTING_OFF = frozenset({"off", "false", "none", "0", ""})
-MAGI2_GRADIENT_CHECKPOINTING_ON = frozenset({"standard", "true", "1"})
+MAGI2_GRADIENT_CHECKPOINTING_ON = frozenset({"standard", "on", "true", "1"})
 
 # Flow-UniPC defaults to a single batched conditional/unconditional forward.
 MAGI2_NATIVE_SOLVER = "unipc"
@@ -142,9 +142,7 @@ MAGI2_NATIVE_OUTPUT_FPS = 12.5
 MAGI2_MIN_SAMPLING_LATENT_FRAMES = 8
 MAGI2_MAX_SAMPLING_LATENT_FRAMES = 32
 
-# Frozen-weight quantization formats this family implements. Only the routed
-# expert stack is packed; the router, expert bias, shared experts, hyper
-# connections, and norms keep their released dtype.
+# Routed expert formats are independent of companion projection packing.
 MAGI2_FROZEN_WEIGHT_QUANTIZATION_FORMATS = MAGI2_PACKED_EXPERT_FORMATS
 MAGI2_NF4_BLOCKSIZE = 64
 
@@ -478,6 +476,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             getattr(memory_config, "moe_device_group_offsets", False)
         )
         self._training_prefetch_runtime = None
+        self._layer_pingpong = str(getattr(memory_config, "weight_residency_strategy", "")).strip().lower() == "layer_pingpong"
         self._stream_expert_artifact = getattr(memory_config, "weight_residency_strategy", "disabled") == "stream_disk"
         self._retain_mapped_expert_buffers = (
             self._stream_expert_artifact
@@ -504,10 +503,14 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             getattr(memory_config, "frozen_weight_packed_state_path", "") or ""
         ).strip()
         self._expert_precision_plan_path = str(getattr(memory_config, "expert_precision_plan_path", "") or "").strip()
+        self._packed_pinned_host_layers = getattr(memory_config, "packed_pinned_host_layers", None)
+        self._packed_host_ring_slots = getattr(memory_config, "packed_host_ring_slots", 2)
         self._packed_vram_resident_layers = getattr(memory_config, "packed_vram_resident_layers", 0)
         self._packed_vram_budget_gib = getattr(memory_config, "packed_vram_budget_gib", 0.0)
         self._resolved_packed_vram_resident_layers = 0
-        if (self._packed_vram_resident_layers or self._packed_vram_budget_gib) and (
+        if self._layer_pingpong and (not self._packed_expert_state_path or self._packed_vram_budget_gib):
+            raise ValueError("layer_pingpong requires a packed artifact and an explicit resident prefix.")
+        if not self._layer_pingpong and (self._packed_vram_resident_layers or self._packed_vram_budget_gib) and (
             not self._stream_expert_artifact or not self._packed_expert_state_path
             or self._packed_stream_backend not in {"staged", "direct_io", "io_uring", "gds"}
         ):
@@ -549,6 +552,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             except ValueError as exc:
                 raise ValueError(f"Invalid MAGI-2 inference decoupled top-k configuration: {exc}") from exc
         family = dict(getattr(model_config.params, "family_params", {}) or {})
+        self._audio_vae_path = family.get("audio_vae_path", "")
+        self._audio_vae = None
         self._paged_graph_input_workspace_pages = family.get("paged_graph_input_workspace_pages", 0)
         if type(self._paged_graph_input_workspace_pages) is not int or self._paged_graph_input_workspace_pages < 0:
             raise ValueError("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
@@ -667,7 +672,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
         self._expert_lora_basis, self._expert_lora_update_interval = expert_lora_options(family)
         self._expert_lora_overlap = family.get("expert_lora_overlap", False)
-        self._shared_expert_overlap = family.get("shared_expert_overlap", False)
+        self._shared_expert_overlap = False if self._layer_pingpong else family.get("shared_expert_overlap", False)
         if type(self._shared_expert_overlap) is not bool or (
             self._shared_expert_overlap and self._packed_stream_prefetch_depth <= 0
         ):
@@ -752,6 +757,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_graph_cache_size = family.get("expert_packed_graph_cache_size", 0)
         if type(self._packed_graph_cache_size) is not int or not 0 <= self._packed_graph_cache_size <= 8:
             raise ValueError("MAGI-2 expert_packed_graph_cache_size must be an integer in [0, 8].")
+        if self._packed_graph_cache_size and self._layer_pingpong:
+            raise ValueError("layer_pingpong does not support CUDA Graphs")
         if self._packed_graph_cache_size and not self._persistent_packed_experts:
             raise ValueError("MAGI-2 expert_packed_graph_cache_size requires expert_persistent_packed.")
         self._cpu_expert_max_tokens = family.get("expert_cpu_max_tokens", 0)
@@ -801,7 +808,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._expert_rotation_group_size = family.get("expert_rotation_group_size", 0)
         from mirai.core.models.magi2_preview.companion_weights import MAGI2_COMPANION_FORMATS, MAGI2_NORM_FORMATS
 
-        self._companion_weight_quantization = family.get("companion_weight_quantization", "none")
+        companion = family.get("companion_weight_quantization", "none")
+        non_expert = getattr(memory_config, "non_expert_quantization", "none")
+        self._skip_attention_gate_packing = non_expert != "none"
+        if non_expert != "none" and companion not in ("none", non_expert):
+            raise ValueError("Conflicting non_expert_quantization and companion_weight_quantization.")
+        self._companion_weight_quantization = companion if non_expert == "none" else non_expert
         if self._companion_weight_quantization not in MAGI2_COMPANION_FORMATS:
             raise ValueError("MAGI-2 companion_weight_quantization must be 'none', 'fp8', or 'nf4'.")
         self._norm_weight_quantization = family.get("norm_weight_quantization", "none")
@@ -1020,6 +1032,17 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             pipeline.transformer.block.checkpoint_route_replay = True
         return pipeline
 
+    def _pack_companions(self, transformer: nn.Module, checkpoint_dir: Path) -> set[str]:
+        if self._companion_weight_quantization == "none":
+            return set()
+        from mirai.core.models.magi2_preview.companion_weights import stream_pack_magi2_companion_weights
+
+        self._packed_companion_linears, keys = stream_pack_magi2_companion_weights(
+            transformer, checkpoint_dir=str(checkpoint_dir), quant_format=self._companion_weight_quantization,
+            blocksize=self._nf4_blocksize, skip_attention_gate=self._skip_attention_gate_packing,
+        )
+        return keys
+
     def _build_model(self) -> tuple[Any, nn.Module, Any]:
         try:
             from mirai.vendors.magi2_preview.common.magi2_config import load_config
@@ -1150,14 +1173,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             )
         if pruning_plan is not None:
             self._expert_pruning_digest = pruning_plan.topology_digest()
-        if self._companion_weight_quantization != "none":
-            from mirai.core.models.magi2_preview.companion_weights import stream_pack_magi2_companion_weights
-
-            self._packed_companion_linears, companion_keys = stream_pack_magi2_companion_weights(
-                transformer, checkpoint_dir=str(checkpoint_dir),
-                quant_format=self._companion_weight_quantization, blocksize=self._nf4_blocksize,
-            )
-            preloaded_keys.update(companion_keys)
+        preloaded_keys.update(self._pack_companions(transformer, checkpoint_dir))
         load_options = {"preloaded_keys": preloaded_keys} if preloaded_keys else {}
         state = load_magi2_model_state_dict(transformer, config.engine_config, **load_options)
         transformer.load_state_dict(state, strict=True)
@@ -1472,7 +1488,63 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             str(config_path), str(checkpoint_path), device=device, weight_dtype=torch.bfloat16
         )
 
-    def decode_latents_native(self, latents: list[Any]) -> Any:
+    def _audio_enabled(self) -> bool:
+        return bool(getattr(self, "_audio_vae_path", "")) or getattr(self, "_audio_vae", None) is not None
+
+    def load_audio_vae(self) -> None:
+        if getattr(self, "_audio_vae", None) is not None:
+            return
+        path = getattr(self, "_audio_vae_path", "")
+        root = Path(path).expanduser() if path else Path(self.model_config.path).expanduser() / "audio_vae"
+        for name in ("model_config.json", "model.safetensors"):
+            if not (root / name).is_file():
+                raise FileNotFoundError(f"MAGI-2 local audio_vae asset missing: {root / name}")
+        from mirai.vendors.magi2_preview.pipeline.audio_decoder import SAAudioFeatureExtractor
+
+        self._audio_vae = SAAudioFeatureExtractor(str(root))
+
+    def unload_audio_vae(self) -> None:
+        self._audio_vae = None
+
+    @torch.inference_mode()
+    def decode_audio_latents(self, audio_latents: torch.Tensor) -> tuple[torch.Tensor, int]:
+        if audio_latents.ndim not in (2, 3) or not audio_latents.numel() or audio_latents.shape[-1] != 64:
+            raise ValueError("MAGI-2 audio requires nonempty [T,64] or [B,T,64] latents.")
+        self.load_audio_vae()
+        codec = self._audio_vae
+        latent = audio_latents.reshape(-1, *audio_latents.shape[-2:]).transpose(1, 2)
+        pcm = codec.decode(latent.to(device=codec.device, dtype=torch.float32).contiguous()).float().cpu()
+        rate = int(codec.sample_rate)
+        if pcm.ndim != 3 or pcm.size(0) != latent.size(0) or not pcm.numel() or rate <= 0:
+            raise ValueError("Invalid MAGI-2 audio codec output.")
+        pcm = pcm.nan_to_num(nan=0., posinf=0., neginf=0.)
+        # SandAI inference_engine.decode_audio corrects the Stable Audio token clock.
+        if rate == 44100 and getattr(codec, "downsampling_ratio", None) == 2048:
+            from mirai.vendors.magi2_preview.pipeline.audio_decoder import resample_audio_sinc
+
+            pcm = torch.from_numpy(resample_audio_sinc(pcm.movedim(-1, 0).numpy(), 441 / 512)).movedim(0, -1)
+        pcm = pcm.float().clamp_(-1, 1).contiguous()
+        return (pcm[0] if audio_latents.ndim == 2 else pcm), rate
+
+    def decode_media_native(self, latents: Any) -> DecodedMedia:
+        if not isinstance(latents, JointMediaLatents):
+            return super().decode_media_native(latents)
+        frames = self.decode_latents_native([latents.video])
+        if not self._audio_enabled() or not latents.audio.numel():
+            return DecodedMedia(frames=frames)
+        audio, rate = self.decode_audio_latents(latents.audio)
+        return DecodedMedia(frames=frames, audio=audio, sample_rate=rate)
+
+    def decode_latents(self, latents: Any) -> Any:
+        if isinstance(latents, JointMediaLatents):
+            return self.decode_media_native(latents)
+        return self.decode_latents_native(latents if isinstance(latents, list) else [latents])
+
+    def decode_latents_native(self, latents: list[Any] | JointMediaLatents) -> Any:
+        if isinstance(latents, JointMediaLatents):
+            return self.decode_media_native(latents)
+        if len(latents) == 1 and isinstance(latents[0], JointMediaLatents):
+            return self.decode_media_native(latents[0])
         if self._vae is None:
             raise RuntimeError("load_vae() must be called before decode_latents_native().")
         value = torch.stack([torch.as_tensor(item) for item in latents], dim=0)
@@ -1694,6 +1766,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._expert_stores = load_magi2_nf4_packed_state(
             self._packed_expert_state_path, transformer, blocksize=self._nf4_blocksize,
             quant_format=quant_format,
+            weight_residency_strategy="layer_pingpong" if getattr(self, "_layer_pingpong", False) else "disabled",
+            pinned_host_layers=getattr(self, "_packed_pinned_host_layers", None),
+            host_ring_slots=getattr(self, "_packed_host_ring_slots", 2),
+            disk_backend=getattr(self, "_packed_stream_backend", "staged"),
             resident_layer_count=getattr(self, "_packed_vram_resident_layers", 0),
             packed_vram_budget_gib=getattr(self, "_packed_vram_budget_gib", 0.0),
             validate_resident_prefix=validate_prefix,
@@ -1732,8 +1808,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             expected_pruning_digest=pruning_digest, expected_consolidation_digest=consolidation_digest,
             expected_metadata=expected_metadata,
         )
+        self._mirai_layer_residency = getattr(transformer, "_mirai_layer_residency", None)
         self._resolved_packed_vram_resident_layers = sum(
-            getattr(store, "_packed_range_reader", None) is None for store in self._expert_stores.values()
+            getattr(store, "_packed_range_reader", None) is None and getattr(store, "_layer_residency", None) is None
+            for store in self._expert_stores.values()
         )
         expected_mode = self._configured_expert_rotation_mode()
         configured_rotation = getattr(self, "_expert_quantization_rotation", "off")
@@ -2071,7 +2149,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             quantized_experts=quantized,
             # A configured stream can have an empty suffix when the prefix fits.
             packed_stream_bound=quantized and (
-                bool(getattr(self, "_packed_vram_resident_layers", 0) or getattr(self, "_packed_vram_budget_gib", 0))
+                getattr(self, "_layer_pingpong", False)
+                or bool(getattr(self, "_packed_vram_resident_layers", 0) or getattr(self, "_packed_vram_budget_gib", 0))
                 or all(getattr(store, "_packed_range_reader", None) is not None
                        for store in self._expert_stores.values())
             ),
@@ -3601,7 +3680,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         block_sparse_run: Any = None,
         sampling_geometry: tuple[int, int, int] | None = None,
         image_references: Magi2ImageReferences | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | JointMediaLatents:
         """Run the shipping joint video/audio Flow-UniPC sampler.
 
         Both CFG layouts use the same Flow-UniPC schedule and guidance blend.
@@ -3614,6 +3693,10 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 "Flow-UniPC multistep scheduler and has no other schedule."
             )
         requested_cfg_mode = str(cfg_mode).strip().lower()
+        if getattr(self, "_layer_pingpong", False) and (
+            requested_cfg_mode == "paired" or getattr(self, "_sampler_graph_mode", "off") != "off"
+        ):
+            raise ValueError("layer_pingpong requires batched CFG without CUDA graph capture")
         if requested_cfg_mode not in {MAGI2_NATIVE_CFG_MODE, "paired"}:
             raise ValueError(
                 f"MAGI-2 Preview requires batched or paired CFG; got '{requested_cfg_mode}'."
@@ -3795,6 +3878,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             context.detach().to(device="cpu"),
             context_null.detach().to(device="cpu"),
         )
+        if self._audio_enabled() and _sampled_audio is not None and _sampled_audio.numel():
+            return JointMediaLatents(video=sampled_video[0], audio=_sampled_audio[0])
         return sampled_video[0]
 
     @staticmethod
@@ -3979,10 +4064,22 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             return {}
         return self._refiner.cuda_graph_memory_report()
 
+    def packed_stream_telemetry(self):
+        controller = getattr(self, "_mirai_layer_residency", None)
+        return controller.snapshot() if controller is not None else {}
+
+    def reset_packed_stream_telemetry(self):
+        controller = getattr(self, "_mirai_layer_residency", None)
+        if controller is not None:
+            controller.reset_telemetry()
+
     def close_packed_streams(self) -> None:
         """Release shared readers once, including their host caches and workers."""
         from .quantized_experts import PackedExpertRangeView
 
+        controller = getattr(self, "_mirai_layer_residency", None)
+        if controller is not None:
+            controller.close()
         readers = {}
         for root in getattr(self, "_expert_stores", {}).values():
             for store in root.modules() if isinstance(root, nn.Module) else (root,):
@@ -4101,16 +4198,19 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         # The released refiner takes the Preview video latent and the same text
         # pair. Reference image tokens belong to the Preview transformer.
         _ = request, conditioning, dtype
-        return run_refine(
+        joint = isinstance(base_latent, JointMediaLatents)
+        refined = run_refine(
             pipeline=self,
             refiner=self._refiner_assets(),
-            base_latent=torch.as_tensor(base_latent),
+            base_latent=torch.as_tensor(base_latent.video if joint else base_latent),
             settings=self._refine_settings,
             prompt=prompt,
             negative_prompt=negative_prompt,
             seed=int(seed),
             device=str(device),
         )
+
+        return replace(base_latent, video=refined) if joint else refined
 
     def refiner_forward(self, latents: Any, context: Any) -> Any:
         """One velocity forward through the loaded refiner transformer.
@@ -4226,6 +4326,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def get_training_diagnostics(self) -> dict[str, Any]:
         diagnostics = dict(getattr(self, "_last_diagnostics", {}))
+        if getattr(self, "_mirai_layer_residency", None) is not None:
+            diagnostics["packed_expert_stream"] = self.packed_stream_telemetry()
         for store in self._expert_stores.values():
             reader = getattr(store, "_packed_range_reader", None)
             if reader is not None:
@@ -4417,6 +4519,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "norm_weight_quantization",
         "config_path",
         "audio_tokens",
+        "audio_vae_path",
         "refiner_config_path",
         "refiner_subfolder",
         "refiner_attention_backend",
@@ -4435,6 +4538,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
     def __init__(self, model_type: str = "magi2-preview") -> None:
         super().__init__(
             model_type=model_type,
+            sage_checkpointing=True,
+            sage_layer_pingpong=True,
             native=True,
             sparse_moe=True,
             strict_native_assets_by_default=True,
@@ -4722,6 +4827,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             errors.append("MAGI-2 expert_rotation_group_size must be 0, 4, 16, 64, or 256.")
         if not isinstance(params.get("nf4_fuse_gate_up", False), bool):
             errors.append("MAGI-2 family_params.nf4_fuse_gate_up must be a boolean.")
+        if not isinstance(params.get("audio_vae_path", ""), str):
+            errors.append("MAGI-2 family_params.audio_vae_path must be a local directory string.")
         audio_tokens = params.get("audio_tokens", -1)
         if not _valid_audio_tokens(audio_tokens):
             errors.append("MAGI-2 family_params.audio_tokens must be -1 (auto) or a nonnegative integer.")

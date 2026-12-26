@@ -2,8 +2,48 @@
   "schema_version": 1,
   "features": [
     {
+      "name": "accumulated_prediction_cache",
+      "kind": "inference",
+      "status": "experimental",
+      "owner": "mirai/core/inference/diffusion_cache.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "TeaCachePredictionCache",
+        "MagCachePredictionCache"
+      ],
+      "config_keys": [
+        "inference.diffusion_cache_mode",
+        "inference.diffusion_cache_teacache_coefficients",
+        "inference.diffusion_cache_magcache_ratios",
+        "inference.diffusion_cache_retention_steps"
+      ],
+      "disabled_config": {
+        "inference.diffusion_cache_mode": "auto"
+      },
+      "contract_paths": [
+        "tests/test_cfg_batching.py",
+        "tests/test_inference_session.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "TeaCache and MagCache",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "accumulation_wide_routing_balance",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/global_balance.py",
       "check": "moe_routing",
       "invariants": [
@@ -38,6 +78,7 @@
     {
       "name": "activation_rotated_int8_expert_execution",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/rotated_int8.py",
       "check": "compressed_weights",
       "invariants": [
@@ -77,6 +118,7 @@
     {
       "name": "activation_space_expert_lora",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/expert_tensor_lora.py",
       "check": "adapters",
       "invariants": [
@@ -111,6 +153,7 @@
     {
       "name": "adam_mini_selected_expert_neuron_partition",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/selected_expert_adam_mini.py",
       "check": "training_optim",
       "invariants": [
@@ -150,6 +193,7 @@
     {
       "name": "adapter_conditioning_diagnostics",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/calibration/conditioning.py",
       "check": "adapters",
       "invariants": [
@@ -184,6 +228,7 @@
     {
       "name": "adaptive_eva_ranks",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_adaptive_rank.py",
       "check": "adapters",
       "invariants": [
@@ -224,6 +269,7 @@
     {
       "name": "adaptive_noise_level_loss_weighting",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/adaptive_weighting.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -257,6 +303,7 @@
     {
       "name": "adaptive_prediction_cache",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/diffusion_cache.py",
       "check": "inference",
       "invariants": [
@@ -294,6 +341,7 @@
     {
       "name": "advanced_lora_initialization",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_initialization.py",
       "check": "adapters",
       "invariants": [
@@ -331,6 +379,7 @@
     {
       "name": "agnes_video",
       "kind": "model_family",
+      "status": "admitted",
       "owner": "mirai/core/models/agnes_video/pipeline.py",
       "check": "model_family",
       "invariants": [
@@ -365,6 +414,7 @@
     {
       "name": "allot_output_guided_sparsity_plan",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/allot_sparsity_plan.py",
       "check": "inference",
       "invariants": [
@@ -400,6 +450,7 @@
     {
       "name": "alphaq_spectral_precision_calibration",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/alphaq.py",
       "check": "compressed_weights",
       "invariants": [
@@ -442,6 +493,7 @@
     {
       "name": "alto_selected_expert_deoscillation",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/alto_deoscillation.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -475,6 +527,7 @@
     {
       "name": "async_compressed_boundary_transfer",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -509,6 +562,7 @@
     {
       "name": "async_cpu_adamw",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/async_adamw.py",
       "check": "training_optim",
       "invariants": [
@@ -544,6 +598,7 @@
     {
       "name": "asynchronous_checkpoint_serialization",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/persistence/checkpoints.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -581,6 +636,7 @@
     {
       "name": "attention_routed_mixture_of_depths",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/depth.py",
       "check": "moe_routing",
       "invariants": [
@@ -620,6 +676,7 @@
     {
       "name": "auxiliary_loss_free_balancing",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/balance.py",
       "check": "moe_routing",
       "invariants": [
@@ -658,6 +715,7 @@
     {
       "name": "balance_task_gradient_ratio_telemetry",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/gradient_ratio.py",
       "check": "moe_routing",
       "invariants": [
@@ -696,6 +754,7 @@
     {
       "name": "basa_shifted_window_attention",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/basa_attention.py",
       "check": "inference",
       "invariants": [
@@ -735,6 +794,7 @@
     {
       "name": "batched_cufile_gds_and_vram_lookahead",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_gds.py",
       "check": "residency",
       "invariants": [
@@ -776,6 +836,7 @@
     {
       "name": "bf16_stochastic_rounding",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/stochastic_rounding.py",
       "check": "training_optim",
       "invariants": [
@@ -811,6 +872,7 @@
     {
       "name": "bitplane_routed_cuda",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/bitplane_gemm_triton.py",
       "check": "compressed_weights",
       "invariants": [
@@ -847,6 +909,7 @@
     {
       "name": "block_residency_planning",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/block_swap.py",
       "check": "residency",
       "invariants": [
@@ -900,6 +963,7 @@
     {
       "name": "block_sparse_video_attention_engines",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/block_sparse_video_attention.py",
       "check": "inference",
       "invariants": [
@@ -938,6 +1002,7 @@
     {
       "name": "block_swap_memory_check_interval",
       "kind": "runtime_guard",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/block_swap.py",
       "check": "residency",
       "invariants": [
@@ -970,6 +1035,7 @@
     {
       "name": "block_swap_pinned_host_staging",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tensor_residency.py",
       "check": "residency",
       "invariants": [
@@ -1004,6 +1070,7 @@
     {
       "name": "blockwise_activation_compression",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/activation_compression.py",
       "check": "residency",
       "invariants": [
@@ -1043,6 +1110,7 @@
     {
       "name": "bounded_h2d_residency_ring",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/h2d_ring_residency.py",
       "check": "residency",
       "invariants": [
@@ -1078,6 +1146,7 @@
     {
       "name": "bsa_selector_registry",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/bsa_selectors.py",
       "check": "inference",
       "invariants": [
@@ -1116,6 +1185,7 @@
     {
       "name": "cache_aware_coadaptive_routing",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/cache_aware_router.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -1162,6 +1232,7 @@
     {
       "name": "cache_aware_expert_miss_coalescing",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/experts.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1196,6 +1267,7 @@
     {
       "name": "calibration_free_aimer_expert_pruning",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/pruning.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1233,6 +1305,7 @@
     {
       "name": "capability_gated_attention_backends",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/attention_backends.py",
       "check": "model_family",
       "invariants": [
@@ -1270,6 +1343,7 @@
     {
       "name": "cecar_native_trace_calibration",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/cecar.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -1305,6 +1379,7 @@
     {
       "name": "checkpoint_preserving_chain_of_experts",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/chain_of_experts.py",
       "check": "moe_routing",
       "invariants": [
@@ -1343,6 +1418,7 @@
     {
       "name": "compiled_zen_efq_block_recurrence",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/nvfp4_sparse_attention.py",
       "check": "inference",
       "invariants": [
@@ -1378,6 +1454,7 @@
     {
       "name": "compressed_frozen_weights",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/linear.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1421,6 +1498,7 @@
     {
       "name": "compute_budgeted_dynamic_topk",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/dynamic_topk.py",
       "check": "moe_routing",
       "invariants": [
@@ -1459,6 +1537,7 @@
     {
       "name": "conditioned_inference",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/conditioning.py",
       "check": "inference",
       "invariants": [
@@ -1500,6 +1579,7 @@
     {
       "name": "contrast_calibrated_expert_precision",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/contrast_precision.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1533,6 +1613,7 @@
     {
       "name": "contrastive_flow_matching",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/contrastive_flow.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -1568,6 +1649,7 @@
     {
       "name": "cross_expert_shared_basis_compression",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/factorization/shared_basis_artifact.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1602,6 +1684,7 @@
     {
       "name": "deepgemm_grouped_fp8_experts",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/deepgemm_fp8.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1641,6 +1724,7 @@
     {
       "name": "deepseek_blockwise_fp8_w8a8",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/blockwise_fp8.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1682,6 +1766,7 @@
     {
       "name": "depth_aware_router_policy",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/layer_policy.py",
       "check": "moe_routing",
       "invariants": [
@@ -1718,6 +1803,7 @@
     {
       "name": "diet_expert_pruning",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/diet.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1756,6 +1842,7 @@
     {
       "name": "diffusion_aware_decoupled_routing",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/decoupled.py",
       "check": "moe_routing",
       "invariants": [
@@ -1790,6 +1877,7 @@
     {
       "name": "diffusion_cache_higher_order_forecast",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/diffusion_cache.py",
       "check": "inference",
       "invariants": [
@@ -1823,6 +1911,7 @@
     {
       "name": "diffusion_timestep_cache",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/diffusion_cache.py",
       "check": "inference",
       "invariants": [
@@ -1859,6 +1948,7 @@
     {
       "name": "direct_selected_expert_tuning",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/selected_expert_adamw.py",
       "check": "training_optim",
       "invariants": [
@@ -1894,6 +1984,7 @@
     {
       "name": "dispersive_representation_regularization",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/dispersive_loss.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -1926,6 +2017,7 @@
     {
       "name": "distribution_routed_gemm",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/routed_gemm_triton.py",
       "check": "compressed_weights",
       "invariants": [
@@ -1961,6 +2053,7 @@
     {
       "name": "diversity_aware_routing",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/diversity.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -1994,6 +2087,7 @@
     {
       "name": "domain_expert_specialization",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/domain_specialization.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -2027,6 +2121,7 @@
     {
       "name": "domain_labelled_routing_testbed",
       "kind": "tooling",
+      "status": "admitted",
       "owner": "mirai/core/moe/monitoring/domain_testbed.py",
       "check": "moe_routing",
       "invariants": [
@@ -2055,6 +2150,7 @@
     {
       "name": "dpo_offline",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/dpo_offline.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -2076,7 +2172,8 @@
         "training.dpo_beta": 100.0
       },
       "contract_paths": [
-        "tests/test_dpo_offline_objective.py"
+        "tests/test_dpo_offline_objective.py",
+        "tests/test_offline_trainer.py"
       ],
       "default_off": true,
       "stateful": false,
@@ -2090,6 +2187,7 @@
     {
       "name": "drop_upcycling_expert_splitting",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/storage/upcycling.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2130,6 +2228,7 @@
     {
       "name": "dynamic_expert_folding_and_tier_cache",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/dynamic_expert_folding.py",
       "check": "moe_routing",
       "invariants": [
@@ -2166,6 +2265,7 @@
     {
       "name": "eaquant_router_consistency_calibration",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/router_quantization.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2204,6 +2304,7 @@
     {
       "name": "esea_sparse_expert_allocation",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/esea_schedule.py",
       "check": "moe_routing",
       "invariants": [
@@ -2239,6 +2340,7 @@
     {
       "name": "esft_task_affinity_selection",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/esft.py",
       "check": "training_optim",
       "invariants": [
@@ -2283,6 +2385,7 @@
     {
       "name": "expert_branch_feature_cache",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/expert_feature_cache.py",
       "check": "inference",
       "invariants": [
@@ -2323,6 +2426,7 @@
     {
       "name": "expert_cache_hysteresis",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
       "check": "residency",
       "invariants": [
@@ -2358,6 +2462,7 @@
     {
       "name": "expert_choice_capacity_schedule",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/expert_choice.py",
       "check": "moe_routing",
       "invariants": [
@@ -2393,6 +2498,7 @@
     {
       "name": "expert_choice_coverage_guard",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/expert_choice.py",
       "check": "moe_routing",
       "invariants": [
@@ -2428,6 +2534,7 @@
     {
       "name": "expert_choice_routing",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/routers.py",
       "check": "moe_routing",
       "invariants": [
@@ -2464,6 +2571,7 @@
     {
       "name": "expert_condenser",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/expert_condenser.py",
       "check": "adapters",
       "invariants": [
@@ -2500,6 +2608,7 @@
     {
       "name": "expert_dropout",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/dropout.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -2533,6 +2642,7 @@
     {
       "name": "expert_layout_provider_boundary",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/models/providers.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2561,6 +2671,7 @@
     {
       "name": "expert_lora_allocation",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_allocation.py",
       "check": "adapters",
       "invariants": [
@@ -2599,6 +2710,7 @@
     {
       "name": "expert_miss_surrogate",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/expert_miss_surrogate.py",
       "check": "moe_routing",
       "invariants": [
@@ -2635,6 +2747,7 @@
     {
       "name": "expert_prototype_consolidation",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/storage/consolidation.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2669,6 +2782,7 @@
     {
       "name": "expert_specialization_objectives",
       "kind": "routing_objective",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/specialization_loss.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -2711,6 +2825,7 @@
     {
       "name": "expert_touch_guard",
       "kind": "runtime_guard",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/touch_guard.py",
       "check": "moe_routing",
       "invariants": [
@@ -2746,6 +2861,7 @@
     {
       "name": "fisher_rao_specialization_telemetry",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/fisher.py",
       "check": "moe_routing",
       "invariants": [
@@ -2782,6 +2898,7 @@
     {
       "name": "flash_adamw_and_philox_sr",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/flash_adamw.py",
       "check": "training_optim",
       "invariants": [
@@ -2816,6 +2933,7 @@
     {
       "name": "flashinfer_b12x_graph_replay",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2851,6 +2969,7 @@
     {
       "name": "flashinfer_dit_ops_sm120",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/flashinfer_dit_ops.py",
       "check": "model_family",
       "invariants": [
@@ -2893,6 +3012,7 @@
     {
       "name": "flashinfer_fused_moe_lora_backend",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2928,6 +3048,7 @@
     {
       "name": "flashinfer_grouped_fp8_experts",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_grouped_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2963,6 +3084,7 @@
     {
       "name": "flashinfer_nvfp4_expert_inference",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -2999,6 +3121,7 @@
     {
       "name": "flashinfer_nvfp4_expert_lora",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_nvfp4_lora.py",
       "check": "compressed_weights",
       "invariants": [
@@ -3034,6 +3157,7 @@
     {
       "name": "flashinfer_sm12x_nvfp4_pdl",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/flashinfer_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -3069,6 +3193,7 @@
     {
       "name": "fp32_router_master_parameters",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/router_fp32_master.py",
       "check": "training_optim",
       "invariants": [
@@ -3103,6 +3228,7 @@
     {
       "name": "fp4_lrmoe_triton_epilogue",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/fp4_training_recipe.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3135,6 +3261,7 @@
     {
       "name": "fp4_training_stability_and_qad",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/fp4_training_recipe.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3169,6 +3296,7 @@
     {
       "name": "frozen_reference_representation_preservation",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/representation_preservation.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3202,6 +3330,7 @@
     {
       "name": "frozen_router_int8_storage",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/vendors/lingbot_video/transformer_lingbot_video.py",
       "check": "model_family",
       "invariants": [
@@ -3238,6 +3367,7 @@
     {
       "name": "full_gradient_aligned_lora_optimization",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/lora_pro.py",
       "check": "training_optim",
       "invariants": [
@@ -3277,6 +3407,7 @@
     {
       "name": "fused_dual_gemm_gated_moe",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/fused_gated_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -3315,6 +3446,7 @@
     {
       "name": "fused_gguf_iq1_grouped_expert_projection",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
       "check": "compressed_weights",
       "invariants": [
@@ -3353,6 +3485,7 @@
     {
       "name": "generic_checkpoint_persistence",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/persistence/checkpoints.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3382,6 +3515,7 @@
     {
       "name": "generic_dataset_pipeline",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/dataset/cache.py",
       "check": "dataset",
       "invariants": [
@@ -3418,6 +3552,7 @@
     {
       "name": "generic_inference_sessions",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/inference/session.py",
       "check": "inference",
       "invariants": [
@@ -3449,6 +3584,7 @@
     {
       "name": "generic_inference_solvers",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/preview/preview_solvers.py",
       "check": "inference",
       "invariants": [
@@ -3476,6 +3612,7 @@
     {
       "name": "generic_interactive_training_controls",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/control/live_control.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3504,6 +3641,7 @@
     {
       "name": "generic_learning_rate_schedulers",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/optim/scheduler.py",
       "check": "training_optim",
       "invariants": [
@@ -3531,6 +3669,7 @@
     {
       "name": "generic_lora_interchange",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/models/adapters/lora_interchange.py",
       "check": "adapters",
       "invariants": [
@@ -3558,6 +3697,7 @@
     {
       "name": "generic_lora_lifecycle",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/models/adapters/lora.py",
       "check": "adapters",
       "invariants": [
@@ -3587,6 +3727,7 @@
     {
       "name": "generic_operational_runtime",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/runtime/trainer.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3615,6 +3756,7 @@
     {
       "name": "generic_optimizers",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/optim/optimizer.py",
       "check": "training_optim",
       "invariants": [
@@ -3642,6 +3784,7 @@
     {
       "name": "generic_training_math",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/objectives/engine.py",
       "check": "model_family",
       "invariants": [
@@ -3674,6 +3817,7 @@
     {
       "name": "generic_training_observability",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/observability/callbacks.py",
       "check": "logging_callbacks",
       "invariants": [
@@ -3703,6 +3847,7 @@
     {
       "name": "generic_training_step_safety",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/trainer.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -3730,6 +3875,7 @@
     {
       "name": "gradient_driven_adaptive_expert_lora",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_gora.py",
       "check": "adapters",
       "invariants": [
@@ -3774,6 +3920,7 @@
     {
       "name": "graph_compatible_unified_paged_offload",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/unified_paged_pool.py",
       "check": "residency",
       "invariants": [
@@ -3815,6 +3962,7 @@
     {
       "name": "grouped_adjugate_experts",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/adjugate_experts.py",
       "check": "moe_routing",
       "invariants": [
@@ -3856,6 +4004,7 @@
     {
       "name": "grouped_native_adamw",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/optimizer.py",
       "check": "training_optim",
       "invariants": [
@@ -3890,6 +4039,7 @@
     {
       "name": "hardware_adaptive_expert_transfer",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/expert_transfer_profile.py",
       "check": "moe_routing",
       "invariants": [
@@ -3925,6 +4075,7 @@
     {
       "name": "hardware_tier_memory_planning",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/config/hardware_tiers.py",
       "check": "residency",
       "invariants": [
@@ -3960,6 +4111,7 @@
     {
       "name": "hetero_roofline_cpu_gpu_balance",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/hetero_cpu_gpu_balance.py",
       "check": "residency",
       "invariants": [
@@ -4000,6 +4152,7 @@
     {
       "name": "hierarchical_output_expert_merging",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/storage/consolidation.py",
       "check": "compressed_weights",
       "invariants": [
@@ -4034,6 +4187,7 @@
     {
       "name": "hva_triton_anchor_assignment",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/block_sparse_video_attention.py",
       "check": "inference",
       "invariants": [
@@ -4068,6 +4222,7 @@
     {
       "name": "hybrid_relay_inference",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/policies/hybrid_relay.py",
       "check": "inference",
       "invariants": [
@@ -4105,6 +4260,7 @@
     {
       "name": "imatrix_tensor_precision_calibration",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/precision.py",
       "check": "compressed_weights",
       "invariants": [
@@ -4151,6 +4307,7 @@
     {
       "name": "inference_cfg_schedule",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/cfg_schedule.py",
       "check": "inference",
       "invariants": [
@@ -4189,6 +4346,7 @@
     {
       "name": "int4_block128_boundary_codec",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4224,6 +4382,7 @@
     {
       "name": "intra_block_routed_expert_offload",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/block_swap.py",
       "check": "residency",
       "invariants": [
@@ -4258,6 +4417,7 @@
     {
       "name": "ladder_side_tuning",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/ladder_side.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4289,7 +4449,8 @@
         "adapter.ladder_side_dropout": 0.0
       },
       "contract_paths": [
-        "tests/test_ladder_side_tuning.py"
+        "tests/test_ladder_side_tuning.py",
+        "tests/test_native_video_adaptation.py"
       ],
       "default_off": true,
       "stateful": true,
@@ -4303,6 +4464,7 @@
     {
       "name": "latent_wavelet_supervision",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/latent_wavelet.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4338,6 +4500,7 @@
     {
       "name": "layerwise_microbatch_accumulation",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/runtime/layerwise_microbatch.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4437,6 +4600,7 @@
     {
       "name": "lazyflash_backward_sparse_attention",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/lazy_sparse_backward_attention.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4475,6 +4639,7 @@
     {
       "name": "lbp_losa_recap_cache_coupling",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/sparse_cache_coupling.py",
       "check": "inference",
       "invariants": [
@@ -4515,6 +4680,7 @@
     {
       "name": "learned_expert_prefetch",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/lingbot_video/learned_expert_prefetch.py",
       "check": "residency",
       "invariants": [
@@ -4552,6 +4718,7 @@
     {
       "name": "learned_orthogonal_expert_quantization_rotation",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/learned_rotation.py",
       "check": "compressed_weights",
       "invariants": [
@@ -4593,6 +4760,7 @@
     {
       "name": "lingbot_video",
       "kind": "model_family",
+      "status": "admitted",
       "owner": "mirai/core/models/lingbot_video/pipeline.py",
       "check": "model_family",
       "invariants": [
@@ -4633,6 +4801,7 @@
     {
       "name": "local_routing_cache_diagnostics",
       "kind": "tooling",
+      "status": "admitted",
       "owner": "mirai/core/moe/monitoring/local_routing.py",
       "check": "moe_routing",
       "invariants": [
@@ -4661,6 +4830,7 @@
     {
       "name": "lora_fa",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_fa.py",
       "check": "adapters",
       "invariants": [
@@ -4696,6 +4866,7 @@
     {
       "name": "lora_muon_hybrid",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/lora_muon.py",
       "check": "training_optim",
       "invariants": [
@@ -4734,6 +4905,7 @@
     {
       "name": "low_rank_activation_compression",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/activation_compression.py",
       "check": "residency",
       "invariants": [
@@ -4770,6 +4942,7 @@
     {
       "name": "lowbit_vc_mx_dit_attention",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/lowbit_dit_attention.py",
       "check": "inference",
       "invariants": [
@@ -4806,6 +4979,7 @@
     {
       "name": "lrmoe_and_token_sparse_backward",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/backward_compaction.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -4840,6 +5014,7 @@
     {
       "name": "magi2_additional_packed_expert_formats",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/quantized_experts.py",
       "check": "model_family",
       "invariants": [
@@ -4874,6 +5049,7 @@
     {
       "name": "magi2_audio_token_ablation",
       "kind": "tooling",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/audio_ab.py",
       "check": "model_family",
       "invariants": [
@@ -4902,6 +5078,7 @@
     {
       "name": "magi2_expert_lookahead",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/expert_lookahead.py",
       "check": "model_family",
       "invariants": [
@@ -4942,6 +5119,7 @@
     {
       "name": "magi2_expert_read_merging",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
       "check": "residency",
       "invariants": [
@@ -4975,6 +5153,7 @@
     {
       "name": "magi2_first_frame_conditioning",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/conditioning.py",
       "check": "inference",
       "invariants": [
@@ -5008,6 +5187,7 @@
     {
       "name": "magi2_flex_attention_training",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/flex_attention.py",
       "check": "model_family",
       "invariants": [
@@ -5044,6 +5224,7 @@
     {
       "name": "magi2_full_transformer_sampler_graph",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/sampler_graph.py",
       "check": "model_family",
       "invariants": [
@@ -5078,6 +5259,7 @@
     {
       "name": "magi2_grouped_moe_execution",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -5121,6 +5303,7 @@
     {
       "name": "magi2_head_local_expert_pruning",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/expert_pruning.py",
       "check": "model_family",
       "invariants": [
@@ -5164,6 +5347,7 @@
     {
       "name": "magi2_head_local_hierarchical_merge",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/expert_pruning.py",
       "check": "model_family",
       "invariants": [
@@ -5204,6 +5388,7 @@
     {
       "name": "magi2_hybrid_packed_experts",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -5237,6 +5422,7 @@
     {
       "name": "magi2_inference_decoupled_topk",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/inference_topk.py",
       "check": "inference",
       "invariants": [
@@ -5277,6 +5463,7 @@
     {
       "name": "magi2_int8_expert_checkpoint",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/activation_compression.py",
       "check": "model_family",
       "invariants": [
@@ -5309,6 +5496,7 @@
     {
       "name": "magi2_int8_norm_weights",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/companion_weights.py",
       "check": "model_family",
       "invariants": [
@@ -5343,6 +5531,7 @@
     {
       "name": "magi2_int8_router_weights",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/router_weights.py",
       "check": "model_family",
       "invariants": [
@@ -5375,8 +5564,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_local_audio_export",
+      "kind": "inference",
+      "status": "experimental",
+      "owner": "mirai/core/models/magi2_preview/pipeline.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "native_execution",
+        "documentation"
+      ],
+      "symbols": [
+        "Magi2PreviewPipeline"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "",
+      "readme_claim": "MAGI-2 local audio export",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "magi2_mixed_expert_precision",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/mixed_experts.py",
       "check": "model_family",
       "invariants": [
@@ -5414,6 +5638,7 @@
     {
       "name": "magi2_mixture_basis_expert_storage",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/basis_experts.py",
       "check": "model_family",
       "invariants": [
@@ -5448,6 +5673,7 @@
     {
       "name": "magi2_nf4_routed_experts",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/quantized_experts.py",
       "check": "model_family",
       "invariants": [
@@ -5493,6 +5719,7 @@
     {
       "name": "magi2_packed_companion_projections",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/companion_weights.py",
       "check": "compressed_weights",
       "invariants": [
@@ -5529,6 +5756,7 @@
     {
       "name": "magi2_packed_expert_lora",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -5567,6 +5795,7 @@
     {
       "name": "magi2_packed_expert_working_set",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/working_set.py",
       "check": "model_family",
       "invariants": [
@@ -5602,6 +5831,7 @@
     {
       "name": "magi2_packed_grouped_swiglu",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -5646,6 +5876,7 @@
     {
       "name": "magi2_packed_lora_fusion",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/grouped_fp4_triton.py",
       "check": "model_family",
       "invariants": [
@@ -5684,6 +5915,7 @@
     {
       "name": "magi2_preview",
       "kind": "model_family",
+      "status": "admitted",
       "owner": "mirai/core/models/magi2_preview/pipeline.py",
       "check": "model_family",
       "invariants": [
@@ -5703,10 +5935,14 @@
         "model.type",
         "model.params.family_params",
         "training.blocks_to_swap",
-        "memory.weight_residency_strategy"
+        "memory.weight_residency_strategy",
+        "memory.packed_pinned_host_layers",
+        "memory.non_expert_quantization",
+        "memory.packed_host_ring_slots"
       ],
       "disabled_config": {},
       "contract_paths": [
+        "tests/test_packed_layer_pingpong.py",
         "tests/test_magi2_preview_contract.py"
       ],
       "default_off": false,
@@ -5725,6 +5961,7 @@
     {
       "name": "magi2_preview_paired_cfg",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/pipeline.py",
       "check": "model_family",
       "invariants": [
@@ -5759,6 +5996,7 @@
     {
       "name": "magi2_ready_surrogate",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -5794,6 +6032,7 @@
     {
       "name": "magi2_refiner_native_window_attention",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/refiner_attention.py",
       "check": "model_family",
       "invariants": [
@@ -5831,6 +6070,7 @@
     {
       "name": "magi2_refiner_packed_projections",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/refiner.py",
       "check": "model_family",
       "invariants": [
@@ -5866,6 +6106,7 @@
     {
       "name": "magi2_segment_window",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/layerwise_adapter.py",
       "check": "model_family",
       "invariants": [
@@ -5901,6 +6142,7 @@
     {
       "name": "magi2_shared_basis_expert_storage",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/basis_experts.py",
       "check": "model_family",
       "invariants": [
@@ -5935,6 +6177,7 @@
     {
       "name": "magi2_shared_expert_overlap",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/quantized_experts.py",
       "check": "model_family",
       "invariants": [
@@ -5972,6 +6215,7 @@
     {
       "name": "magi2_spatial_turbovae",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/vae_tiling.py",
       "check": "model_family",
       "invariants": [
@@ -6005,6 +6249,7 @@
     {
       "name": "magi2_tiled_attention_training",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/tiled_attention.py",
       "check": "model_family",
       "invariants": [
@@ -6040,6 +6285,7 @@
     {
       "name": "maskdit_token_masking",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/masking.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -6064,7 +6310,8 @@
         "training.maskdit_unmasked_tail_fraction": 0.15
       },
       "contract_paths": [
-        "tests/test_maskdit_token_masking.py"
+        "tests/test_maskdit_token_masking.py",
+        "tests/test_native_video_adaptation.py"
       ],
       "default_off": true,
       "stateful": true,
@@ -6078,6 +6325,7 @@
     {
       "name": "measured_hot_stage_expert_cache",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/expert_tier_cache.py",
       "check": "residency",
       "invariants": [
@@ -6114,6 +6362,7 @@
     {
       "name": "mechanism_driven_preemptive_monitoring",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/preemptive.py",
       "check": "moe_routing",
       "invariants": [
@@ -6152,6 +6401,7 @@
     {
       "name": "mesh_hidden_selected_expert",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/selected_expert_skew_mesh.py",
       "check": "training_optim",
       "invariants": [
@@ -6186,6 +6436,7 @@
     {
       "name": "microbatch_weight_quant_cache",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/microbatch_weight_cache.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6223,6 +6474,7 @@
     {
       "name": "mixed_precision_expert_storage",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/mixed_precision.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6259,6 +6511,7 @@
     {
       "name": "moe_capacity_estimator",
       "kind": "tooling",
+      "status": "admitted",
       "owner": "mirai/core/moe/monitoring/capacity.py",
       "check": "moe_routing",
       "invariants": [
@@ -6287,6 +6540,7 @@
     {
       "name": "moe_device_group_offsets",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/grouped_moe.py",
       "check": "model_family",
       "invariants": [
@@ -6323,6 +6577,7 @@
     {
       "name": "moe_routing_canaries",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/health.py",
       "check": "moe_routing",
       "invariants": [
@@ -6362,6 +6617,7 @@
     {
       "name": "moe_token_chunk_checkpointing",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/token_chunking.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -6396,6 +6652,7 @@
     {
       "name": "moe_training_prefetch",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/training_prefetch.py",
       "check": "residency",
       "invariants": [
@@ -6439,6 +6696,7 @@
     {
       "name": "momentum_anchored_orthogonal_projection",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/momentum_anchor.py",
       "check": "training_optim",
       "invariants": [
@@ -6472,6 +6730,7 @@
     {
       "name": "multi_seed_layer_reuse",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/policies/multi_seed_reuse.py",
       "check": "inference",
       "invariants": [
@@ -6505,6 +6764,7 @@
     {
       "name": "mxfp4_sequence_v_triton_fused",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/lowbit_dit_attention.py",
       "check": "inference",
       "invariants": [
@@ -6539,6 +6799,7 @@
     {
       "name": "mxfp4_sequence_v_triton_pnq",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/lowbit_dit_attention.py",
       "check": "inference",
       "invariants": [
@@ -6573,6 +6834,7 @@
     {
       "name": "mxfp8_e4m3_round_up_microscaling",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/microscaling_quant.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6611,6 +6873,7 @@
     {
       "name": "native_balance_and_router_z_loss",
       "kind": "routing_objective",
+      "status": "admitted",
       "owner": "mirai/core/moe/adaptation/losses.py",
       "check": "moe_routing",
       "invariants": [
@@ -6646,6 +6909,7 @@
     {
       "name": "nested_intra_expert_width_pruning",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/flexmoe_nested.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6684,6 +6948,7 @@
     {
       "name": "nvfp4_4over6_block_scaling",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/microscaling_quant.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6721,6 +6986,7 @@
     {
       "name": "nvfp4_sparse_vsqa_zen_attention",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/nvfp4_sparse_attention.py",
       "check": "inference",
       "invariants": [
@@ -6766,6 +7032,7 @@
     {
       "name": "offline_teacher_cache",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/persistence/offline_teacher_cache.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -6782,13 +7049,16 @@
         "OfflineTeacherCacheReader"
       ],
       "config_keys": [
-        "training.offline_cache_path"
+        "training.offline_cache_path",
+        "training.offline_lineage_path"
       ],
       "disabled_config": {
-        "training.offline_cache_path": ""
+        "training.offline_cache_path": "",
+        "training.offline_lineage_path": ""
       },
       "contract_paths": [
-        "tests/test_offline_teacher_cache.py"
+        "tests/test_offline_teacher_cache.py",
+        "tests/test_offline_trainer.py"
       ],
       "default_off": true,
       "stateful": true,
@@ -6802,6 +7072,7 @@
     {
       "name": "offline_teacher_distill",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/offline_distill.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -6820,7 +7091,8 @@
         "training.offline_cache_path": ""
       },
       "contract_paths": [
-        "tests/test_offline_distill_and_videorepa.py"
+        "tests/test_offline_distill_and_videorepa.py",
+        "tests/test_offline_trainer.py"
       ],
       "default_off": true,
       "stateful": false,
@@ -6834,6 +7106,7 @@
     {
       "name": "open_vc_online_grouping",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/open_vc_attention.py",
       "check": "model_family",
       "invariants": [
@@ -6870,6 +7143,7 @@
     {
       "name": "optimized_mixture_basis_expert_compression",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/factorization/mixture_basis_artifact.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6904,6 +7178,7 @@
     {
       "name": "packed_expert_artifacts",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_state.py",
       "check": "compressed_weights",
       "invariants": [
@@ -6944,6 +7219,7 @@
     {
       "name": "packed_expert_streaming",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
       "check": "residency",
       "invariants": [
@@ -6997,6 +7273,7 @@
     {
       "name": "packed_int8_expert_operation",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/experts.py",
       "check": "compressed_weights",
       "invariants": [
@@ -7036,6 +7313,7 @@
     {
       "name": "packed_io_uring_batch",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
       "check": "residency",
       "invariants": [
@@ -7073,6 +7351,7 @@
     {
       "name": "packed_stream_cache_eviction",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_cache.py",
       "check": "residency",
       "invariants": [
@@ -7110,6 +7389,7 @@
     {
       "name": "packed_stream_lossless_pages",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_pages.py",
       "check": "compressed_weights",
       "invariants": [
@@ -7146,6 +7426,7 @@
     {
       "name": "packed_stream_overlap_telemetry",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream.py",
       "check": "residency",
       "invariants": [
@@ -7179,6 +7460,7 @@
     {
       "name": "packed_stream_zero_copy_arena",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
       "check": "residency",
       "invariants": [
@@ -7216,6 +7498,7 @@
     {
       "name": "pact_nvfp4_lora_dataflow",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/pact_nvfp4_lora.py",
       "check": "adapters",
       "invariants": [
@@ -7253,6 +7536,7 @@
     {
       "name": "paged_bitplane_and_hyperquant_stream",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/bitplane_streaming.py",
       "check": "residency",
       "invariants": [
@@ -7290,6 +7574,7 @@
     {
       "name": "pairwise_expert_combination_balancing",
       "kind": "routing_objective",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/losses.py",
       "check": "moe_routing",
       "invariants": [
@@ -7325,6 +7610,7 @@
     {
       "name": "per_expert_svd_factors",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/factorization/expert_svd.py",
       "check": "compressed_weights",
       "invariants": [
@@ -7360,6 +7646,7 @@
     {
       "name": "perft_e_parallel_expert_lora",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/perft_e.py",
       "check": "model_family",
       "invariants": [
@@ -7398,6 +7685,7 @@
     {
       "name": "persistent_grouped_gemm_autotune_warmup",
       "kind": "runtime_guard",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/autotune_warmup.py",
       "check": "moe_routing",
       "invariants": [
@@ -7431,6 +7719,7 @@
     {
       "name": "phi_balancing",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/phi_balance.py",
       "check": "moe_routing",
       "invariants": [
@@ -7470,6 +7759,7 @@
     {
       "name": "picard_k2_step_batching",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/policies/picard.py",
       "check": "inference",
       "invariants": [
@@ -7507,6 +7797,7 @@
     {
       "name": "post_compression_router_kd_repair",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/router_repair.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -7551,6 +7842,7 @@
     {
       "name": "posthoc_adaptive_lora_rank_compression",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/para.py",
       "check": "adapters",
       "invariants": [
@@ -7588,6 +7880,7 @@
     {
       "name": "posthoc_power_function_ema",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/posthoc_ema.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -7631,6 +7924,7 @@
     {
       "name": "preserve_input_audio",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/session.py",
       "check": "inference",
       "invariants": [
@@ -7664,6 +7958,7 @@
     {
       "name": "progressive_lower_layer_sparsification",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/progressive_sparsification.py",
       "check": "moe_routing",
       "invariants": [
@@ -7701,6 +7996,7 @@
     {
       "name": "progressive_video_curriculum",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/data/curriculum.py",
       "check": "dataset",
       "invariants": [
@@ -7734,6 +8030,7 @@
     {
       "name": "pytorch215_grouped_mm_and_cudagraphs",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/gemm.py",
       "check": "compressed_weights",
       "invariants": [
@@ -7774,6 +8071,7 @@
     {
       "name": "rare_expert_ptq_degradation_audit",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/contrast_precision.py",
       "check": "compressed_weights",
       "invariants": [
@@ -7811,6 +8109,7 @@
     {
       "name": "readv_pinned_slot_bank",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/packed_stream_io.py",
       "check": "residency",
       "invariants": [
@@ -7848,6 +8147,7 @@
     {
       "name": "rectified_flow_timestep_sampling",
       "kind": "generic",
+      "status": "admitted",
       "owner": "mirai/core/training/objectives/sampling.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -7885,6 +8185,7 @@
     {
       "name": "regional_graph_compilation",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/runtime/compilation.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -7923,6 +8224,7 @@
     {
       "name": "relay_per_expert_backward_recompute",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/relay_recompute.py",
       "check": "residency",
       "invariants": [
@@ -7955,6 +8257,7 @@
     {
       "name": "resident_first_routing",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/cache_aware_router.py",
       "check": "moe_routing",
       "invariants": [
@@ -7993,6 +8296,7 @@
     {
       "name": "residual_prototypical_routing",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/prototypical.py",
       "check": "moe_routing",
       "invariants": [
@@ -8029,6 +8333,7 @@
     {
       "name": "rhymeflow_async_euler",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/rhymeflow_scheduler.py",
       "check": "inference",
       "invariants": [
@@ -8070,6 +8375,7 @@
     {
       "name": "role_specific_grouped_gemm",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/gemm.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8119,6 +8425,7 @@
     {
       "name": "rotated_w4a8_expert_execution",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/w4a8.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8161,6 +8468,7 @@
     {
       "name": "routed_expert_device_cache",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/expert_device_cache.py",
       "check": "residency",
       "invariants": [
@@ -8197,6 +8505,7 @@
     {
       "name": "routed_expert_dispatch",
       "kind": "compressed_weight",
+      "status": "admitted",
       "owner": "mirai/core/models/compressed_weights/execution/experts.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8240,6 +8549,7 @@
     {
       "name": "routed_grouped_gemm",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/routed_gemm.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8289,6 +8599,7 @@
     {
       "name": "router_distillation",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/distillation.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -8322,6 +8633,7 @@
     {
       "name": "router_health_release_reports",
       "kind": "tooling",
+      "status": "admitted",
       "owner": "mirai/core/moe/monitoring/report.py",
       "check": "moe_routing",
       "invariants": [
@@ -8350,6 +8662,7 @@
     {
       "name": "router_stage_schedule",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/stage_schedule.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -8383,6 +8696,7 @@
     {
       "name": "router_subset",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/subset.py",
       "check": "moe_routing",
       "invariants": [
@@ -8421,6 +8735,7 @@
     {
       "name": "router_temperature_schedule",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/temperature.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -8454,6 +8769,7 @@
     {
       "name": "routing_aware_expert_selection",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/selection.py",
       "check": "adapters",
       "invariants": [
@@ -8491,6 +8807,7 @@
     {
       "name": "routing_aware_quantization_calibration",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/quantization.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8526,6 +8843,7 @@
     {
       "name": "routing_collapse_telemetry",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/collapse.py",
       "check": "moe_routing",
       "invariants": [
@@ -8562,6 +8880,7 @@
     {
       "name": "routing_consistent_expert_input_scale",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/expert_input_scale.py",
       "check": "compressed_weights",
       "invariants": [
@@ -8596,6 +8915,7 @@
     {
       "name": "routing_health_telemetry",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/health.py",
       "check": "moe_routing",
       "invariants": [
@@ -8632,6 +8952,7 @@
     {
       "name": "routing_quantization_agreement",
       "kind": "tooling",
+      "status": "admitted",
       "owner": "mirai/core/moe/monitoring/agreement.py",
       "check": "moe_routing",
       "invariants": [
@@ -8660,6 +8981,7 @@
     {
       "name": "s3_fifo_eviction_and_layer_quotas",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/eviction_simulator.py",
       "check": "residency",
       "invariants": [
@@ -8695,6 +9017,7 @@
     {
       "name": "sage_cfg_alignment",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/sage_cfg_alignment.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -8732,6 +9055,7 @@
     {
       "name": "saliency_harnessing_trajectory_routing",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/saliency.py",
       "check": "moe_routing",
       "invariants": [
@@ -8770,6 +9094,7 @@
     {
       "name": "scalar_expert_folding",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/dynamic_expert_folding.py",
       "check": "moe_routing",
       "invariants": [
@@ -8808,6 +9133,7 @@
     {
       "name": "scheduled_balance_loss_relaxation",
       "kind": "moe_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/balance_schedule.py",
       "check": "moe_routing",
       "invariants": [
@@ -8842,6 +9168,7 @@
     {
       "name": "scoped_weight_lease_validation",
       "kind": "runtime_guard",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/packed/fixed_cuda_arena.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -8879,6 +9206,7 @@
     {
       "name": "selected_expert_matrix_optimization",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/selected_expert_muon.py",
       "check": "training_optim",
       "invariants": [
@@ -8930,6 +9258,7 @@
     {
       "name": "selection_margin_telemetry",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/agreement.py",
       "check": "moe_routing",
       "invariants": [
@@ -8965,6 +9294,7 @@
     {
       "name": "selective_activation_checkpointing",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/selective_checkpoint.py",
       "check": "residency",
       "invariants": [
@@ -8999,6 +9329,7 @@
     {
       "name": "selective_activation_residency",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/activation_offload.py",
       "check": "residency",
       "invariants": [
@@ -9042,6 +9373,7 @@
     {
       "name": "selective_sinkhorn_routing",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/selective_sinkhorn.py",
       "check": "moe_routing",
       "invariants": [
@@ -9079,6 +9411,7 @@
     {
       "name": "sequential_text_encoder_staging",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/inference/session.py",
       "check": "inference",
       "invariants": [
@@ -9116,6 +9449,7 @@
     {
       "name": "sharq_native_sparse_pair48_cusparselt",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9157,6 +9491,7 @@
     {
       "name": "sharq_native_sparse_pair48_triton",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9198,6 +9533,7 @@
     {
       "name": "sharq_sparse_dense_fp4_activation",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sharq_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9236,6 +9572,7 @@
     {
       "name": "shq_prism_and_int8_mxfp4",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/shq_prism_int8mx.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9276,6 +9613,7 @@
     {
       "name": "shq_prism_expert_artifact",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/shq_prism_artifact.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9315,6 +9653,7 @@
     {
       "name": "similarity_preserving_router_balancing",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/simbal.py",
       "check": "moe_adaptation",
       "invariants": [
@@ -9347,6 +9686,7 @@
     {
       "name": "skew_adam_and_mesh_optimizer",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/selected_expert_skew_mesh.py",
       "check": "training_optim",
       "invariants": [
@@ -9385,6 +9725,7 @@
     {
       "name": "sm120_flashinfer_grouped_nvfp4",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9420,6 +9761,7 @@
     {
       "name": "sm120_fp8_dx_backward",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9459,6 +9801,7 @@
     {
       "name": "sm120_native_grouped_fp8_fp4_mma",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9496,6 +9839,7 @@
     {
       "name": "sm120_nvfp4_fwd_w4a16_bwd",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/sm120_grouped_fp4.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9533,6 +9877,7 @@
     {
       "name": "solo_4_2bit_selected_expert_optimizer_state",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/low_bit_state.py",
       "check": "training_optim",
       "invariants": [
@@ -9573,6 +9918,7 @@
     {
       "name": "sonar_in_backward_expert_updates",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/in_backward_experts.py",
       "check": "training_optim",
       "invariants": [
@@ -9607,6 +9953,7 @@
     {
       "name": "sonicmoe_fused_routing_metadata",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/dispatch_preprocess.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9643,6 +9990,7 @@
     {
       "name": "sparse_expert_adapter_export",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/sparse_expert_export.py",
       "check": "adapters",
       "invariants": [
@@ -9678,6 +10026,7 @@
     {
       "name": "sparse_high_rank_delta",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/sparse_delta.py",
       "check": "adapters",
       "invariants": [
@@ -9714,6 +10063,7 @@
     {
       "name": "sparse_residual_expert_lookahead",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/models/magi2_preview/expert_lookahead.py",
       "check": "residency",
       "invariants": [
@@ -9751,6 +10101,7 @@
     {
       "name": "spatiotemporal_routing_consistency",
       "kind": "routing_objective",
+      "status": "experimental",
       "owner": "mirai/core/moe/adaptation/spatiotemporal.py",
       "check": "moe_routing",
       "invariants": [
@@ -9789,6 +10140,7 @@
     {
       "name": "spec_prefetch",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/spec_prefetch.py",
       "check": "residency",
       "invariants": [
@@ -9827,6 +10179,7 @@
     {
       "name": "spectral_lora_optimization",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/training/optim/lora_muon.py",
       "check": "training_optim",
       "invariants": [
@@ -9870,6 +10223,7 @@
     {
       "name": "stratified_adaptive_timestep_curriculum",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/sampling.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -9908,6 +10262,7 @@
     {
       "name": "stream_disk_direct_shards",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tensor_residency.py",
       "check": "residency",
       "invariants": [
@@ -9942,6 +10297,7 @@
     {
       "name": "streaming_mixed_precision_calibration",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/precision.py",
       "check": "compressed_weights",
       "invariants": [
@@ -9976,6 +10332,7 @@
     {
       "name": "structured_2_4_expert_execution",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/structured_sparsity.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10012,6 +10369,7 @@
     {
       "name": "structured_expert_pruning",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/pruning.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10050,6 +10408,7 @@
     {
       "name": "structured_lora_parameter_dropout",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/lora_parameter_dropout.py",
       "check": "adapters",
       "invariants": [
@@ -10084,6 +10443,7 @@
     {
       "name": "structured_then_sparse24_expert_compression",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/quantization/stun_artifact.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10121,6 +10481,7 @@
     {
       "name": "tape_sac_dependency_search",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tape_sac.py",
       "check": "residency",
       "invariants": [
@@ -10156,6 +10517,7 @@
     {
       "name": "tape_sac_pareto_checkpointing",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tape_sac.py",
       "check": "residency",
       "invariants": [
@@ -10191,6 +10553,7 @@
     {
       "name": "tape_sac_recompute_moe_act",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tape_sac.py",
       "check": "residency",
       "invariants": [
@@ -10228,6 +10591,7 @@
     {
       "name": "temporal_oled_expert_caching",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/temporal_expert_cache.py",
       "check": "residency",
       "invariants": [
@@ -10275,6 +10639,7 @@
     {
       "name": "theseus_qad_for_routed_experts",
       "kind": "training_policy",
+      "status": "experimental",
       "owner": "mirai/core/training/policies/theseus_qad.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -10308,6 +10673,7 @@
     {
       "name": "timestep_expert_choice_capacity",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/timestep_capacity.py",
       "check": "moe_routing",
       "invariants": [
@@ -10349,6 +10715,7 @@
     {
       "name": "timestep_loss_spike_guard",
       "kind": "runtime_guard",
+      "status": "experimental",
       "owner": "mirai/core/training/runtime/loss_spike.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -10395,6 +10762,7 @@
     {
       "name": "timestep_rank_adaptation",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/timestep_axis.py",
       "check": "adapters",
       "invariants": [
@@ -10434,6 +10802,7 @@
     {
       "name": "token_adaptive_lightweight_experts",
       "kind": "routing_topology",
+      "status": "experimental",
       "owner": "mirai/core/moe/routing/lightweight_experts.py",
       "check": "moe_routing",
       "invariants": [
@@ -10476,6 +10845,7 @@
     {
       "name": "token_count_aware_flow_shift",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/models/flow_shift.py",
       "check": "model_family",
       "invariants": [
@@ -10516,6 +10886,7 @@
     {
       "name": "train_inference_routing_agreement",
       "kind": "monitoring",
+      "status": "experimental",
       "owner": "mirai/core/moe/monitoring/agreement.py",
       "check": "moe_routing",
       "invariants": [
@@ -10552,6 +10923,7 @@
     {
       "name": "train_state_cpu_offload",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/tensor_residency.py",
       "check": "residency",
       "invariants": [
@@ -10592,6 +10964,7 @@
     {
       "name": "trainable_vsqa_attention_curriculum",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/nvfp4_sparse_attention.py",
       "check": "adapters",
       "invariants": [
@@ -10628,6 +11001,7 @@
     {
       "name": "training_unified_paged_pool",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/unified_paged_pool.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -10664,6 +11038,7 @@
     {
       "name": "triton_counting_sort_dispatch",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/models/compressed_weights/execution/dispatch_preprocess.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10699,6 +11074,7 @@
     {
       "name": "triton_csr_bsa_executor",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/bsa_execution_planner.py",
       "check": "inference",
       "invariants": [
@@ -10733,6 +11109,7 @@
     {
       "name": "triton_packed_nvfp4_gated_moe",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/triton_packed_gated_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10771,6 +11148,7 @@
     {
       "name": "triton_pdl_gated_moe",
       "kind": "compressed_weight",
+      "status": "experimental",
       "owner": "mirai/core/moe/runtime/triton_gated_moe.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10809,6 +11187,7 @@
     {
       "name": "triton_zen_efq_pv_state",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/nvfp4_sparse_attention.py",
       "check": "inference",
       "invariants": [
@@ -10844,6 +11223,7 @@
     {
       "name": "truncation_aware_whitened_expert_factorization",
       "kind": "artifact_transform",
+      "status": "experimental",
       "owner": "mirai/core/moe/calibration/whitening.py",
       "check": "compressed_weights",
       "invariants": [
@@ -10880,6 +11260,7 @@
     {
       "name": "unified_device_residency_ledger",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/device_residency.py",
       "check": "residency",
       "invariants": [
@@ -10914,6 +11295,7 @@
     {
       "name": "unified_residency_boundary_budget",
       "kind": "residency",
+      "status": "experimental",
       "owner": "mirai/core/training/residency/residency_plan.py",
       "check": "residency",
       "invariants": [
@@ -10953,6 +11335,7 @@
     {
       "name": "velocity_diff_transfer",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/velocity_diff.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -10985,7 +11368,8 @@
       },
       "contract_paths": [
         "tests/test_velocity_diff_artifact.py",
-        "tests/test_velocity_diff_consumer.py"
+        "tests/test_velocity_diff_consumer.py",
+        "tests/test_offline_trainer.py"
       ],
       "default_off": true,
       "stateful": false,
@@ -10999,6 +11383,7 @@
     {
       "name": "videorepa_alignment",
       "kind": "generic",
+      "status": "experimental",
       "owner": "mirai/core/training/objectives/videorepa.py",
       "check": "training_lifecycle",
       "invariants": [
@@ -11024,7 +11409,8 @@
         "training.videorepa_projector_dim": 0
       },
       "contract_paths": [
-        "tests/test_offline_distill_and_videorepa.py"
+        "tests/test_offline_distill_and_videorepa.py",
+        "tests/test_offline_trainer.py"
       ],
       "default_off": true,
       "stateful": true,
@@ -11038,6 +11424,7 @@
     {
       "name": "vidu_s3",
       "kind": "model_family",
+      "status": "admitted",
       "owner": "mirai/core/models/vidu_s3/pipeline.py",
       "check": "inference",
       "invariants": [
@@ -11113,6 +11500,7 @@
     {
       "name": "wavealign_tessera_bsa_planner",
       "kind": "inference",
+      "status": "experimental",
       "owner": "mirai/core/models/bsa_execution_planner.py",
       "check": "inference",
       "invariants": [
@@ -11153,6 +11541,7 @@
     {
       "name": "weight_decomposed_lora",
       "kind": "adapter",
+      "status": "experimental",
       "owner": "mirai/core/models/adapters/dora.py",
       "check": "adapters",
       "invariants": [

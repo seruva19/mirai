@@ -35,7 +35,7 @@ class _Magi2PrologueState:
 
 
 class _PreparedStrategyProxy:
-    """Reuse already-prepared TrainingInputs during Phase E loss computation."""
+    """Reuse already-prepared TrainingInputs during deferred loss evaluation."""
 
     def __init__(self, strategy: Any, prepared_inputs: Any) -> None:
         self._strategy = strategy
@@ -963,12 +963,42 @@ class Magi2LayerwiseAdapter:
         )
 
     @contextmanager
+    def _packed_layer_scope(self, layer_idx, *, backward=False, reconstruct=False):
+        block = getattr(getattr(self.pipeline, "transformer", None), "block", None)
+        residency = getattr(block, "_mirai_layer_residency", None)
+        if residency is None:
+            yield
+            return
+        if not backward and not reconstruct and layer_idx == 0:
+            residency.prime(block._pingpong_order[0])
+        layer_id = block._pingpong_ids.get(layer_idx)
+        if layer_id is None:
+            yield
+            return
+        previous, following = block._pingpong_neighbors[layer_id]
+        if not backward:
+            with residency.forward_layer(layer_id, None if reconstruct else following):
+                yield
+            return
+        if previous is not None and previous not in {
+            value for index, value in block._pingpong_ids.items() if index >= self._first_replay_layer
+        }:
+            previous = None
+        residency.begin_backward(layer_id, previous)
+        try:
+            yield
+            residency.end_backward(layer_id)
+        except BaseException:
+            residency.abort()
+            raise
+
+    @contextmanager
     def reconstruct_layer_residency(self, layer_idx: int) -> Iterator[None]:
         """Replay a checkpoint segment without advancing the backward oracle."""
         manager = getattr(self.pipeline, "_block_swap_manager", None)
         scope = nullcontext() if manager is None else manager.hold_layer_residency(layer_idx)
         try:
-            with scope:
+            with scope, self._packed_layer_scope(layer_idx, reconstruct=True):
                 yield
         finally:
             self._release_overlap_scopes()
@@ -981,6 +1011,7 @@ class Magi2LayerwiseAdapter:
         scope = nullcontext() if manager is None else manager.hold_layer_residency(layer_idx)
         try:
             with scope, ExitStack() as leases:
+                leases.enter_context(self._packed_layer_scope(layer_idx, backward=active_experts is not None))
                 if layer_idx == self._head_start:
                     # The tail already covers any overlap. Delay head priority
                     # until backward reaches it so intervening layers can use RAM.

@@ -350,6 +350,7 @@ class PackedStreamHostCache:
             PackedStreamCacheKey, tuple[PackedStreamCacheValue, int]
         ] = OrderedDict()
         self.share_runs = share_runs
+        self._run_views: dict[PackedStreamCacheKey, Any] = {}
         self.defer_row_copy = self._static and not share_runs
         self._slabs: dict[PackedStreamCacheKey, tuple[PackedStreamCacheKey, ...]] | None = {} if share_runs else None
         self._shared_bytes = self._compacted_bytes = 0
@@ -554,6 +555,10 @@ class PackedStreamHostCache:
     @property
     def capacity_bytes(self) -> int:
         return self._capacity_bytes
+
+    @property
+    def static_pin(self) -> bool:
+        return self._static
 
     def limit_capacity(self, available: int | None) -> None:
         """Shrink the cache before boundary allocation, or restore its ceiling."""
@@ -912,6 +917,7 @@ class PackedStreamHostCache:
         for group in groups.values():
             for key in group:
                 del self._slabs[key]
+            self._run_views.pop(group[0], None)
         for key, entry in survivors.items():
             self._entries[key] = entry
             self._compacted_bytes += entry[1]
@@ -1075,6 +1081,11 @@ class PackedStreamHostCache:
                     for key, row in zip(keys, values, strict=True):
                         self._slabs[key] = keys
                         self._put(key, (row,), size, speculative=speculative, generation=generation)
+                first = keys[0]
+                if first[0] == "slice" and len(first[2]) == 1 and all(
+                    key == ("slice", first[1], (first[2][0] + i,)) for i, key in enumerate(keys)
+                ):
+                    self._run_views[first] = rows
                 self._shared_bytes += total
             elif not fallback:
                 return None
@@ -1131,6 +1142,48 @@ class PackedStreamHostCache:
                     any_put = True
             return any_put
 
+    def cached_slice_runs(
+        self, tensor_key: str, runs: Sequence[tuple[int, int]]
+    ) -> tuple[Any, ...] | None:
+        """Resolve sorted (start, count) spans atomically, retaining logical row hit counts."""
+        with self._lock:
+            if (
+                not self._slabs or not self._run_views or not (self._static or self._eviction_policy == "lru")
+                or self._hot is not None or self._feedback is not None or self._scan_resistant
+                or self._displaced or self._loading
+            ):
+                return None
+            views = []
+            count = hit_bytes = 0
+            for start, remaining in runs:
+                while remaining > 0:
+                    group = self._slabs.get(("slice", tensor_key, (start,)))
+                    if not group or (rows := self._run_views.get(group[0])) is None:
+                        return None
+                    offset = start - group[0][2][0]
+                    length = min(remaining, len(group) - offset)
+                    view = rows.narrow(0, offset, length)
+                    views.append(view)
+                    count += length
+                    hit_bytes += view.nbytes
+                    start += length
+                    remaining -= length
+            if not self._static:
+                for start, length in runs:
+                    for idx in range(start, start + length):
+                        self._entries.move_to_end(("slice", tensor_key, (idx,)))
+            self._record_slice_hits(tensor_key, count, hit_bytes)
+            return tuple(views)
+
+    def _record_slice_hits(self, key_str, count, hit_bytes):
+        self._hits += count
+        self._hit_bytes += hit_bytes
+        stats = self._layer_stats.setdefault(
+            key_str, {"hits": 0, "misses": 0, "hit_bytes": 0, "miss_bytes": 0}
+        )
+        stats["hits"] += count
+        stats["hit_bytes"] += hit_bytes
+
     def load_slice_rows(
         self,
         tensor_key: str,
@@ -1171,14 +1224,7 @@ class PackedStreamHostCache:
                     if not self._static:
                         for idx in indices:
                             move_to_end(("slice", key_str, (idx,)))
-                    count = len(indices)
-                    self._hits += count
-                    self._hit_bytes += hit_bytes
-                    stats = self._layer_stats.setdefault(
-                        key_str, {"hits": 0, "misses": 0, "hit_bytes": 0, "miss_bytes": 0}
-                    )
-                    stats["hits"] += count
-                    stats["hit_bytes"] += hit_bytes
+                    self._record_slice_hits(key_str, len(indices), hit_bytes)
                     return tuple(out)
         cache_keys = {idx: ("slice", key_str, (idx,)) for idx in indices}
         with self.reservation(tuple(cache_keys.values()), deduplicated=True):
@@ -1786,6 +1832,7 @@ class PackedStreamHostCache:
             self._layer_occupancy.clear()
             if self._slabs:
                 self._slabs.clear()
+            self._run_views.clear()
             self._unpinned.clear()
             if self._hot is not None:
                 self._hot.clear()

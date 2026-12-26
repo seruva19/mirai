@@ -61,22 +61,25 @@ class Magi2SageRuntime:
                 or bool(training.lazy_sparse_attention_backward)
                 or str(training.fp4_training_recipe).strip().lower() != "off"):
             raise ValueError("MAGI-2 SAGE requires ordinary activation and backward execution.")
+        pingpong = memory.weight_residency_strategy == "layer_pingpong"
+        if pingpong and preset != "attn_router_routed_experts":
+            raise ValueError("MAGI-2 SAGE layer_pingpong requires packed expert LoRA.")
         if preset == "attn_router_routed_experts":
             main = str(memory.moe_gemm_backend).strip().lower()
             forward = str(memory.moe_gemm_backend_forward).strip().lower() or main
             dx = str(memory.moe_gemm_backend_dx).strip().lower() or main
-            if (str(memory.frozen_weight_quantization).strip().lower() != "fp8"
+            if (str(memory.frozen_weight_quantization).strip().lower() not in {"fp8", "nf4", "nvfp4"}
                     or not (bool(memory.quantize_experts_on_load) or bool(memory.frozen_weight_packed_state_path))
                     or str(memory.moe_kernel_backend).strip().lower() not in {"auto", "grouped"}
-                    or forward != "bmm" or dx != "bmm"
+                    or {forward, dx} - {"bmm", "torch_grouped"}
                     or str(memory.moe_routed_gemm).strip().lower() != "disabled"
                     or str(memory.expert_weight_access).strip().lower() not in {"auto", "full_dequant"}
                     or int(memory.expert_dequant_chunk_size) != 0
                     or str(memory.router_quantization).strip().lower() != "disabled"
                     or bool(memory.microbatch_weight_cache) or bool(memory.packed_bitplane_streaming)
-                    or (bool(memory.frozen_weight_packed_state_path)
+                    or (not pingpong and bool(memory.frozen_weight_packed_state_path)
                         and str(memory.packed_state_preload).strip().lower() == "off")):
-                raise ValueError("MAGI-2 SAGE packed LoRA requires resident FP8 experts and BMM execution.")
+                raise ValueError("MAGI-2 SAGE packed LoRA requires FP8, NF4 or NVFP4 experts and explicit grouped execution.")
             if (str(adapter.expert_selection).strip().lower() != "all"
                     or bool(adapter.use_lora_fa) or bool(adapter.use_dora) or int(adapter.condenser_rank) != 0
                     or int(adapter.rank_schedule_start) != 0 or int(adapter.rank_schedule_end) != 0
@@ -137,9 +140,9 @@ class Magi2SageRuntime:
             if mask.shape != expected.shape or not torch.equal(mask.bool(), expected):
                 raise ValueError("MAGI-2 SAGE requires prefix-valid text masks.")
         if (type(model) is not native.Transformer or type(model.block) is not native.TransformerBlock
-                or not model.training or model.block.gradient_checkpointing
+                or not model.training
                 or not getattr(pipeline, "_adapter_configured", False)):
-            raise ValueError("MAGI-2 SAGE requires the native LoRA training transformer without checkpointing.")
+            raise ValueError("MAGI-2 SAGE requires the native LoRA training transformer.")
         if (any(parameter.device != latents.device for parameter in model.parameters())
                 or any(buffer.device != latents.device for buffer in model.buffers())):
             raise ValueError("MAGI-2 SAGE requires transformer tensors on the latent device.")
@@ -208,9 +211,22 @@ class Magi2SageRuntime:
         from mirai.core.models.magi2_preview.pipeline import LowRankWeight
         from mirai.core.models.magi2_preview.quantized_experts import (
             MAGI2_ROUTED_EXPERT_TENSOR_NAMES, Magi2PackedExpertStore, magi2_expert_store,
+            MAGI2_NF4_CODE_FIELDS, MAGI2_NF4_GROUP_FIELDS, Magi2Nf4ExpertStore,
         )
         from torch.nn.utils import parametrize
 
+        from mirai.core.models.compressed_weights.packed.layer_residency import PackedLayerPingPongResidency
+
+        block = self.pipeline.transformer.block
+        residency = getattr(block, "_mirai_layer_residency", None)
+        memory = self.config.memory
+        if memory.weight_residency_strategy == "layer_pingpong":
+            if (type(residency) is not PackedLayerPingPongResidency or residency.device != device
+                    or residency.active is not None or residency.poisoned or residency.disk is not None
+                    or residency is not getattr(self.pipeline.transformer, "_mirai_layer_residency", None)):
+                raise ValueError("MAGI-2 SAGE requires idle, host-backed layer_pingpong.")
+        elif residency is not None:
+            raise ValueError("Unexpected MAGI-2 SAGE layer residency.")
         stores = getattr(self.pipeline, "_expert_stores", None)
         names = {f"{name}.moe_mlp" for name, _ in layers}
         if type(stores) is not dict or set(stores) != names:
@@ -235,30 +251,51 @@ class Magi2SageRuntime:
                 "W_up": (module.local_flatten_num_experts, module.d_head, module.d_expert),
                 "W_down": (module.local_flatten_num_experts, module.d_expert, module.d_head),
             }
-            if (type(store) is not Magi2PackedExpertStore or stores[f"{name}.moe_mlp"] is not store
-                    or store.quant_format != "fp8" or not store.is_fully_loaded()
+            fmt = memory.frozen_weight_quantization
+            expected_type = Magi2Nf4ExpertStore if fmt == "nf4" else Magi2PackedExpertStore
+            if type(store) is not expected_type or store.quant_format != fmt:
+                raise ValueError("MAGI-2 SAGE packed format mismatch.")
+            expected = ({f"{key}_{suffix}" for key in expected_shapes
+                         for suffix in MAGI2_NF4_GROUP_FIELDS + MAGI2_NF4_CODE_FIELDS}
+                        if fmt == "nf4" else store.expected_buffers())
+            layer_id = None if residency is None else block._pingpong_ids.get(int(name.split(".")[2]))
+            if layer_id is not None:
+                if (store._layer_residency is not residency or store._layer_residency_id != layer_id
+                        or layer_id not in residency.host_slabs or store._buffers
+                        or residency.host_slabs[layer_id].requires_grad):
+                    raise ValueError("Invalid MAGI-2 SAGE packed layer binding.")
+                fields = residency.layout.fields if residency.layer_views is None else residency.layer_views[layer_id][0]
+                buffers = {key.removeprefix(store._layer_prefix) for key in fields if key.startswith(store._layer_prefix)}
+            else:
+                if store._layer_residency is not None:
+                    raise ValueError("Unexpected streamed MAGI-2 SAGE expert store.")
+                buffers = set(store._buffers)
+            if (stores[f"{name}.moe_mlp"] is not store or not store.is_fully_loaded()
                     or getattr(store, "_packed_range_reader", None) is not None
                     or store.expert_weight_access != "full_dequant" or store.expert_dequant_chunk_size != 0
                     or store.num_groups != module.local_flatten_num_experts
                     or store._shapes != expected_shapes
-                    or set(store._buffers) != store.expected_buffers()
+                    or buffers != expected
                     or any(value is None or value.device != device or value.requires_grad or not value.is_contiguous()
                            for value in store._buffers.values())
                     or any(True for _ in store.parameters())):
-                raise ValueError("MAGI-2 SAGE requires complete, frozen, device-resident FP8 expert stores.")
+                raise ValueError("MAGI-2 SAGE requires complete, frozen, packed expert stores.")
             backend = getattr(module, "_mirai_moe_kernel_backend", None)
             if (type(backend) is not Magi2QuantizedGroupedMoEBackend
                     or type(backend.plan) is not Magi2GroupedMoEPlan
-                    or backend.plan != Magi2GroupedMoEPlan("bmm", "bmm", "disabled")
+                    or backend.plan != Magi2GroupedMoEPlan(
+                        memory.moe_gemm_backend_forward or memory.moe_gemm_backend,
+                        memory.moe_gemm_backend_dx or memory.moe_gemm_backend,
+                    )
                     or backend.token_chunk_size != 0 or backend.expert_autograd != "standard"
-                    or backend.activation_backend != "torch" or backend.cpu_expert_max_tokens
+                    or backend.activation_backend not in {"torch", "triton"} or backend.cpu_expert_max_tokens
                     or backend.cpu_roofline_profile is not None or backend.cpu_fp8 is not None
                     or backend.int8_expert_checkpoint or backend.int8_expert_checkpoint_offload
                     or backend.int8_expert_checkpoint_lz4 or backend.int8_expert_checkpoint_bitpack
                     or backend.fused_formats or backend._packed_graph_cache is not None
                     or backend._paged_graph_provider is not None
-                    or any(value != ("bmm", "bmm") for value in backend._resolved.values())):
-                raise ValueError("MAGI-2 SAGE requires the resident packed BMM autograd backend.")
+                    or any(value != (backend.plan.forward_backend, backend.plan.dx_backend) for value in backend._resolved.values())):
+                raise ValueError("MAGI-2 SAGE requires the packed grouped autograd backend.")
             adapters = getattr(module, "_mirai_expert_lora", None)
             if type(adapters) is not nn.ModuleDict or set(adapters) != set(MAGI2_ROUTED_EXPERT_TENSOR_NAMES):
                 raise ValueError("MAGI-2 SAGE requires all three packed expert LoRA projections.")
@@ -314,7 +351,16 @@ class Magi2SageRuntime:
                         output, args[1], coords, varlen, valid, batch_size, pad_size,
                     )
                 handles.append(layer.register_forward_hook(capture_write))
-            yield writes
+            # Native non-reentrant checkpoint replay runs after these hooks are removed.
+            block = pipeline.transformer.block
+            if getattr(block, "_mirai_layer_residency", None) is not None:
+                block._mirai_sage_writes = writes
+                try:
+                    yield writes
+                finally:
+                    del block._mirai_sage_writes
+            else:
+                yield writes
         finally:
             for handle in handles:
                 handle.remove()

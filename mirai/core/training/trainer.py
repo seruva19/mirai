@@ -89,17 +89,6 @@ class Trainer:
                 f"pipeline construction:\n{joined}"
             )
         validate_native_backend_availability(config, entrypoint="trainer")
-        _obj_name = str(getattr(config.training, "objective", "flow_matching")).strip().lower()
-        if _obj_name in {
-            "dpo_offline",
-            "offline_teacher_distill",
-            "videorepa",
-            "velocity_diff",
-        }:
-            raise ValueError(
-                f"training.objective='{_obj_name}' is not yet wired into the runtime trainer "
-                "or real-model cache dumpers; fail-closed."
-            )
         model_cls = provider.require_pipeline_type()
         strategy_cls = StrategyRegistry.get(config.strategy.type)
         self.loss_fn = LossRegistry.get(config.training.loss_function)
@@ -182,6 +171,11 @@ class Trainer:
                 ),
                 auto_record=False,
             )
+        if getattr(runtime_setup, "replay", None) is not None:
+            self.objective.replay = runtime_setup.replay
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(config.training.seed) + 10_004)
+                runtime_setup.replay.configure(self.objective, self.pipeline)
         self._place_objective_trainables()
         self._activation_offload_session = prepare_activation_offload(
             pipeline=self.pipeline,

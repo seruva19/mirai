@@ -197,6 +197,14 @@ class LadderSideNetwork(nn.Module):
         state_aligned = state.to(device=target_device, dtype=target_dtype)
         return block(hidden_detached, state_aligned)
 
+    def tap(self, index, hidden, state):
+        indices = self.config.tapped_layer_indices()
+        if index not in indices:
+            return state
+        if state is None:
+            state = self.init_state(hidden)
+        return self.step(indices.index(index), hidden, state)
+
     def finalize(self, state: torch.Tensor, *, target_dtype: torch.dtype) -> torch.Tensor:
         if self.runtime_scale == 0.0:
             return torch.zeros(
@@ -278,3 +286,16 @@ class LadderSideNetwork(nn.Module):
                     f"got {tensor.dtype}, expected {target.dtype}."
                 )
         self.load_state_dict(module_state, strict=strict)
+
+
+def attach_ladder(model, config, layers, width):
+    if config.ladder_side_mode == "standalone":
+        model.requires_grad_(False)
+    side = LadderSideNetwork(LadderSideConfig(
+        num_layers=layers, hidden_size=width, side_dim=config.ladder_side_dim,
+        stride=config.ladder_side_stride, dropout=config.ladder_side_dropout,
+    ))
+    model._mirai_ladder_side = side.to(device=next(model.parameters()).device)
+    model._mirai_ladder_side_mode = config.ladder_side_mode
+    return {"mode": config.ladder_side_mode, "stride": config.ladder_side_stride,
+            "dim": config.ladder_side_dim, "dropout": config.ladder_side_dropout}

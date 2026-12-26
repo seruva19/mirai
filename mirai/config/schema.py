@@ -434,6 +434,10 @@ class InferenceConfig:
     diffusion_cache_stable_threshold: float = 0.0
     diffusion_cache_stability_delta: float = 0.0
     diffusion_cache_linear_forecast: bool = False
+    diffusion_cache_mode: str = "auto"
+    diffusion_cache_teacache_coefficients: tuple[float, ...] = (1.0, 0.0)
+    diffusion_cache_magcache_ratios: tuple[float, ...] = ()
+    diffusion_cache_retention_steps: int = 1
     diffusion_cache_forecast_order: int = 1
     resident_first_enabled: bool = False
     resident_first_max_dropped_mass: float = 0.0
@@ -511,6 +515,32 @@ class InferenceConfig:
                 raise ConfigError(f"inference.diffusion_cache_{key} must be finite and nonnegative.")
         if type(self.diffusion_cache_linear_forecast) is not bool:
             raise ConfigError("inference.diffusion_cache_linear_forecast must be a boolean.")
+        mode = self.diffusion_cache_mode
+        if mode not in ("auto", "drift", "taylorseer", "teacache", "magcache"):
+            raise ConfigError("Invalid inference.diffusion_cache_mode.")
+        if mode != "auto" and not self.diffusion_cache_threshold > 0:
+            raise ConfigError("Explicit diffusion cache modes require a positive diffusion_cache_threshold.")
+        if mode in ("teacache", "magcache", "drift") and (high or self.diffusion_cache_linear_forecast):
+            raise ConfigError("Adaptive thresholds and forecasts require auto or taylorseer mode.")
+        if mode in ("teacache", "magcache") and self.sparse_cache_coupling != "off":
+            raise ConfigError("Accumulated caching requires sparse_cache_coupling='off'.")
+        if type(self.diffusion_cache_retention_steps) is not int or self.diffusion_cache_retention_steps < 1:
+            raise ConfigError("diffusion_cache_retention_steps must be a positive integer.")
+        if self.diffusion_cache_retention_steps != 1 and mode not in ("teacache", "magcache"):
+            raise ConfigError("Retention requires teacache or magcache mode.")
+        for name, required, default in (
+            ("diffusion_cache_teacache_coefficients", "teacache", (1., 0.)),
+            ("diffusion_cache_magcache_ratios", "magcache", ()),
+        ):
+            values = getattr(self, name)
+            if (not isinstance(values, (tuple, list)) or (required == "teacache" and not values)
+                    or any(type(v) not in (int, float) or not math.isfinite(v)
+                           or (required == "magcache" and v < 0) for v in values)
+                    or (mode != required and tuple(values) != default)):
+                raise ConfigError(f"Invalid inference.{name} for {mode} mode.")
+            setattr(self, name, tuple(map(float, values)))
+        if mode == "taylorseer":
+            self.diffusion_cache_linear_forecast = True
         if delta and not high:
             raise ConfigError("diffusion_cache_stability_delta requires diffusion_cache_stable_threshold.")
         if high and high <= self.diffusion_cache_threshold:
@@ -671,6 +701,7 @@ class TrainingSection:
     max_steps: int = 100
     loss_function: str = "mse"
     objective: str = "flow_matching"
+    offline_lineage_path: str = ""
     offline_cache_path: str = ""
     dpo_beta: float = 100.0
     videorepa_weight: float = 0.0
@@ -995,6 +1026,7 @@ class MemoryConfig:
     tape_sac_recompute_moe_act: bool = False
     tape_sac_dependency_search: bool = False
     frozen_weight_quantization: str = "none"
+    non_expert_quantization: str = "none"
     nvfp4_scale_rule: str = "standard"
     frozen_weight_quantization_strategy: str = "disabled"
     # Empty inherits frozen_weight_quantization for a separate refiner DiT.
@@ -1010,6 +1042,8 @@ class MemoryConfig:
     quantization_block_size: int = 64
     weight_residency_strategy: str = "disabled"
     stream_disk_keep_blocks_resident: bool = field(default=False, kw_only=True)
+    packed_pinned_host_layers: int | None = field(default=None, kw_only=True)
+    packed_host_ring_slots: int = field(default=2, kw_only=True)
     packed_vram_resident_layers: int = field(default=0, kw_only=True)
     packed_vram_budget_gib: float = field(default=0.0, kw_only=True)
     stream_disk_direct_shards: bool = False
@@ -1139,6 +1173,8 @@ class MemoryConfig:
     residency_unified_boundary_budget: bool = False
 
     def __post_init__(self) -> None:
+        if self.non_expert_quantization not in ("none", "fp8", "nf4"):
+            raise ConfigError("memory.non_expert_quantization must be none, fp8 or nf4.")
         if type(self.tape_sac_recompute_moe_act) is not bool:
             raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
         if type(self.tape_sac_dependency_search) is not bool:
@@ -1149,6 +1185,14 @@ class MemoryConfig:
             raise ConfigError("memory.stream_disk_keep_blocks_resident must be a boolean.")
         if self.stream_disk_keep_blocks_resident and str(self.weight_residency_strategy).strip().lower() != "stream_disk":
             raise ConfigError("memory.stream_disk_keep_blocks_resident requires stream_disk.")
+        host = self.packed_pinned_host_layers
+        slots = self.packed_host_ring_slots
+        if host is not None and (type(host) is not int or host < 0):
+            raise ConfigError("memory.packed_pinned_host_layers must be a nonnegative integer.")
+        if type(slots) is not int or slots < 1:
+            raise ConfigError("memory.packed_host_ring_slots must be a positive integer.")
+        if (host is not None or slots != 2) and self.weight_residency_strategy.strip().lower() != "layer_pingpong":
+            raise ConfigError("Packed host layer and ring settings require layer_pingpong.")
         layers = self.packed_vram_resident_layers
         budget = self.packed_vram_budget_gib
         if type(layers) is not int or layers < 0:
@@ -1444,6 +1488,10 @@ class TrainingConfig:
                 "diffusion_cache_stable_threshold",
                 "diffusion_cache_stability_delta",
                 "diffusion_cache_linear_forecast",
+                "diffusion_cache_mode",
+                "diffusion_cache_teacache_coefficients",
+                "diffusion_cache_magcache_ratios",
+                "diffusion_cache_retention_steps",
                 "diffusion_cache_forecast_order",
                 "resident_first_enabled",
                 "resident_first_max_dropped_mass",
@@ -2147,6 +2195,7 @@ class TrainingConfig:
             "max_steps",
             "loss_function",
             "objective",
+            "offline_lineage_path",
             "offline_cache_path",
             "dpo_beta",
             "videorepa_weight",
@@ -2821,6 +2870,7 @@ class TrainingConfig:
             "tape_sac_recompute_moe_act",
             "tape_sac_dependency_search",
             "frozen_weight_quantization",
+            "non_expert_quantization",
             "nvfp4_scale_rule",
             "frozen_weight_quantization_strategy",
             "refiner_frozen_weight_quantization",
@@ -2834,6 +2884,8 @@ class TrainingConfig:
             "quantization_block_size",
             "weight_residency_strategy",
             "stream_disk_keep_blocks_resident",
+            "packed_pinned_host_layers",
+            "packed_host_ring_slots",
             "packed_vram_resident_layers",
             "packed_vram_budget_gib",
             "stream_disk_direct_shards",
@@ -4327,6 +4379,7 @@ class TrainingConfig:
             max_steps=int(training_table.get("max_steps", 100)),
             loss_function=str(training_table.get("loss_function", "mse")),
             objective=str(training_table.get("objective", "flow_matching")),
+            offline_lineage_path=str(training_table.get("offline_lineage_path", "")),
             offline_cache_path=str(training_table.get("offline_cache_path", "")),
             dpo_beta=float(training_table.get("dpo_beta", 100.0)),
             videorepa_weight=float(training_table.get("videorepa_weight", 0.0)),
@@ -5151,6 +5204,9 @@ class TrainingConfig:
         if type(graph_tokens) is not int or not 0 <= graph_tokens <= 8192:
             raise ValueError("memory.flashinfer_graph_max_tokens must be an integer in [0, 8192].")
         # Resolve the canonical frozen-weight quantization selector.
+        non_expert = str(memory_table.get("non_expert_quantization", "none")).strip().lower()
+        if non_expert != "none" and model.type != "magi2-preview":
+            raise ConfigError("memory.non_expert_quantization supports fp8 or nf4 only for MAGI-2 Preview.")
         _fwq_raw = str(memory_table.get("frozen_weight_quantization", "none")).strip().lower()
         _nvfp4_scale_rule = str(memory_table.get("nvfp4_scale_rule", "standard")).strip().lower()
         if _nvfp4_scale_rule not in {"standard", "4over6_mse", "4over6_mae", "tile16"}:
@@ -5204,6 +5260,7 @@ class TrainingConfig:
             tape_sac_recompute_moe_act=tape_sac_recompute_moe_act,
             tape_sac_dependency_search=memory_table.get("tape_sac_dependency_search", False),
             frozen_weight_quantization=_fwq_raw,
+            non_expert_quantization=non_expert,
             nvfp4_scale_rule=_nvfp4_scale_rule,
             frozen_weight_quantization_strategy=_fwq_strategy,
             refiner_frozen_weight_quantization=_refiner_fwq_raw,
@@ -5223,6 +5280,8 @@ class TrainingConfig:
                 memory_table.get("weight_residency_strategy", "disabled")
             ),
             stream_disk_keep_blocks_resident=memory_table.get("stream_disk_keep_blocks_resident", False),
+            packed_pinned_host_layers=memory_table.get("packed_pinned_host_layers"),
+            packed_host_ring_slots=memory_table.get("packed_host_ring_slots", 2),
             packed_vram_resident_layers=memory_table.get("packed_vram_resident_layers", 0),
             packed_vram_budget_gib=memory_table.get("packed_vram_budget_gib", 0.0),
             stream_disk_direct_shards=memory_table.get("stream_disk_direct_shards", False),
@@ -5500,6 +5559,17 @@ class TrainingConfig:
             or cecar_predictor_path
         ):
             raise ConfigError("Speculative expert prefetch requires oled_temporal and excludes competing expert policies.")
+        if memory_cfg.weight_residency_strategy.strip().lower() == "layer_pingpong":
+            if adapter.ladder_side_enabled and adapter.ladder_side_mode != "standalone":
+                raise ConfigError("layer_pingpong requires standalone ladder side tuning.")
+            if (model.type != "magi2-preview" or memory_cfg.frozen_weight_quantization not in {"nf4", "nvfp4"}
+                    or not memory_cfg.frozen_weight_packed_state_path or memory_cfg.packed_vram_budget_gib
+                    or training.blocks_to_swap or inference_blocks_to_swap or training.compile
+                    or memory_cfg.moe_capture_packed_compute_island):
+                raise ConfigError(
+                    "layer_pingpong requires MAGI-2 packed NVFP4 or NF4, blocks_to_swap=0, no VRAM budget, "
+                    "torch.compile or CUDA graph capture."
+                )
         if temporal_lookahead == 2 and (
             temporal_device_policy != "oled_temporal" or learned_expert_prefetch or spec_prefetch_path
             or recovery_path or cecar_predictor_path or inference_moe_token_chunk_size
@@ -6000,6 +6070,10 @@ class TrainingConfig:
                 diffusion_cache_stable_threshold=inference_table.get("diffusion_cache_stable_threshold", 0.0),
                 diffusion_cache_stability_delta=inference_table.get("diffusion_cache_stability_delta", 0.0),
                 diffusion_cache_linear_forecast=inference_table.get("diffusion_cache_linear_forecast", False),
+                diffusion_cache_mode=inference_table.get("diffusion_cache_mode", "auto"),
+                diffusion_cache_teacache_coefficients=inference_table.get("diffusion_cache_teacache_coefficients", (1.0, 0.0)),
+                diffusion_cache_magcache_ratios=inference_table.get("diffusion_cache_magcache_ratios", ()),
+                diffusion_cache_retention_steps=inference_table.get("diffusion_cache_retention_steps", 1),
                 diffusion_cache_forecast_order=inference_table.get("diffusion_cache_forecast_order", 1),
                 resident_first_enabled=inference_table.get("resident_first_enabled", False),
                 resident_first_max_dropped_mass=inference_table.get("resident_first_max_dropped_mass", 0.0),

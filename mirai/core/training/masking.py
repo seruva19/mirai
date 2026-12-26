@@ -437,3 +437,62 @@ def build_token_mask_plan(
         mask_ratio=float(ratio),
         conditioning_token_counts=cond_counts,
     )
+
+
+class VideoMasking:
+    """Shared progress, checkpoint RNG and loss handling for patch-grid pipelines."""
+
+    def configure_maskdit(self, *, mask_ratio, unmasked_tail_fraction, seed):
+        self._mask_ratio, self._mask_tail = validate_maskdit_params(
+            mask_ratio=mask_ratio, unmasked_tail_fraction=unmasked_tail_fraction)
+        self._mask_rng = torch.Generator().manual_seed(seed + 7919)
+
+    def set_maskdit_progress(self, progress):
+        self._mask_progress = progress
+
+    def get_maskdit_rng_state(self):
+        return self._mask_rng.get_state() if hasattr(self, "_mask_rng") else None
+
+    def set_maskdit_rng_state(self, state):
+        if state is not None:
+            self._mask_rng.set_state(state)
+
+    def video_mask(self, video, patch, mask):
+        self._mask_plan = None
+        ratio = getattr(self, "_mask_ratio", 0.0)
+        if not ratio or not self.transformer.training:
+            return None
+        ratio = effective_maskdit_mask_ratio(ratio, progress=getattr(self, "_mask_progress", None),
+                                              unmasked_tail_fraction=self._mask_tail)
+        if not ratio:
+            return None
+        grid = tuple(n // p for n, p in zip(video.shape[-3:], patch))
+        protected = supervised = None
+        if mask is not None:
+            if mask.ndim == 2:
+                mask = mask[:, :video[0].numel()].reshape_as(video)
+            elif mask.ndim == 1:
+                mask = mask[:, None, None, None, None]
+            protected, supervised = derive_patch_masks_from_latent_loss_mask(
+                mask.expand_as(video), grid_shape=grid, patch_size=patch)
+        self._mask_video_shape = tuple(video.shape)
+        self._mask_plan = build_token_mask_plan(
+            batch_size=len(video), grid_shape=grid, patch_size=patch, mask_ratio=ratio,
+            protected_token_mask=protected, supervised_token_mask=supervised,
+            generator=self._mask_rng, device=video.device)
+        return self._mask_plan
+
+    def compute_token_masked_per_sample_loss(self, *, prediction, target, inputs, loss_fn):
+        plan = getattr(self, "_mask_plan", None)
+        if plan is None:
+            return None
+        raw = loss_fn(prediction, target)
+        mask = plan.latent_loss_mask(self._mask_video_shape, dtype=raw.dtype, device=raw.device)
+        if raw.ndim == 2:
+            mask = torch.nn.functional.pad(mask.flatten(1), (0, raw.shape[1]-mask[0].numel()), value=1)
+        if inputs.loss_mask is not None:
+            base = inputs.loss_mask
+            if base.ndim == 1:
+                base = base.reshape(len(base), *([1]*(raw.ndim-1)))
+            mask = mask * base
+        return (raw * mask).flatten(1).sum(1) / mask.flatten(1).sum(1).clamp_min(1)

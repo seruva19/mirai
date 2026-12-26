@@ -499,6 +499,10 @@ def set_vidu_s3_adapter_runtime(
 
 
 def _adapter_state(backbone):
+    side = getattr(backbone, "_mirai_ladder_side", None)
+    if side is not None:
+        for key, tensor in side.state_dict().items():
+            yield "_mirai_ladder_side." + key, tensor
     for name, module in backbone.named_modules():
         if isinstance(module, _ADAPTER_TYPES):
             for key, tensor in module.named_parameters(recurse=False):

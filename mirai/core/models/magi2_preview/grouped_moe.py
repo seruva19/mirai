@@ -2008,7 +2008,9 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
         else:
             ctx.save_for_backward(*saved)
         trace_grouped_save(ctx, "quantized_linear", ("routing",) * len(saved), *saved)
-        save_packed_reuse(ctx)
+        physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
+        if getattr(physical_store, "_layer_residency", None) is None:
+            save_packed_reuse(ctx)
         ctx.store = store
         ctx.key = str(key)
         ctx.dx_backend = dx_backend
@@ -2301,7 +2303,9 @@ class _SegmentedQuantizedExpertMlp(torch.autograd.Function):
         else:
             ctx.save_for_backward(x_sorted, offsets)
             trace_grouped_save(ctx, "segmented_mlp", ("activation", "routing"), x_sorted, offsets)
-        save_packed_reuse(ctx)
+        physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
+        if getattr(physical_store, "_layer_residency", None) is None:
+            save_packed_reuse(ctx)
         ctx.has_gather_replay = has_gather_replay
         ctx.gather_top_k = int(top_k)
         ctx.store = store
@@ -2537,7 +2541,9 @@ class _SegmentedRoutedQuantizedExpertMlp(torch.autograd.Function):
             output = torch.cat(outputs, dim=0)
         ctx.save_for_backward(x_rows, offsets, sorted_rows)
         trace_grouped_save(ctx, "routed_mlp", ("activation", "routing", "routing"), x_rows, offsets, sorted_rows)
-        save_packed_reuse(ctx)
+        physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
+        if getattr(physical_store, "_layer_residency", None) is None:
+            save_packed_reuse(ctx)
         ctx.store = store
         ctx.activation_backend = str(activation_backend)
         ctx.segments = segments
@@ -3115,6 +3121,8 @@ class Magi2QuantizedGroupedMoEBackend(Magi2GroupedMoEBackend):
         store = self._store(module)
         if type(store) not in {Magi2Nf4ExpertStore, Magi2PackedExpertStore}:
             raise Magi2GroupedMoEPolicyError("Relay requires a uniform packed expert store.")
+        if getattr(store, "_layer_residency", None) is not None:
+            raise Magi2GroupedMoEPolicyError("Relay requires permanently resident packed expert buffers.")
         if getattr(store, "_packed_range_reader", None) is not None:
             raise Magi2GroupedMoEPolicyError("Relay requires resident packed expert buffers, not a range reader.")
         if getattr(module, "_mirai_expert_alias_indices", None) is not None:
@@ -3999,7 +4007,7 @@ def attach_grouped_moe_backend(transformer: Any, backend: Magi2GroupedMoEBackend
         if isinstance(module, CoreMultiHeadMoE):
             if backend is not None:
                 backend.inspect_expert_layout(module)
-            if getattr(backend, "shared_expert_overlap", False):
+            if getattr(backend, "shared_expert_overlap", False) and getattr(transformer, "_mirai_layer_residency", None) is None:
                 store = magi2_expert_store(module)
                 view = getattr(store, "_packed_range_reader", None)
                 if not isinstance(view, PackedExpertRangeView) or not view.prefetch_enabled:

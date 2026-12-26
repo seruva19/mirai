@@ -22,9 +22,9 @@ defaults/<family>.toml  →  presets/<preset>.toml  →  your config.toml
 ```
 
 - The **defaults** file is chosen by the resolved model family's
-  `config_defaults_name` (falls back to `defaults/moe.toml`). It is loaded **only
-  when a `preset` is set**; a preset-less config is parsed as-is with dataclass
-  defaults filling the rest.
+  `config_defaults_name` (falls back to `defaults/moe.toml` when `model.type`
+  is unset). It is always loaded and merged underneath your config, whether or
+  not `preset` is set.
 - The **preset** is `presets/<preset>.toml`, selected by the root `preset` key.
 - Your file wins every conflict.
 
@@ -48,10 +48,11 @@ any layer.
    [`mirai/core/training/runtime/trainer.py`](mirai/core/training/runtime/trainer.py).
    Per-family
    rejection of memory features the resolved provider does not implement.
-   Example: `memory.frozen_weight_packed_state_path` requires
-   `frozen_weight_quantization = "int8"` **and** the family to declare the
-   `packed_frozen_weight_state` capability; otherwise it is rejected before model
-   construction.
+   Example: `memory.frozen_weight_packed_state_path` requires a supported
+   packed `frozen_weight_quantization` format (`fp8`, `int8`, `nf4`,
+   `gguf_iq4`–`gguf_iq1`, `mxfp8_e4m3`, `mxfp4`, `nvfp4`, or `w4a8`) **and**
+   the family to declare the `packed_frozen_weight_state` capability; otherwise
+   it is rejected before model construction.
 
 Legend used below: **opt-in** = default is off/false/none/0/disabled;
 **on** = active by default. "rc:" points to
@@ -536,6 +537,15 @@ compute, with the proxy, scheduler, and CFG blend outside capture.
 staging bytes, pinned host bytes, fixed tensor sizes, and allocator deltas for
 the current or most recent capture. The allocator deltas and workspace estimate
 are diagnostics. Total VRAM use also depends on allocations outside the graph.
+
+MAGI-2 Preview optionally accepts `audio_vae_path` under `[model.params.family_params]`.
+Set it to a local Stable Audio directory containing `model_config.json` and
+`model.safetensors` for experimental joint latent output and MP4 audio muxing
+with ffmpeg. Omit it for video-only output. Explicit `load_audio_vae()` uses
+`<model_path>/audio_vae` by default. Use `export_magi2_audio_wav(pipeline, audio_latents, path)`
+from `mirai.core.models.magi2_preview.audio_ab` for standalone PCM16. Zero
+audio tokens omit the track. Verify duration and synchronization on matched
+clips before use.
 
 ### `variant`
 
@@ -1616,7 +1626,7 @@ Trace-trained predictors also bind a versioned execution signature: per-layer ac
 
 Capture reports per-split cache-load counters and the trace records their per-visit deltas. `cpu_to_cuda_cache_load_subset` is reported only when all materialized INT8 and FP32 scale sources are on CPU and the target is CUDA; `cache_loads_only` otherwise. Even in the former case, these counters are incomplete: singleton and per-expert dequantization and paired INT8 dequantization can bypass them. A ready physical expert is not a promise that its weights will stay resident until execution. Do not equate logical hit counts, these byte counters, or predicted reuse with total H2D traffic.
 
-For independent parity checks, run `python -m pytest mirai/core/moe/contracts/cache_aware_router.py -q` on CPU, and on the configured exclusive SM80+ GPU run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py -q`. The CUDA contract compares outputs, routes, LRU order, and accounted transfer deltas on matched cold-start synthetic runs.
+For independent parity checks, run `python -m pytest mirai/core/moe/contracts/cache_aware_router.py -q` on CPU, and on an SM80+ CUDA GPU run `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest mirai/core/models/lingbot_video/contracts/cecar_trace_gpu.py -q`. The CUDA contract compares outputs, routes, LRU order, and accounted transfer deltas on matched cold-start synthetic runs.
 
 For a separate paired CUDA trace, use two configs identical except that baseline has `cecar_predictor_path=""` and candidate has the fitted path; both retain the same positive LRU cache capacity and model/adapter. Run each held-out prompt and seed in a fresh process with identical negative prompt, geometry, CFG, scheduler and steps, for example:
 
@@ -2482,13 +2492,41 @@ unconditional prediction. Values above one approximate CFG. The cache is
 local to the generation. Family-owned samplers may reject scheduling when
 they do not implement it.
 
+### `diffusion_cache_mode`
+
+Experimental. Default `"auto"` preserves drift caching and the existing adaptive
+and forecast switches. Explicit modes require a positive `diffusion_cache_threshold`.
+Use `"drift"` for fixed anchor reuse or `"taylorseer"` to enable forecasting.
+`"teacache"` applies a polynomial to the relative L1 change of consecutive
+input and timestep tensors. `"magcache"` sums absolute deviations of magnitude
+ratios from one. Both reuse whole predictions strictly below the threshold,
+reset on full evaluations and respect `diffusion_cache_max_reuse`. They require
+adaptive thresholds, forecasting, sparse coupling and block replay off.
+Compare matched seeds against uncached inference for quality, latency and peak memory.
+
+### `diffusion_cache_teacache_coefficients`
+
+Finite polynomial coefficients in descending order, default `[1.0, 0.0]`
+(identity). Calibrate on the actual input probes for the selected model and solver.
+
+### `diffusion_cache_magcache_ratios`
+
+Nonnegative finite array with one ratio per transition or per step (first
+entry ignored for per-step arrays). Default `[]` estimates the ratio from
+the two most recent full prediction L2 norms, requiring two initial evaluations.
+
+### `diffusion_cache_retention_steps`
+
+Positive integer, default `1`. TeaCache and MagCache always compute this many
+steps at each end of the trajectory.
+
 ### `diffusion_cache_threshold`
 
 - **Type:** nonnegative float
 - **Default:** `0.0`
 
 Experimental prediction reuse for native inference. Zero disables it.
-Positive values bound relative mean absolute change in the current inputs and
+In default drift mode positive values bound relative mean absolute change in the current inputs and
 timestep against the last computed anchor. A hit skips the denoiser for that
 step and reuses its prediction. Requires a compatible single-denoiser path,
 default CFG scheduling, and expert-feature caching off.
@@ -2854,8 +2892,8 @@ The model tensors,
 adapter scaling, cache topology and capacity, sampling scope, device and expert
 execution settings must match when the artifact is loaded. Changes or malformed
 artifacts fail closed. Verify with `python -m pytest
-mirai/core/moe/contracts/spec_prefetch.py -q` and, on the configured exclusive
-SM80+ GPU, `MIRAI_REMOTE_GPU_TESTS=1 python -m pytest
+mirai/core/moe/contracts/spec_prefetch.py -q` and, on an SM80+ CUDA GPU,
+`MIRAI_REMOTE_GPU_TESTS=1 python -m pytest
 mirai/core/moe/contracts/spec_prefetch_gpu.py -q`. Compare separate cold-start
 baseline and candidate runs with matching prompts, seeds and settings for
 routes, scores, output tensors, transferred bytes, latency, peak VRAM and peak
@@ -3645,7 +3683,7 @@ across runs sharing the directory. Exceeding either cap stops before payload I/O
 - **Type / default:** float / `0.0`
 - **Allowed / range:** finite value `>= 0`
 
-Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Phase P estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
+Host-memory budget in GiB for one layer-wise boundary window. `0` derives a conservative budget from the cgroup memory limit when available, otherwise from the built-in host-memory ceiling. Pre-capture planning estimates the window requirement before capture and fails closed when the estimate exceeds the budget. The key is inert when layer-wise accumulation is disabled.
 
 ### `layerwise_skip_frozen_prefix`
 
@@ -4073,7 +4111,7 @@ Loss function (registry) ([`flow_loss.py`](mirai/core/training/objectives/flow_l
 
 - **Type:** str
 - **Default:** `"flow_matching"`
-- **Allowed / range:** registry: `flow_matching`, `regression`, `sharp_moe_trajectory`
+- **Allowed / range:** registry: `flow_matching`, `regression`, `sharp_moe_trajectory`, `dpo_offline`, `offline_teacher_distill`, `videorepa`, `velocity_diff`
 
 Training objective. `sharp_moe_trajectory` is selected only with the SharpMoE policy described below and owns a recursive multi-timestep rollout (`objectives/*`).
 
@@ -4171,7 +4209,7 @@ Optional progress- or loss-conditioned timestep sampling schedule (`high_to_low`
 - **Default:** `0.0`
 - **Allowed / range:** `0.0` to `0.75`
 
-Opt-in provider-owned MaskDiT visual token masking fraction (`0.0` disables masking with bit-identical output). Supported only on families declaring `supports_token_masking()` (`magi2_preview`, `lingbot_video`); fail-closed with `layerwise_microbatch_window > 0` or sparse attention. Conditioning tokens (text, audio, I2V prefix frames) remain 100% visible while excluded from supervised loss. See [`masking.py`](mirai/core/training/masking.py).
+Opt-in provider-owned MaskDiT visual token masking fraction (`0.0` disables masking with bit-identical output). Supported only on families declaring `supports_token_masking()` (`magi2_preview`, `lingbot_video`, `agnes_video`, and trainable `vidu_s3` with `grid_velocity_1step`). Incompatible with `layerwise_microbatch_window > 0` or sparse attention. Conditioning tokens (text, audio, I2V prefix frames) remain 100% visible while excluded from supervised loss. See [`masking.py`](mirai/core/training/masking.py).
 
 ### `maskdit_unmasked_tail_fraction`
 
@@ -4187,7 +4225,34 @@ Fraction of final training progress (`progress >= 1.0 - maskdit_unmasked_tail_fr
 - **Default:** `""`
 - **Allowed / range:** path to a finalized sharded offline teacher/reference cache directory containing `manifest.json`
 
-Reserved directory path for `dpo_offline`, `offline_teacher_distill`, and `videorepa` (`repa_cosine`) objectives (currently fail-closed until trainer and real-model dumper wiring land). Empty string disables offline cache loading. See [`offline_teacher_cache.py`](mirai/core/persistence/offline_teacher_cache.py).
+Used by `dpo_offline`, `offline_teacher_distill`, and `videorepa`. Run
+`python -m scripts.dump_offline_cache --config train.toml --inputs samples --output-dir cache --consumer-kind teacher_velocity`
+with kind `dpo_pi_ref`, `teacher_velocity`, or `videorepa`, respectively.
+Each sample is a safetensors file named by sample ID with `latents` and `eps`
+of shape [1,C,T,H,W], a floating `timestep` of shape [1] in [0.00001,0.99999],
+`text_embeds` of shape [1,S,D], optional `text_mask` of shape [1,S], and
+`rejected_latents` matching the chosen latents for DPO. Replay uses one fixed
+realization per sample. Batches without IDs require unique latent digests.
+
+### `offline_lineage_path`
+
+- **Type:** str
+- **Default:** `""`
+- **Allowed / range:** JSON file required for offline objectives
+
+Supply independent `dataset_snapshot_id`, `conditioning_hash` (SHA-256),
+`preprocessing_sig`, and `vae_signature` with `vae_weights_sha256`, `latent_channels`,
+`spatial_stride`, `temporal_stride`, `channel_mean`, and `channel_std`. Use the same
+base snapshot and constant flow shift for dumping and training. To use a frozen
+teacher or DPO reference adapter, set `reference_adapter_sha256` and pass
+`--adapter teacher.pt` to the offline cache command. Replay requires
+unmasked text-to-video inputs. LingBot supports all four objectives.
+
+For Velocity-Diff also supply `edit_sha256` for the source adapter. Run
+`python -m scripts.dump_velocity_diff --config train.toml --inputs samples --adapter edit.pt --output-dir carriers`.
+For precomputed references use the teacher velocity command above with
+`--from-velocity-diff carriers` and the same inputs. Both commands accept
+`--dry-run` to validate inputs without loading a model or writing shards.
 
 ### `dpo_beta`
 
@@ -4209,7 +4274,7 @@ Scalar loss weight for offline VideoREPA cosine representation alignment (`repa_
 
 - **Type:** int
 - **Default:** `-1`
-- **Allowed / range:** `-1` (disabled) or `>= 0`
+- **Allowed / range:** `-1` (last block) or `>= 0`
 
 Transformer block index tapped for VideoREPA alignment features. See [`videorepa.py`](mirai/core/training/objectives/videorepa.py).
 
@@ -4789,22 +4854,24 @@ operand and its norm remain differentiable; rank-deficient sampled columns fail.
 The conditional pass also supplies the normal flow-matching loss.
 
 This reference requires `text_to_video`, `conditioning_dropout_p=0`, flow
-matching, no compilation or activation checkpointing, resident weights,
+matching, no compilation, resident weights and no checkpointing (with the MAGI-2 exceptions below),
 microbatch routing balance, zero router bias update rate, backward compaction
 off, no token chunking, routing-health monitor, dataset routing or custom policy,
 and no LoRA activation, rank or parameter dropout. MAGI-2 additionally requires
 complete media patches, nonempty conditional text, and ordinary activation and
 backward execution. Attention-only and attention/router LoRA use resident dense
 native experts. Routed-expert LoRA uses `adapter.target_preset="attn_router_routed_experts"`,
-resident FP8 expert stores (`memory.frozen_weight_quantization="fp8"`),
+frozen FP8, NF4 or NVFP4 expert stores. MAGI-2 supports standard non-reentrant
+gradient checkpointing. NF4 and NVFP4 also support host-backed `layer_pingpong`
+with a packed artifact. Resident experts are
 loaded before adapters via `memory.quantize_experts_on_load=true` or a resident
-`memory.frozen_weight_packed_state_path`,
-`memory.moe_kernel_backend="auto"` or `"grouped"`, and BMM for both forward and
-input gradients (for example `memory.moe_gemm_backend="bmm"`). Expert access must
+`memory.frozen_weight_packed_state_path`. Use
+`memory.moe_kernel_backend="auto"` or `"grouped"`, and explicit BMM or torch_grouped for forward and
+input gradients with torch or Triton activation (for example `memory.moe_gemm_backend="bmm"`). Expert access must
 be `"auto"` or `"full_dequant"` with zero dequantization chunk size. All expert
 LoRA factors must remain trainable, without expert selection, compact factors,
 condenser, LoRA-FA, timestep masks, or rank scheduling. The runtime validates
-the actual backend and store attached to every native MoE layer. Runtime expert
+the actual backend and store attached to every native MoE layer. Other expert
 streaming, caches, packed companion weights, stochastic or changing routing,
 and time-token layouts are unsupported. It does not run during inference or validation.
 Compare adapter baseline and candidate on held-out prompts, guidance scales,
@@ -4927,7 +4994,7 @@ rejected for that policy instance.
 
 Run the CPU contract with `python -m pytest mirai/core/training/policies/contracts/alto_deoscillation.py -q`
 and the CUDA contract with `python -m pytest mirai/core/training/policies/contracts/alto_deoscillation_gpu.py -q`
-on the configured GPU environment. For evaluation, compare paired hybrid runs
+on a CUDA GPU. For evaluation, compare paired hybrid runs
 with and without ALTO using the same seeds, batches and selected plan; record
 loss, selected and untouched rows, held-out quality, step time, peak VRAM and
 host RAM. No quality or resource improvement is established.
@@ -5267,6 +5334,11 @@ Learning rate ([`optimizer.py`](mirai/core/training/optim/optimizer.py), [`sched
 - **Allowed / range:** >=0
 
 Weight decay ([`optimizer.py`](mirai/core/training/optim/optimizer.py)).
+
+### `moe_weight_decay`
+
+Optional finite nonnegative float. Overrides `weight_decay` for MoE parameter
+groups. When omitted, these groups inherit the global weight decay.
 
 ### `weight_decay_filter`
 
@@ -5874,7 +5946,7 @@ Rank of every parallel expert's low-rank projection.
 - **Default:** `False`
 - **Allowed / range:** `true` / `false`
 
-Attach the opt-in Ladder-Side Tuning (LST) side network. In `standalone` mode gradients flow strictly through the side branch without backpropagating through the frozen transformer trunk; `combined` mode retains base adapter gradients. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
+Attach the opt-in Ladder-Side Tuning (LST) side network on MAGI-2, LingBot, Agnes, or trainable Vidu-S3 operations. In `standalone` mode gradients flow strictly through the side branch without backpropagating through the frozen transformer trunk; `combined` mode retains base adapter gradients. See [`ladder_side.py`](mirai/core/moe/adaptation/ladder_side.py).
 
 ### `ladder_side_mode`
 
@@ -6799,6 +6871,18 @@ implement it.
 
 Opt-in resolution from `config/defaults/hardware_tiers.toml`. `tiered` matches compute capability and total VRAM, then fills only unset expert chunk, shared device-residency budget, and compatible INT8 expert-cache budget. Explicit positive values win; unknown or unavailable CUDA hardware fails explicitly. The shipped table covers compute capability 8.0-10.9; a device outside that range matches no tier and `tiered` fails closed, so a named hardware profile states its memory keys explicitly.
 
+### `non_expert_quantization`
+
+- **Type:** str
+- **Default:** `"none"`
+- **Allowed / range:** `none`, `fp8`, `nf4`
+
+MAGI-2 Preview packs frozen grouped attention, dense MLP and shared/modality
+projections before LoRA injection. Router gates, embeddings, norms, output heads
+and adapters retain their own precision. NF4 requires bitsandbytes. This setting
+works with `stream_disk` and `layer_pingpong`. If the family option
+`companion_weight_quantization` is enabled, both enabled formats must agree.
+
 ### `frozen_weight_quantization`
 
 - **Type:** str
@@ -6887,7 +6971,7 @@ Quantization implementation strategy. `compressed_weights` supports every format
 - **Default:** `""`
 - **Allowed / range:** no control chars
 
-Prebuilt packed compressed-weight state path; requires the matching `frozen_weight_quantization` value and the `packed_frozen_weight_state` capability. Generic compressed experts use `mirai.compressed_weights.packed_state`; providers whose native expert layout cannot implement that tensor contract may declare their own versioned, lineage-checked artifact through the same capability. MAGI-2 Preview uses a manifest plus one NF4 safetensors shard per routed-expert layer so each input mapping can be released before the next layer is restored.
+Prebuilt packed compressed-weight state path; requires the matching `frozen_weight_quantization` value and the `packed_frozen_weight_state` capability. Generic compressed experts use `mirai.compressed_weights.packed_state`; providers whose native expert layout cannot implement that tensor contract may declare their own versioned, lineage-checked artifact through the same capability. MAGI-2 Preview uses a manifest plus one packed safetensors shard per routed-expert layer (`nf4`, `nvfp4`, or mixed precision) so each input mapping can be released before the next layer is restored.
 
 ### `expert_precision_plan_path`
 
@@ -6995,7 +7079,14 @@ Quant block size (nf4) (compressed_weights, [`specs.py`](mirai/core/moe/runtime/
 
 - **Type:** str
 - **Default:** `"disabled"`
-- **Allowed / range:** `disabled`, `block_swap`, `stream_disk`
+- **Allowed / range:** `disabled`, `block_swap`, `stream_disk`, `layer_pingpong`
+
+For MAGI-2, `layer_pingpong` keeps the first `packed_vram_resident_layers` expert layers resident and streams NF4, NVFP4 or mixed buckets through two device slots. Mixed artifacts use their declared base format and retain their rotation lineage. Budget pinned RAM separately from block staging. Requires zero block swaps and sequential execution without compilation or graph capture. Training supports a single backward per forward. Standalone Ladder Side-Tuning
+streams the frozen backbone only during forward. Layerwise accumulation holds
+each layer across the microbatch window in each sweep. Checkpoint segment
+reconstruction may require additional reads. Disk-tail reads rotate across
+the primary shard and matching copies listed in the manifest's local layout
+`shard_replicas` mapping. Telemetry counts replica submissions by path.
 
 Frozen transformer-block residency policy ([`device_placement.py`](mirai/core/training/residency/device_placement.py), [`block_swap.py`](mirai/core/training/residency/block_swap.py)). `block_swap` retains immutable staging tensors in RAM. `stream_disk` atomically writes each non-resident block to a safetensors-backed mapping under the run output directory, defaults to streaming every block when `training.blocks_to_swap=0`, and uses the same bounded forward/backward residency schedule. It requires `block_swap_transfer_strategy="per_tensor"`; trainable adapter tensors are never written into the immutable backing files. On Linux, `python scripts/tools/probe_hw.py --path <model-dir>` can measure storage and PCIe H2D throughput and emit a calibrated residency configuration snippet.
 
@@ -7017,12 +7108,43 @@ training swaps streams every block and zero inference swaps leaves that policy i
 - **Default:** `0`
 - **Allowed / range:** `0` through the packed layer count. Mutually exclusive with a positive `packed_vram_budget_gib`.
 
-Experimental MAGI-2 Preview prefix for a packed `stream_disk` artifact with
-a range reader. The first K expert layers load as resident buffers. Remaining
+MAGI-2 Preview prefix for `layer_pingpong` or a packed `stream_disk` artifact with
+a range reader. With `layer_pingpong`, K must leave at least one dynamic layer.
+With `stream_disk`, the first K expert layers load as resident buffers. Remaining
 layers use the configured stream and host cache. K equal to the layer count
 creates no reader. For a partial prefix with block swapping, use
 `block_residency_priority="index"`, disable adaptive swapping and leave at
 least K blocks resident. Block swapping can still move fully loaded stores.
+
+### `packed_pinned_host_layers`
+
+- **Type:** optional int
+- **Default:** unset
+- **Allowed / range:** nonnegative, only with `layer_pingpong`
+
+Keep H expert layers in pinned RAM immediately after the K resident layers.
+Omit H or cover the full suffix for static host residency. Smaller values
+enable experimental asynchronous shard reads for the remaining layers.
+Zero streams the entire suffix from disk. The staged reader uses positional
+reads with page-cache eviction where supported. Aligned artifacts can use
+`packed_stream_backend` set to `direct_io` or `io_uring` with the corresponding
+platform support. Compare step time and peak RSS
+against static residency with identical packed weights and prompts.
+
+### `packed_host_ring_slots`
+
+- **Type:** int
+- **Default:** `2`
+- **Allowed / range:** positive, only with `layer_pingpong`
+
+Each disk staging slot reserves one largest dynamic layer in pinned RAM.
+No slots are allocated without a disk tail. Two slots allow reads to overlap
+host-to-device copies. The pinned layer budget is at most H plus the slot
+count times the largest layer size, separate from runtime and model overhead.
+
+MAGI-2 packed export accepts `model.params.family_params.nf4_fuse_gate_up=true`
+for NF4 and NVFP4. NVFP4 retains each projection's independent scales and
+native orientation. Loading selects the paired projection from the manifest.
 
 ### `packed_vram_budget_gib`
 
@@ -7103,7 +7225,7 @@ entries. Oversize entries use the uncached path. This limit covers the cache's
 retained storage, not transient operations or total device memory.
 For a CUDA parity and peak-allocation probe, run
 `python -m pytest tests/test_microbatch_weight_cache.py::MicrobatchWeightCacheTests::test_gpu_formats_and_peak_memory_probe -q -s`
-in the configured GPU validation environment with bitsandbytes available.
+on a CUDA GPU with bitsandbytes available.
 That synthetic probe reports whole-fixture elapsed time, not a performance
 claim. For evaluation, compare paired native training runs using
 `scripts/train.py` with the same model, dataset snapshot, seed, accumulation,
@@ -7230,8 +7352,8 @@ For `expert_svd`, v2 entries additionally contain `representation` equal to
 and `Vt[rank,in]` factors. The `measurement` object contains
 `activation_dtype="torch.bfloat16"`, `rows`, `warmup`, and `repeats`.
 After loading the pipeline with pinned factors and binding its expert cache,
-capture measurements on the target GPU under the configured exclusive GPU
-lease (here `pipeline` is the loaded LingBot pipeline):
+capture measurements on a dedicated target GPU
+(here `pipeline` is the loaded LingBot pipeline):
 
 ```python
 import json

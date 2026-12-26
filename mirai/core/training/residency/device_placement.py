@@ -43,7 +43,7 @@ _DTYPE_BY_NAME = {
     "bfloat16": "bfloat16",
 }
 
-_RESIDENT_STRATEGIES = {"", "disabled", "none", "off"}
+_RESIDENT_STRATEGIES = {"", "disabled", "none", "off", "layer_pingpong"}
 
 _OFFLOADED_STRATEGIES = ("block_swap", "stream_disk")
 

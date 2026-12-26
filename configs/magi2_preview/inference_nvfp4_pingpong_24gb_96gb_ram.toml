@@ -1,0 +1,44 @@
+# Inference — 24 GiB VRAM / 96 GiB RAM (measured on SM120).
+# 6.547 s/step, 21.15 / 22.61 GiB VRAM, 84.23 GiB RSS, cos=0.9990, 99.74% of 96 GB full-VRAM speed.
+preset = "magi2_preview_offload"
+
+[model]
+path = "./models/MAGI-2-preview"
+attention_backend = "flex"
+hash_snapshot_contents = false
+
+[model.params.family_params]
+expert_nvfp4_native_layout = true
+expert_fused_fp4 = true
+refiner_config_path = ""
+refiner_subfolder = "refiner"
+refiner_attention_backend = "auto"
+
+[training]
+blocks_to_swap = 0
+
+[inference]
+task = "text_to_video"
+cfg_mode = "batched"
+stage_text_encoder_before_denoiser = true
+text_encoder_weight_quantization = "int8"
+keep_text_encoder_resident = false
+keep_vae_resident = false
+blocks_to_swap = 0
+
+[memory]
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
+moe_kernel_backend = "grouped"
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 512
+moe_activation_backend = "triton"
+weight_residency_strategy = "layer_pingpong"
+packed_state_preload = "off"
+packed_vram_resident_layers = 0
+minimum_system_memory_gib = 12.0
+max_pinned_host_gib = 4.0
+
+[logging]
+output_dir = "./outputs/magi2_preview_inference_nvfp4_pingpong_24gb_96gb_ram"

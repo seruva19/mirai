@@ -193,7 +193,10 @@ def _execute_packed_mlp(
             out=workspace.hidden, scratch=workspace.activation_scratch,
         )
         return project("W_down", hidden, workspace.output)
-    gate, up = project("W_gate", rows), project("W_up", rows)
+    if fields.get("W_gate_up"):
+        gate, up = project("W_gate_up", rows).chunk(2, dim=-1)
+    else:
+        gate, up = project("W_gate", rows), project("W_up", rows)
     hidden = _ConfiguredSwiGlu7.apply(gate, up, store.expert_weight_dtype("W_down"), activation_backend)
     return project("W_down", hidden)
 

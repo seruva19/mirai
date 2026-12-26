@@ -46,4 +46,4 @@ max_pinned_host_gib = 4.0
 output_dir = "./outputs/magi2_preview_lora_32gb"
 save_every_n_steps = 100
 sample_solver = "unipc"
-sample_frame_count = 33
+sample_frame_count = 57

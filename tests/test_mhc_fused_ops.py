@@ -18,6 +18,45 @@ from mirai.core.models.magi2_preview.fused_norm_ops import (
 )
 
 
+@pytest.mark.parametrize("streams", [1, 4])
+@pytest.mark.parametrize("mode", ["standalone", "coupled"])
+def test_magi2_ladder_streams(streams, mode):
+    from types import SimpleNamespace
+
+    from mirai.core.moe.adaptation.ladder_side import LadderSideConfig, LadderSideNetwork
+    from mirai.vendors.magi2_preview.model.magi2_preview import TransformerBlock
+
+    class FrozenLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.ones(8 * streams, dtype=torch.bfloat16))
+
+        def forward(self, x, *_):
+            return x + self.bias
+
+    block = TransformerBlock(SimpleNamespace(num_layers=0))
+    block.layers.append(FrozenLayer())
+    block.requires_grad_(False)
+    dispatcher = SimpleNamespace(_permute=lambda x: x, _inv_permute=lambda x: x)
+    x = torch.randn(13, 8 * streams)
+    args = (x, None, None, dispatcher, None)
+    base = block(*args)
+    side = LadderSideNetwork(LadderSideConfig(num_layers=1, hidden_size=8, side_dim=16))
+    block._mirai_ladder_side = side
+    block._mirai_ladder_side_mode = mode
+    actual = block(*args)
+    assert torch.equal(actual, base)
+    actual.float().square().sum().backward()
+    assert all(p.grad is None for p in block.layers.parameters())
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in side.parameters())
+    assert side.blocks[0].fc2.weight.grad.abs().sum() > 0
+    with torch.no_grad():
+        side.blocks[0].fc2.weight.fill_(0.1)
+        tap = base.reshape(13, streams, 8).mean(1)
+        delta = side.finalize(side.step(0, tap, side.init_state(tap)), target_dtype=base.dtype)
+        assert torch.equal(block(*args), base + delta.repeat(1, streams))
+
+
 def _reference_sinkhorn_knopp_affine(
     x: torch.Tensor,
     alpha: torch.Tensor,

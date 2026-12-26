@@ -326,3 +326,137 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
 
     def snapshot(self) -> dict[str, int]:
         return {**super().snapshot(), "stable_steps": self._stable, "forecasted": self._forecasts}
+
+
+class _AccumulatedPredictionCache(DiffusionPredictionCache):
+    """One lookup per solver step. Only dense evaluations reset the error budget."""
+
+    def __init__(self, *, threshold, max_reuse, steps, retention_steps=1):
+        super().__init__(threshold=threshold, max_reuse=max_reuse)
+        if type(steps) is not int or steps < 1 or type(retention_steps) is not int or retention_steps < 1:
+            raise ValueError("Cache steps and retention_steps must be positive integers.")
+        self.steps, self.retention = steps, retention_steps
+        self.visits = self.longest = 0
+        self.accumulated = self.total = 0.
+
+    def invalidate(self):
+        super().invalidate()
+        self.accumulated = 0.
+
+    def store(self, inputs, prediction):
+        super().store(inputs, prediction)
+        self.accumulated = 0.
+
+    def _error(self, inputs):
+        raise NotImplementedError
+
+    def lookup(self, inputs):
+        step = self.visits
+        self.visits += 1
+        if self._prediction is None:
+            return None
+        if len(inputs) != len(self._inputs) or any(
+            (a.shape, a.dtype, a.device) != (b.shape, b.dtype, b.device)
+            for a, b in zip(inputs, self._inputs)
+        ):
+            self.invalidate()
+            return None
+        if self.retention <= step < self.steps - self.retention and self._span < self.max_reuse:
+            error = self._error(inputs)
+            if math.isfinite(error):
+                self.accumulated += error
+                self.total += error
+                if self.accumulated < self.threshold:
+                    self._span += 1
+                    self.longest = max(self.longest, self._span)
+                    self.reused += 1
+                    return tuple(value.clone() for value in self._prediction)
+        self.invalidated += 1
+        self._prediction = None
+        self._inputs = ()
+        return None
+
+    def snapshot(self):
+        return {**super().snapshot(), "hits": self.reused, "misses": self.visits - self.reused,
+                "accumulated_resets": self.computed, "max_consecutive_skips": self.longest}
+
+
+class TeaCachePredictionCache(_AccumulatedPredictionCache):
+    """TeaCache (arXiv:2411.19108) using the supplied input and timestep probes."""
+
+    def __init__(self, *, coefficients: tuple[float, ...] = (1., 0.), **kwargs):
+        super().__init__(**kwargs)
+        if not coefficients or any(type(c) not in (int, float) or not math.isfinite(c) for c in coefficients):
+            raise ValueError("TeaCache requires finite polynomial coefficients.")
+        self.coefficients = tuple(coefficients)
+
+    def _error(self, inputs):
+        delta = scale = 0.
+        for new, old in zip(inputs, self._inputs, strict=True):
+            delta += (new.float() - old.float()).abs().sum()
+            scale += old.float().abs().sum()
+        drift = float(delta / scale.clamp_min(1e-8))
+        if not math.isfinite(drift):
+            return math.inf
+        value = 0.
+        for coefficient in self.coefficients:
+            value = value * drift + coefficient
+        self._inputs = tuple(v.detach().clone() for v in inputs)
+        return value
+
+    def snapshot(self):
+        return {**super().snapshot(), "accumulated_rel_l1": self.accumulated, "rescaled_drift_sum": self.total}
+
+
+class MagCachePredictionCache(_AccumulatedPredictionCache):
+    """MagCache (Zehong-Ma/MagCache), with optional online prediction norms."""
+
+    def __init__(self, *, mag_ratios: tuple[float, ...] = (), **kwargs):
+        super().__init__(**kwargs)
+        if (mag_ratios and len(mag_ratios) not in (self.steps, self.steps - 1)) or any(
+            type(r) not in (int, float) or not math.isfinite(r) or r < 0 for r in mag_ratios
+        ):
+            raise ValueError("MagCache requires a finite nonnegative ratio per step or transition.")
+        self.ratios = tuple(mag_ratios)
+        self._norm = self._ratio = None
+
+    def invalidate(self):
+        super().invalidate()
+        self._norm = self._ratio = None
+
+    def store(self, inputs, prediction):
+        if not self.ratios:
+            norm = math.sqrt(sum(float(v.float().square().sum()) for v in prediction))
+            self._ratio = norm / self._norm if self._norm else None
+            self._norm = norm
+        super().store(inputs, prediction)
+
+    def _error(self, inputs):
+        if not all(bool(torch.isfinite(v).all()) for v in inputs):
+            return math.inf
+        ratio = self.ratios[self.visits - 1 - (len(self.ratios) != self.steps)] if self.ratios else self._ratio
+        return math.inf if ratio is None else abs(1. - ratio)
+
+    def snapshot(self):
+        return {**super().snapshot(), "err_accum": self.accumulated, "magnitude_error_sum": self.total}
+
+
+def build_prediction_cache(config, steps: int) -> DiffusionPredictionCache:
+    mode = getattr(config, "diffusion_cache_mode", "auto")
+    common = dict(threshold=config.diffusion_cache_threshold, max_reuse=config.diffusion_cache_max_reuse)
+    retention = getattr(config, "diffusion_cache_retention_steps", 1)
+    if mode == "teacache":
+        return TeaCachePredictionCache(**common, steps=steps, retention_steps=retention,
+                                       coefficients=config.diffusion_cache_teacache_coefficients)
+    if mode == "magcache":
+        return MagCachePredictionCache(**common, steps=steps, retention_steps=retention,
+                                       mag_ratios=config.diffusion_cache_magcache_ratios)
+    high = getattr(config, "diffusion_cache_stable_threshold", 0.)
+    forecast = mode == "taylorseer" or getattr(config, "diffusion_cache_linear_forecast", False)
+    if high or forecast:
+        return AdaptivePredictionCache(
+            **common, steps=steps, stable_threshold=high, linear_forecast=forecast,
+            stability_delta=getattr(config, "diffusion_cache_stability_delta", 0.),
+            forecast_order=getattr(config, "diffusion_cache_forecast_order", 1),
+        )
+    return DiffusionPredictionCache(**common)

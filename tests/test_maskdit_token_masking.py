@@ -459,11 +459,10 @@ class MaskDiTContractTests(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(latents.grad).all()))
 
     def test_contract_validation_and_negative_gates(self) -> None:
-        # Providers capability gating: only magi2-preview and lingbot-video return True.
         self.assertTrue(get_model_family_provider("magi2-preview").supports_token_masking())
         self.assertTrue(get_model_family_provider("lingbot-video").supports_token_masking())
-        self.assertFalse(get_model_family_provider("agnes-video").supports_token_masking())
-        self.assertFalse(get_model_family_provider("vidu-s3").supports_token_masking())
+        self.assertTrue(get_model_family_provider("agnes-video").supports_token_masking())
+        self.assertTrue(get_model_family_provider("vidu-s3").supports_token_masking())
 
         # Valid config passes for lingbot-video and magi2-preview.
         for model_type in ("lingbot-video", "magi2-preview"):
@@ -478,16 +477,16 @@ class MaskDiTContractTests(unittest.TestCase):
             )
             validate_training_runtime_config(cfg)
 
-        # Unsupported families fail closed.
-        for bad_family in ("agnes-video", "vidu-s3"):
-            cfg = TrainingConfig.from_dict(
-                {
-                    "model": {"type": bad_family},
-                    "training": {"maskdit_mask_ratio": 0.5},
-                }
-            )
-            with self.assertRaises(ValueError):
-                validate_training_runtime_config(cfg)
+        cfg = TrainingConfig.from_dict({"model": {"type": "vidu-s3"},
+                                        "training": {"maskdit_mask_ratio": 0.5}})
+        with self.assertRaises(ValueError):
+            validate_training_runtime_config(cfg)
+        provider = get_model_family_provider("vidu-s3")
+        cfg.model.params.allow_distilled_training = True
+        cfg.model.params.vidu_s3_training_objective = "euler_2step"
+        self.assertFalse(provider.supports_token_masking(cfg))
+        cfg.model.params.vidu_s3_training_objective = "grid_velocity_1step"
+        self.assertTrue(provider.supports_token_masking(cfg))
 
         # MaskDiT x layerwise fails closed (both explicit window > 0 and default window = 0).
         for lw_override in (

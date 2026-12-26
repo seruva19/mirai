@@ -1,7 +1,5 @@
 """CLI dumper for unified sharded offline caches (dpo_pi_ref, teacher_velocity, videorepa).
 
-Currently supports synthetic fixture generation and ``--from-velocity-diff`` conversion.
-Real-model provider-backed inference dumping is not yet wired and fails closed.
 """
 
 from __future__ import annotations
@@ -50,6 +48,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional Velocity-Diff artifact dir to precompute recipient v_ref carriers.",
     )
+    from mirai.core.training.offline_dump import add_arguments
+    add_arguments(parser)
     return parser
 
 
@@ -189,18 +189,18 @@ def _dump_synthetic(args: argparse.Namespace) -> Path:
     return writer.finalize()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, provider=None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.synthetic and args.dry_run:
+        return 0
     if args.synthetic:
         manifest_path = _dump_synthetic(args)
         print(f"Wrote synthetic offline cache manifest: {manifest_path}")
         return 0
     if not args.config:
         raise SystemExit("--config is required when --synthetic is not set.")
-    raise NotImplementedError(
-        "Real-model offline cache dumping requires a loaded ModelFamilyProvider config; "
-        "use --synthetic for CPU/fixture validation."
-    )
+    from mirai.core.training.offline_dump import dump
+    return dump(args, args.consumer_kind, provider)
 
 
 if __name__ == "__main__":

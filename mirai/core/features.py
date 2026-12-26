@@ -12,6 +12,12 @@ import shlex
 from typing import Any, Callable, Iterable, Mapping, TypeVar
 
 
+class FeatureStatus(str, Enum):
+    EXPERIMENTAL = "experimental"
+    ADMITTED = "admitted"
+    PROMOTED = "promoted"
+
+
 class FeatureKind(str, Enum):
     GENERIC = "generic"
     MOE_POLICY = "moe_policy"
@@ -272,6 +278,7 @@ EXTENSION_KITS: dict[FeatureKind, ExtensionKit] = {
 class FeatureDescriptor:
     name: str
     kind: FeatureKind
+    status: FeatureStatus
     owner: str
     check: str
     invariants: tuple[FeatureInvariant, ...]
@@ -293,6 +300,7 @@ class FeatureDescriptor:
         return cls(
             name=str(payload["name"]).strip(),
             kind=FeatureKind(str(payload["kind"])),
+            status=FeatureStatus(payload.get("status")),
             owner=str(payload["owner"]).replace("\\", "/"),
             check=str(payload["check"]).strip(),
             invariants=tuple(
@@ -717,6 +725,21 @@ def validate_feature_catalog(
             )
 
     for feature in catalog:
+        if not isinstance(feature.status, FeatureStatus):
+            add(feature, "invalid_status", str(feature.status))
+        elif feature.status is FeatureStatus.PROMOTED:
+            evidence = Path(feature.promotion_evidence)
+            target = root / evidence
+            if not feature.promotion_evidence.strip():
+                add(feature, "missing_promotion_evidence", "promoted features require evidence")
+            elif (
+                evidence.parts[:2] != ("agent", "evidence")
+                or ".." in evidence.parts
+                or not target.resolve().is_relative_to(root.resolve() / "agent" / "evidence")
+            ):
+                add(feature, "invalid_promotion_evidence_path", feature.promotion_evidence)
+            elif not target.is_file():
+                add(feature, "missing_promotion_evidence", feature.promotion_evidence)
         if not feature.public_claims:
             add(
                 feature,

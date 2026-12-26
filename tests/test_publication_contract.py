@@ -155,7 +155,10 @@ class PublicationContractTests(unittest.TestCase):
                 "assets/mirai-logo-dark.png",
                 "assets/mirai-logo-light-transparent.png",
                 "assets/mirai-logo.png",
+                "AGENTS.md",
+                "agent/ADMISSION.md",
                 "agent/AGENTS.md",
+                "scripts/agent/config_ref.py",
                 "agent/architecture.json",
                 "configs/lingbot_video/train_bf16.toml",
                 "configs/magi2_preview/inference_offload.toml",
@@ -253,6 +256,7 @@ class PublicationContractTests(unittest.TestCase):
                 "architecture.py",
                 "calibrate_hetero_experts.py",
                 "check.py",
+                "config_ref.py",
                 "evaluate_agent_effectiveness.py",
                 "feature.py",
                 "probe_basa_attention.py",
@@ -354,15 +358,12 @@ class PublicationContractTests(unittest.TestCase):
 
     def test_user_documentation_boundary_is_explicit(self) -> None:
         self.assertFalse((ROOT / "docs").exists())
-        # AGENTS.md is the agent bootstrap adapter rather than user
-        # documentation; it resolves to the contract in agent/AGENTS.md.
-        bootstrap = {"AGENTS.md"}
         root_markdown = {
             relative for relative in _publication_relative_paths()
-            if "/" not in relative and relative.endswith(".md") and relative not in bootstrap
+            if "/" not in relative and relative.endswith(".md")
             and (ROOT / relative).is_file()
         }
-        self.assertEqual(root_markdown, {"README.md", "CONFIG_REFERENCE.md"})
+        self.assertEqual(root_markdown, {"AGENTS.md", "README.md", "CONFIG_REFERENCE.md"})
         architecture = json.loads(
             (ROOT / "agent" / "architecture.json").read_text(encoding="utf-8")
         )
@@ -380,6 +381,7 @@ class PublicationContractTests(unittest.TestCase):
             agent_files,
             {
                 "AGENTS.md",
+                "ADMISSION.md",
                 "architecture.json",
                 "checks.json",
                 "effectiveness.json",

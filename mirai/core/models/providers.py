@@ -151,6 +151,8 @@ class ModelFamilyProvider:
     asset_free_cache_encoding: bool = False
     runtime_backend_available: bool = True
     supports_training: bool = True
+    sage_checkpointing: bool = False
+    sage_layer_pingpong: bool = False
     max_reference_images: int = 0
     dora_supported: bool = False
     dataset_routing_policy: bool = False
@@ -725,6 +727,10 @@ class ModelFamilyProvider:
         _ = cfg
         return False
 
+    def offline_flow_shift(self, cfg: "TrainingConfig") -> float:
+        """Raw sigma for pipelines using direct linear interpolation."""
+        return 1.0
+
     def flow_convention(self) -> FlowConvention | None:
         return None
 
@@ -867,6 +873,8 @@ def adapter_toggle(
 ) -> Iterator[None]:
     """Context manager to temporarily disable an adapter when exactness is guaranteed."""
     provider = getattr(pipeline, "provider", None)
+    if provider is None and getattr(cfg, "model", None) is not None:
+        provider = get_model_family_provider(cfg.model.type)
     if provider is None or not callable(
         getattr(provider, "adapter_disable_is_exact", None)
     ):

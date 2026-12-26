@@ -1,3 +1,4 @@
+include AGENTS.md
 include CONFIG_REFERENCE.md
 include requirements-cu126.txt
 recursive-include assets *.png

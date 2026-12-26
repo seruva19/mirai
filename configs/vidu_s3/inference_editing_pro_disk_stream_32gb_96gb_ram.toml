@@ -1,4 +1,5 @@
 # Inference — 32 GiB VRAM / 96 GiB RAM (target, measured on SM120 and A100).
+# RTX PRO 6000 Blackwell (96 GiB): 10.66 s @ 6.50 GiB VRAM. Separate INT8 6B Refiner: 0.58 s @ 8.17 GiB VRAM.
 # Single-GPU Vidu-S3 Editing-Pro (125B/16B W4A8) + Refiner (6B INT8) disk-streaming inference profile.
 # Requires local offline weights under ./models/vidu-s3 (see model_support/vidu_s3.md).
 

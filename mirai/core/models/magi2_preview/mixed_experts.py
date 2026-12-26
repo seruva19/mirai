@@ -189,6 +189,14 @@ def build_magi2_precision_calibration_targets(
 
 
 class _Bf16Groups(nn.Module):
+    _layer_residency = None
+
+    def bind_layer_residency(self, residency, layer_id, prefix):
+        self._layer_residency = residency
+        self._layer_id = layer_id
+        self._field = prefix + "weight"
+        del self.weight
+
     def __init__(self, weight: torch.Tensor) -> None:
         super().__init__()
         self.register_buffer("weight", weight.to(torch.bfloat16).contiguous(), persistent=False)
@@ -197,8 +205,10 @@ class _Bf16Groups(nn.Module):
         reader = getattr(self, "_packed_range_reader", None)
         if reader is not None:
             return reader.get_slices_to_device("weight", group_ids[start:stop].tolist(), device=device, dtype=dtype)
-        selected = group_ids[start:stop].to(self.weight.device)
-        return self.weight.index_select(0, selected).to(device=device, dtype=dtype)
+        weight = (self._layer_residency.active_field(self._layer_id, self._field)
+                  if self._layer_residency is not None else self.weight)
+        selected = group_ids[start:stop].to(weight.device)
+        return weight.index_select(0, selected).to(device=device, dtype=dtype)
 
     def bind_packed_range_reader(self, reader) -> None:
         self._packed_range_reader = reader
@@ -213,6 +223,11 @@ class _Bf16Groups(nn.Module):
 class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
     """Compact format buckets with a stable mapping to the logical group IDs."""
     is_mixed_precision = True
+
+    def bind_layer_residency(self, residency, layer_id, prefix=""):
+        super().bind_layer_residency(residency, layer_id, prefix)
+        for name, bucket in self.buckets.items():
+            bucket.bind_layer_residency(residency, layer_id, f"buckets.{name}.")
 
     def bind_packed_range_reader(self, reader) -> None:
         super().bind_packed_range_reader(reader)
@@ -390,7 +405,10 @@ class Magi2MixedExpertStore(Magi2Nf4ExpertStore):
                         raise ValueError("Mixed MAGI-2 bucket shape or dtype mismatch.")
                     if fmt == "nf4":
                         _validate_nf4_bucket(key, fields, spec, bucket_shape, blocksize)
-                    bucket.restore_packed_state(descriptor=spec, buffers=fields, keys=(key,))
+                    bucket.restore_packed_state(
+                        descriptor=spec, buffers=fields, keys=(key,),
+                        _metadata_only=all(value.is_meta for value in fields.values()),
+                    )
                 store.buckets[name] = bucket
                 for position, index in enumerate(ids):
                     locations[index] = (name, position)

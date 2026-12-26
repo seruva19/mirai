@@ -360,8 +360,7 @@ class AsyncBlockSwapOrderingTests(unittest.TestCase):
             "torch.cuda.current_stream", return_value=_RecordingStream(log)
         ):
             manager.before_block(0)
-            # Release the block without clearing its record, the exact state the
-            # production failure reached.
+            # Release the block without clearing its prefetch record to test stale-record recovery.
             units[1].offload()
             manager.before_block(1)
         self.assertEqual(units[1].device, "cuda")

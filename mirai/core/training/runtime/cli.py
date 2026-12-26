@@ -14,7 +14,13 @@ from mirai.config.runtime_policy import (
 )
 
 
-def load_runtime_config(
+def load_runtime_config(config_path: str, *, entrypoint: str) -> tuple[Any, list[str]]:
+    cfg, notes = validate_runtime_config(config_path, entrypoint=entrypoint)
+    validate_native_backend_availability(cfg, entrypoint=entrypoint)
+    return cfg, notes
+
+
+def validate_runtime_config(
     config_path: str,
     *,
     entrypoint: str,
@@ -29,7 +35,6 @@ def load_runtime_config(
         entrypoint=entrypoint,
     )
     validate_runtime_compatibility(cfg, entrypoint=entrypoint)
-    validate_native_backend_availability(cfg, entrypoint=entrypoint)
     return cfg, runtime_policy_notes
 
 

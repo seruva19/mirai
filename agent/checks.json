@@ -1760,6 +1760,10 @@
       ]
     },
     {
+      "path": "tests/test_packed_layer_pingpong.py",
+      "checks": ["agent_validation", "compressed_weights", "model_family", "static"]
+    },
+    {
       "path": "tests/test_magi2_nf4_experts.py",
       "checks": [
         "agent_validation",
@@ -1919,6 +1923,7 @@
         ".github/",
         "agent/",
         "scripts/agent/check.py",
+        "scripts/agent/config_ref.py",
         "scripts/agent/evaluate_agent_effectiveness.py",
         "scripts/agent/feature.py",
         "scripts/agent/run_agent_evaluation.py",
@@ -1936,7 +1941,7 @@
         "every changed path resolves to an explicit validation owner",
         "generic core never imports a concrete model-family implementation",
         "contract routing preserves full expected-check recall and removes at least 80 percent of irrelevant checks",
-        "agent-system promotion requires paired hidden-contract evidence without architecture regression"
+        "paired policy evaluations detect hidden-contract and architecture regressions"
       ],
       "cost": "fast",
       "remote_gpu": false
@@ -2068,6 +2073,7 @@
         "scripts/tools/calibrate_streaming_precision.py"
       ],
       "commands": [
+        "python -m pytest tests/test_routed_gemm_autotune_pread.py tests/test_moe_lora_optimizations.py tests/test_packed_layer_pingpong.py -q",
         "python -m pytest tests/test_magi2_packed_reuse.py -k lossless_pages -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q",
         "python -m pytest mirai/core/moe/contracts/expert_svd.py -q",
@@ -2240,7 +2246,7 @@
         "mirai/core/training/optim/"
       ],
       "commands": [
-        "python -m pytest tests/test_optimizer_contract.py tests/test_lora_muon_hybrid.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q"
+        "python -m pytest tests/test_adamw_8bit_sr.py tests/test_optimizer_contract.py tests/test_lora_muon_hybrid.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q"
       ],
       "invariants": [
         "optional optimizer dependencies obey the configured fallback policy",
@@ -2296,7 +2302,7 @@
         "scripts/dump_velocity_diff.py"
       ],
       "commands": [
-        "python -m pytest mirai/core/training/runtime/contracts/compilation.py -q",
+        "python -m pytest tests/test_training_audit.py mirai/core/training/contracts/training_audit.py mirai/core/training/runtime/contracts/compilation.py -q",
         "python -m pytest mirai/core/training/policies/contracts/sage_cfg_alignment.py -q",
         "python -m pytest mirai/core/models/magi2_preview/contracts/sage_alignment.py -q",
         "python -m pytest mirai/core/models/magi2_preview/contracts/sage_runtime.py -k 'not native_policy_pairs_media' -q",
@@ -2317,7 +2323,7 @@
         "python -m pytest tests/test_cache_registration_lineage.py -q",
         "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_magi2_packed_reuse.py tests/test_tape_sac_moe_act_and_loss_spike.py -q",
         "python -m pytest tests/test_vidu_s3_qlora.py tests/test_vidu_s3_qlora_module.py tests/test_vidu_s3_w4a8_backward.py -q",
-        "python -m pytest tests/test_ladder_side_tuning.py tests/test_offline_teacher_cache.py tests/test_dpo_offline_objective.py tests/test_offline_distill_and_videorepa.py tests/test_velocity_diff_artifact.py tests/test_velocity_diff_consumer.py -q"
+        "python -m pytest tests/test_ladder_side_tuning.py tests/test_offline_teacher_cache.py tests/test_dpo_offline_objective.py tests/test_offline_distill_and_videorepa.py tests/test_velocity_diff_artifact.py tests/test_velocity_diff_consumer.py tests/test_offline_trainer.py tests/test_native_video_adaptation.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",
@@ -2463,7 +2469,7 @@
         "mirai/core/models/vidu_s3/"
       ],
       "commands": [
-        "python -m pytest tests/test_packed_moe_runtime.py -q",
+        "python -m pytest tests/test_mhc_fused_ops.py tests/test_magi2_inference_stages.py tests/test_packed_moe_runtime.py -q",
         "python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k magi2_cuda_dense_reference_with_lease -q",
         "python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex -q",
         "python -m pytest mirai/core/inference/contracts/nvfp4_sparse_attention_gpu.py -q",
@@ -2490,7 +2496,7 @@
         "python -m mirai.core.models.magi2_preview.contracts.refiner_fixed_attention_cuda",
         "python -m mirai.core.models.magi2_preview.contracts.refiner_weight_staging_cuda",
         "python -m mirai.core.models.magi2_preview.contracts.refiner_cuda_graph_cuda",
-        "python -m pytest tests/test_sparse_moe_contract.py tests/test_lingbot_native_inference.py tests/test_lingbot_lora_residency.py tests/test_magi2_preview_contract.py tests/test_magi2_attention_training.py tests/test_magi2_refiner_attention.py tests/test_magi2_nf4_experts.py tests/test_grouped_mm_chunking.py tests/test_snapshot_verification.py mirai/core/models/contracts/attention_backends.py mirai/core/models/lingbot_video/contracts/dynamic_flow_shift.py mirai/core/models/lingbot_video/contracts/refiner_stage.py -q",
+        "python -m pytest tests/test_sparse_moe_contract.py tests/test_lingbot_native_inference.py tests/test_lingbot_lora_residency.py tests/test_magi2_preview_contract.py tests/test_magi2_attention_training.py tests/test_magi2_refiner_attention.py tests/test_magi2_nf4_experts.py tests/test_packed_layer_pingpong.py tests/test_magi2_packed_stream.py tests/test_grouped_mm_chunking.py tests/test_snapshot_verification.py mirai/core/models/contracts/attention_backends.py mirai/core/models/lingbot_video/contracts/dynamic_flow_shift.py mirai/core/models/lingbot_video/contracts/refiner_stage.py -q",
         "python -m pytest tests/test_agnes_pipeline.py tests/test_agnes_sampler.py tests/test_agnes_packing.py tests/test_agnes_native_model.py tests/test_agnes_checkpoint.py tests/test_agnes_conditioning.py tests/test_agnes_adapter_lineage.py tests/test_agnes_e2e_contract.py tests/test_agnes_policy.py tests/test_agnes_precision.py mirai/core/models/agnes_video/contracts/_runtime.py mirai/core/models/agnes_video/contracts/report.py mirai/core/models/agnes_video/contracts/native_train_step.py mirai/core/models/agnes_video/contracts/native_inference.py -q",
         "python -m pytest tests/test_agnes_residency.py -q",
         "python -m mirai.core.models.agnes_video.contracts.native_train_step",

@@ -312,6 +312,17 @@ class PinnedHostStagingPool:
         if total_bytes <= 0:
             return 0
 
+        # A dense slab already has the destination layout. Skip storage discovery
+        # and let copy_into submit multiple capacity-sized chunks together.
+        if (
+            len(sources) == len(offsets) == 1 and offsets[0] == 0
+            and sources[0].is_contiguous() and sources[0].device.type == "cpu"
+            and sources[0].nbytes == total_bytes and flat_target.dtype == torch.uint8
+            and flat_target.is_contiguous() and flat_target.numel() >= total_bytes
+        ):
+            self.copy_into([sources[0]], [flat_target[:total_bytes]], stream=stream)
+            return (total_bytes + capacity - 1) // capacity
+
         source_views: list[tuple[Any, int, int]] = []
         run_first: Any = None
         run_storage: Any = None

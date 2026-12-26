@@ -1,0 +1,49 @@
+# Training — 32 GiB VRAM / 96 GiB RAM (measured on SM120).
+# 5.29 s/step steady (256x448x17, LoRA r=16, adamw_8bit_sr, K=7+2 slots), 27.91 / 28.58 GiB VRAM, 59.3 / 70.5 GiB RSS.
+preset = "magi2_preview_offload"
+
+[model]
+path = "./models/MAGI-2-preview"
+
+[training]
+gradient_checkpointing = "standard"
+blocks_to_swap = 0
+block_swap_mode = "sync"
+
+[optimizer]
+type = "adamw_8bit_sr"
+
+[adapter]
+type = "lora"
+target_preset = "attn_router"
+rank = 16
+alpha = 16.0
+
+[dataset]
+path = "./data/videos"
+auto_preprocess_cache = true
+preprocess_raw_media_to_pt = true
+enable_bucketing = true
+frame_buckets = [25]
+bucket_resolutions = ["256x448"]
+
+[memory]
+non_expert_quantization = "none"
+frozen_weight_quantization = "nvfp4"
+frozen_weight_quantization_strategy = "compressed_weights"
+frozen_weight_packed_state_path = "./models/magi2-preview-nvfp4"
+packed_state_preload = "off"
+moe_kernel_backend = "grouped"
+expert_weight_access = "chunked_dequant"
+expert_dequant_chunk_size = 256
+weight_residency_strategy = "layer_pingpong"
+packed_vram_resident_layers = 7
+minimum_system_memory_gib = 12.0
+# Block staging cap excludes the pinned NVFP4 suffix.
+max_pinned_host_gib = 4.0
+
+[logging]
+output_dir = "./outputs/magi2_preview_lora_nvfp4"
+save_every_n_steps = 100
+sample_solver = "unipc"
+sample_frame_count = 57

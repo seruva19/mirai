@@ -14,11 +14,12 @@ from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
 from mirai.core.training.residency import tensor_residency as residency
 
 
-def test_staged_expert_runs(tmp_path, monkeypatch):
-    values = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+@pytest.mark.parametrize("count", [16, 512])
+def test_staged_expert_runs(tmp_path, monkeypatch, count):
+    values = torch.arange(count * 16).byte().reshape(count, 16)
     path = tmp_path / "experts.safetensors"
     save_file({"experts": values}, path)
-    indices = tuple(range(16))
+    indices = tuple(range(count))
     stream = SimpleNamespace(device=torch.device("cpu"), cuda_stream=1)
     monkeypatch.setattr(StreamingPackedTensorMapping, "_cuda_stream", lambda *_: stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
@@ -46,6 +47,14 @@ def test_staged_expert_runs(tmp_path, monkeypatch):
 
     monkeypatch.setattr(torch, "empty", redirect(empty))
     monkeypatch.setattr(torch.Tensor, "to", redirect(to))
+    source_counts = []
+    copy = residency.PinnedHostStagingPool.copy_coalesced_into
+
+    def observe_copy(pool, sources, *args, **kwargs):
+        source_counts.append(len(sources))
+        return copy(pool, sources, *args, **kwargs)
+
+    monkeypatch.setattr(residency.PinnedHostStagingPool, "copy_coalesced_into", observe_copy)
     segments = []
     stage = residency.PinnedHostStagingPool._stage_coalesced_chunk
 
@@ -58,18 +67,20 @@ def test_staged_expert_runs(tmp_path, monkeypatch):
     def run(shared, budget):
         segments.clear()
         with StreamingPackedTensorMapping(
-            path, cache_capacity_bytes=4096, cache_expert_slices=True, staging_capacity_bytes=budget,
+            path, cache_capacity_bytes=values.nbytes * 2, cache_expert_slices=True, staging_capacity_bytes=budget,
             cache_eviction="static_pin" if shared else "s3_fifo", share_host_runs=shared,
             write_combined_staging=True, cuda_batch_copy=True,
         ) as reader:
             rows = reader._host_expert_slice_tensors("experts", indices)
-            assert len({row.untyped_storage().data_ptr() for row in rows}) == (1 if shared else 16)
+            assert len({row.untyped_storage().data_ptr() for row in rows}) == (1 if shared else count)
             before = reader.snapshot()
             for _ in range(2):
                 result = reader._get_slices_to_device_now("experts", indices, device="cuda")
-                torch.testing.assert_close(result.tensor, values)
+                assert torch.equal(result.tensor, values)
                 after = reader.snapshot()
                 delta = snapshot_delta(before, after)
+                if budget:
+                    assert source_counts.pop() == (1 if shared else count)
                 assert delta["h2d_write_combined"] is bool(budget)
                 assert delta["h2d_batch_submissions"] == int(bool(budget))
                 before = after
@@ -77,10 +88,10 @@ def test_staged_expert_runs(tmp_path, monkeypatch):
             assert reader.snapshot()["h2d_batch_submissions"] == reader.snapshot()["h2d_ops"] == 0
             return delta["h2d_ops"], sum(segments) // 2
 
-    assert run(True, 256) == (2, 2)
+    assert run(True, values.nbytes) == (2, 2)
     assert allocate.call_count == 2
-    assert run(False, 256) == (2, 16)
-    assert run(False, 0) == (16, 0)
+    assert run(False, values.nbytes) == (2, count)
+    assert run(False, 0) == (count, 0)
 
 
 @pytest.mark.parametrize("streamed", [False, True])

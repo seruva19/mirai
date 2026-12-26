@@ -2496,10 +2496,27 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 output = output.index_add(0, token_ids, weighted)
         return output.to(tokens.dtype)
 
+    def _replay_snapshot(self, names, *, submodules=()):
+        from mirai.core.moe.runtime.relay_recompute import snapshot_packed_buffers
+
+        snapshot, packed = snapshot_packed_buffers(
+            self,
+            attributes=(
+                "num_experts", "mirai_expert_mlp_spec", "_quant_format", "_nf4_meta", "_nf4_shapes",
+                "_microscaling_meta", "_packed_source", "_physical_weight_provider", "_expert_rotation_keys",
+                *(f"{name}_group_size" for name in names),
+            ),
+            submodules=submodules,
+            buffer_prefixes=tuple(f"{name}_" for name in names),
+        )
+        # Replay reads the saved generation, independent of the live device cache.
+        snapshot.configure_expert_device_cache(0.0)
+        return snapshot, packed
+
     def _run_gated_reference(self, tokens, top_scores, top_indices, policy):
         from mirai.core.models.adapters.lora_allocation import lora_scale
         from mirai.core.moe.runtime.fused_gated_moe import GatedLoRA, gated_moe_recompute
-        from mirai.core.moe.runtime.relay_recompute import RelayAdapterState, snapshot_packed_buffers
+        from mirai.core.moe.runtime.relay_recompute import RelayAdapterState
         from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
 
         backend = policy.moe_fused_gated_mlp_backend
@@ -2536,15 +2553,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise RuntimeError("Gated reference does not support expert LoRA masks.")
         names = tuple(self.projection_for_role(role) for role in ("gate", "up", "down"))
         shapes = {name: self.expert_weight_shape(name) for name in names}
-        attributes = (
-            "num_experts", "mirai_expert_mlp_spec", "_quant_format", "_nf4_meta", "_nf4_shapes",
-            "_microscaling_meta",
-            "_packed_source", "_physical_weight_provider", "_expert_rotation_keys",
-            *(f"{name}_group_size" for name in names),
-        )
-        snapshot, packed = snapshot_packed_buffers(
-            self, attributes=attributes, buffer_prefixes=tuple(f"{name}_" for name in names),
-        )
+        snapshot, packed = self._replay_snapshot(names)
         source = _PackedGatedSource(snapshot, packed, adapters, shapes)
         loras = []
         for name in names:
@@ -2572,7 +2581,6 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         from mirai.core.moe.runtime.relay_recompute import (
             RelayAdapterState,
             relay_per_expert,
-            snapshot_packed_buffers,
         )
         from mirai.core.moe.runtime.routed_gemm import RoutedGroupLayout
 
@@ -2591,15 +2599,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         if not self.is_fully_loaded():
             raise RuntimeError("Relay requires a complete packed expert generation.")
         adapters = RelayAdapterState.capture(self.expert_lora.values())
-        attributes = (
-            "num_experts", "mirai_expert_mlp_spec", "_quant_format", "_nf4_meta", "_nf4_shapes",
-            "_packed_source", "_physical_weight_provider", "_expert_rotation_keys",
-            *(f"{key}_group_size" for key in self.expert_mlp_spec.tensor_names),
-        )
-        snapshot, packed = snapshot_packed_buffers(
-            self, attributes=attributes, submodules=("expert_lora",),
-            buffer_prefixes=tuple(f"{key}_" for key in self.expert_mlp_spec.tensor_names),
-        )
+        snapshot, packed = self._replay_snapshot(self.expert_mlp_spec.tensor_names, submodules=("expert_lora",))
         executor = _CompressedRelayExecutor(snapshot, adapters)
         indices = top_indices.reshape(-1).long()
         if indices.numel() and (int(indices.min()) < 0 or int(indices.max()) >= self.num_experts):
@@ -4385,10 +4385,9 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dequantize two same-shaped keys (w1/w3) together when possible.
 
-        memory.moe_pair_dequant=false, or disabling
-        batched dequant and disables the paired path; the
-        fallback dequantizes each key separately (identical result to the
-        pre-pairing behaviour)."""
+        Setting ``memory.moe_pair_dequant=false`` or disabling batched
+        dequantization falls back to single-key dequantization with an
+        identical numerical result."""
         if (
             len(expert_indices) >= 1
             and resolve_moe_pair_dequant()

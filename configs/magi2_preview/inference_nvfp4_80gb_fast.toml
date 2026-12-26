@@ -1,4 +1,5 @@
-# Inference — 80–96 GiB VRAM / 160+ GiB RAM (unmeasured target).
+# Inference — 80–96 GiB VRAM / 160+ GiB RAM (measured on SM120).
+# RTX PRO 6000 Blackwell (96 GiB): ~4.45–5.11 s/it at 256×448, 57 frames, batched CFG.
 # Resident denoiser weights total 71.04 GiB (56.95 experts + 14.09 other blocks).
 preset = "magi2_preview_offload"
 

@@ -94,11 +94,20 @@ def _validate_config(config: Any) -> list[str]:
         errors.append("empty_text_embed must be finite")
     if str(config.training.objective).lower() != "flow_matching":
         errors.append("requires training.objective='flow_matching'")
-    if str(config.training.gradient_checkpointing).lower() != "off" or config.training.compile:
-        errors.append("requires checkpointing and compile to be off")
+    from mirai.core.models.providers import get_model_family_provider
+
+    provider = get_model_family_provider(config.model.type)
+    checkpoint = str(config.training.gradient_checkpointing).lower()
+    if config.training.compile or (checkpoint != "off" and not (
+        provider and provider.sage_checkpointing and checkpoint in {"standard", "on", "true"}
+    )):
+        errors.append("requires supported checkpointing and compile off")
     if str(config.memory.activation_checkpointing_policy).lower() != "none":
         errors.append("requires memory.activation_checkpointing_policy='none'")
-    if str(config.memory.weight_residency_strategy).lower() != "disabled" or int(config.training.blocks_to_swap):
+    strategy = str(config.memory.weight_residency_strategy).lower()
+    if int(config.training.blocks_to_swap) or (strategy != "disabled" and not (
+        provider and provider.sage_layer_pingpong and strategy == "layer_pingpong"
+    )):
         errors.append("requires resident weights")
     if str(config.model.params.moe_balance_scope).lower() != "microbatch" or float(config.model.params.moe_bias_update_rate) != 0:
         errors.append("requires microbatch routing balance and moe_bias_update_rate=0")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import partial
 import math
+import sys
 
 import pytest
 import torch
@@ -268,7 +269,7 @@ def test_empty_inputs_preserve_autograd_graph():
     assert q.grad is not None and k.grad is not None and qw.grad is not None and kw.grad is not None
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton E-09 decode test")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton FP8/FP4 decode test")
 def test_cuda_e09_real_triton_fp8_fp4_sign_bits_and_nan():
     triton = pytest.importorskip("triton")
     tl = pytest.importorskip("triton.language")
@@ -364,6 +365,17 @@ def test_cuda_fused_mhc_and_qk_rope_parity():
     assert torch.allclose(t_pre, r_pre, atol=1e-3, rtol=1e-3)
     assert torch.allclose(t_post, r_post, atol=1e-3, rtol=1e-3)
     assert torch.allclose(t_res, r_res, atol=1e-3, rtol=1e-3)
+
+    if sys.platform == "win32":
+        # The torch Q/K reference enters Inductor via torch.compile.
+        from torch._inductor.codecache import CacheBase
+
+        try:
+            CacheBase.get_system()
+        except ImportError as exc:
+            if exc.name != "triton.compiler.compiler" or "cannot import name 'triton_key'" not in str(exc):
+                raise
+            pytest.skip("Windows Inductor cannot import triton_key from the installed Triton compiler")
 
     for ro_dim in (128, 96):
         q_norm = MultiModalityRMSNorm(

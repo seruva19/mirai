@@ -55,6 +55,7 @@ class TrainerRuntimeSetup:
     compile_enabled: bool
     compile_warning: str
     compilation_session: CompilationSession
+    replay: Any = None
 
 
 def resolve_weight_residency_strategy(config: TrainingConfig) -> str:
@@ -65,26 +66,17 @@ def resolve_weight_residency_strategy(config: TrainingConfig) -> str:
         if int(config.training.blocks_to_swap) > 0:
             return "block_swap"
         return "disabled"
-    if requested not in {"disabled", "block_swap", "stream_disk"}:
+    if requested not in {"disabled", "block_swap", "stream_disk", "layer_pingpong"}:
         raise ValueError(
             "memory.weight_residency_strategy must be one of: "
-            "auto, disabled, block_swap, stream_disk."
+            "auto, disabled, block_swap, stream_disk, layer_pingpong."
         )
     return requested
 
 
 def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> TrainerRuntimeSetup:
-    _obj_name = str(getattr(getattr(config, "training", None), "objective", "flow_matching")).strip().lower()
-    if _obj_name in {
-        "dpo_offline",
-        "offline_teacher_distill",
-        "videorepa",
-        "velocity_diff",
-    }:
-        raise ValueError(
-            f"training.objective='{_obj_name}' is not yet wired into the runtime trainer "
-            "or real-model cache dumpers; fail-closed."
-        )
+    from mirai.core.training.objectives.replay import open_replay
+    replay = open_replay(config)
     runtime_policy_notes = list(
         apply_runtime_policy(
             config,
@@ -182,6 +174,7 @@ def initialize_trainer_runtime(*, config: TrainingConfig, pipeline: Any) -> Trai
         compile_enabled=compilation_session.enabled,
         compile_warning=compilation_session.warning,
         compilation_session=compilation_session,
+        replay=replay,
     )
 
 

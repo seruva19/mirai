@@ -692,6 +692,7 @@ class _ViduBlock(nn.Module):
         static_context=(),
         source=None,
         source_segment=None,
+        target_rope=None,
         source_kv=None,
         clean_condition=None,
         clean_table_index=None,
@@ -718,6 +719,8 @@ class _ViduBlock(nn.Module):
             source_kv = (sk, sv.clone(memory_format=torch.contiguous_format))
             source = self._finish(source, self._attention(sq, [source_kv], self_attention=True), sm)
         q, normalized_k, v, modulation = self._project(x, condition, table_index=table_index)
+        if target_rope is not None:
+            rope = target_rope
         q = apply_rotary_emb_3d(q, rope)
         k = apply_rotary_emb_3d(normalized_k, rope)
         context = [*history, (k, v)]
@@ -864,8 +867,22 @@ class ViduS3MoEBackbone(nn.Module):
         )
         return target_tokens, grid, rope, source_tokens, segment
 
-    def forward(self, hidden_states, timestep, caption_embeds, source_latents=None):
+    def forward(self, hidden_states, timestep, caption_embeds, source_latents=None, mask_plan=None):
+        if mask_plan is None:
+            return self._forward_grid(hidden_states, timestep, caption_embeds, source_latents)
+        # Rotary phases are shared across a batch, but each example keeps a different grid.
+        return torch.cat([self._forward_grid(hidden_states[i:i+1], timestep[i:i+1],
+            caption_embeds[i:i+1], None if source_latents is None else source_latents[i:i+1],
+            keep) for i, keep in enumerate(mask_plan.keep_indices)])
+
+    def _forward_grid(self, hidden_states, timestep, caption_embeds, source_latents, keep=None):
         x, grid, rope, source, segment = self._video_tokens(hidden_states, source_latents, 0)
+        target_rope = None
+        if keep is not None:
+            x = x.index_select(1, keep)
+            target_rope = rope._replace(cos=rope.cos[keep], sin=rope.sin[keep])
+        side = getattr(self, "_mirai_ladder_side", None)
+        state = None
         condition = self._condition(timestep, x.shape[0])
         caption = self.c_embed(caption_embeds)
         clean = self._condition(0.0, x.shape[0])
@@ -875,7 +892,7 @@ class ViduS3MoEBackbone(nn.Module):
             if checkpoint_blocks:
                 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-                step = partial(self._block_step, block, rope, segment, update_context)
+                step = partial(self._block_step, block, rope, target_rope, segment, update_context)
                 args = (x, caption, condition, clean)
                 if source is not None:
                     args += (source,)
@@ -884,14 +901,22 @@ class ViduS3MoEBackbone(nn.Module):
                     outputs = checkpoint(step, *args, use_reentrant=False)
             else:
                 outputs = self._block_step(
-                    block, rope, segment, update_context, x, caption, condition, clean, source
+                    block, rope, target_rope, segment, update_context, x, caption, condition, clean, source
                 )
             x, caption = outputs[:2]
             source = outputs[2] if len(outputs) == 3 else None
+            if side is not None:
+                state = side.tap(i, x, state)
+        if side is not None:
+            if self._mirai_ladder_side_mode == "standalone":
+                x = x.detach()
+            x = x + side.finalize(state, target_dtype=x.dtype)
+        if keep is not None:
+            x = x.new_zeros((1, rope.cos.shape[0], x.shape[-1])).index_copy(1, keep, x)
         return self._unpatch(x, grid, condition, hidden_states.dtype)
 
     @staticmethod
-    def _block_step(block, rope, segment, update_context, x, caption, condition, clean, source=None):
+    def _block_step(block, rope, target_rope, segment, update_context, x, caption, condition, clean, source=None):
         _, caption, _, caption_kv = block(
             None, clean, None, caption=caption, update_context=update_context
         )
@@ -900,6 +925,7 @@ class ViduS3MoEBackbone(nn.Module):
             condition,
             rope,
             static_context=(caption_kv,),
+            target_rope=target_rope,
             source=source,
             source_segment=segment,
             clean_condition=clean,
@@ -1004,6 +1030,8 @@ class ViduS3MoEBackbone(nn.Module):
             x.device,
         )
         cache_rotated = frame_index < cache.sink_frames
+        side = getattr(self, "_mirai_ladder_side", None)
+        state = None
         pending, source_kvs = [], []
         if checkpoint_blocks:
             from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
@@ -1049,6 +1077,12 @@ class ViduS3MoEBackbone(nn.Module):
                 source_kvs.append((outputs[4], outputs[5]))
             if commit_kv:
                 pending.append(current)
+            if side is not None:
+                state = side.tap(i, x, state)
+        if side is not None:
+            if self._mirai_ladder_side_mode == "standalone":
+                x = x.detach()
+            x = x + side.finalize(state, target_dtype=x.dtype)
         output = self._unpatch(x, grid, condition, target_latent.dtype)
         for i, (k, v) in enumerate(pending):
             cache.commit_frame(i, k, v, frame_index=frame_index, detach=False)

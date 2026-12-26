@@ -7,17 +7,31 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
 
-from mirai.vendors.qwen3_moe_fused.autotuning import (
-    GRID_FACTOR,
-    get_autotune_configs,
-    get_autotune_keys,
-    get_num_sms,
-    prune_configs,
-)
-from mirai.vendors.qwen3_moe_fused.forward import exceeds_smem_capacity, is_int_tensor
+    from mirai.vendors.qwen3_moe_fused.autotuning import (
+        GRID_FACTOR,
+        get_autotune_configs,
+        get_autotune_keys,
+        get_num_sms,
+        prune_configs,
+    )
+    from mirai.vendors.qwen3_moe_fused.forward import exceeds_smem_capacity, is_int_tensor
+
+    _HAS_TRITON = True
+except (ImportError, ModuleNotFoundError):
+    triton = None
+    tl = None
+    GRID_FACTOR = 1
+    get_autotune_configs = None
+    get_autotune_keys = None
+    get_num_sms = None
+    prune_configs = None
+    exceeds_smem_capacity = None
+    is_int_tensor = None
+    _HAS_TRITON = False
 
 from .dispatch_preprocess import build_dispatch_plan
 from .dispatch_ops import combine_routed_tokens, permute_routed_tokens
@@ -30,13 +44,18 @@ def _prune_expert_slice_configs(configs, args, **kwargs):
     return prune_configs(exceeds_smem_capacity, configs, adjusted, **kwargs)
 
 
-@triton.autotune(
-    configs=get_autotune_configs(),
-    key=get_autotune_keys(),
-    prune_configs_by={"early_config_prune": _prune_expert_slice_configs},
-    cache_results=True,
-)
-@triton.jit
+def _triton_autotune_decorator(fn):
+    if not _HAS_TRITON:
+        return fn
+    return triton.autotune(
+        configs=get_autotune_configs(),
+        key=get_autotune_keys(),
+        prune_configs_by={"early_config_prune": _prune_expert_slice_configs},
+        cache_results=True,
+    )(triton.jit(fn))
+
+
+@_triton_autotune_decorator
 def _grouped_gemm_expert_slice_kernel(
     x_ptr,
     w_ptr,
@@ -157,6 +176,8 @@ def grouped_gemm_expert_slice(
     dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Write one contiguous expert slice into a full sorted-layout output."""
+    if not _HAS_TRITON:
+        raise RuntimeError("Expert-sliced persistent GEMM requires Triton.")
     if not x.is_cuda or w.device != x.device or output.device != x.device:
         raise ValueError("Expert-sliced persistent GEMM requires one CUDA device.")
     if m_offsets.device != x.device or not is_int_tensor(m_offsets):

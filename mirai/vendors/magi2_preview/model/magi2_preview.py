@@ -31,8 +31,18 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-import triton
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
+    _HAS_TRITON = True
+except (ImportError, ModuleNotFoundError):
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+
+def _triton_jit(fn):
+    return triton.jit(fn) if _HAS_TRITON else fn
 from einops import rearrange, repeat
 try:
     from flash_attn_interface import flash_attn_3_cuda
@@ -297,7 +307,7 @@ class GroupedLinearBase(nn.Module):
         return _torch_grouped_linear(input, weight, bias, m_splits, gather_ids)
 
 
-@triton.jit
+@_triton_jit
 def _multi_head_rms_norm_fwd_kernel(
     x_ptr,
     out_ptr,
@@ -392,7 +402,7 @@ def _multi_head_rms_norm_fwd_op(
     return out
 
 
-@triton.jit
+@_triton_jit
 def _grouped_multi_head_rms_norm_fwd_kernel(
     x_ptr,
     out_ptr,
@@ -646,7 +656,7 @@ class MultiModalityRMSNorm(nn.Module):
         target_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         out_dtype = target_dtype if target_dtype is not None else x.dtype
-        if self.backend == "triton" and x.is_cuda and not _use_training_math():
+        if _HAS_TRITON and self.backend == "triton" and x.is_cuda and not _use_training_math():
             return _grouped_multi_head_rms_norm_triton(
                 x=x,
                 weight=self._weight_for_compute(),
@@ -696,7 +706,8 @@ class MultiModalityRMSNorm(nn.Module):
     ) -> torch.Tensor:
         out_dtype = target_dtype if target_dtype is not None else x.dtype
         if (
-            self.backend == "triton"
+            _HAS_TRITON
+            and self.backend == "triton"
             and self.num_patterns > 1
             and x.is_cuda
             and not _use_training_math()
@@ -1629,10 +1640,10 @@ MHCTensorTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _use_triton_backend(x: torch.Tensor, backend: str) -> bool:
-    return backend == "triton" and x.is_cuda and not _use_training_math()
+    return _HAS_TRITON and backend == "triton" and x.is_cuda and not _use_training_math()
 
 
-@triton.jit
+@_triton_jit
 def _sigmoid_affine_fwd_kernel(
     x_ptr,
     alpha_ptr,
@@ -1702,7 +1713,7 @@ def _sigmoid_affine(
     ).to(out_dtype)
 
 
-@triton.jit
+@_triton_jit
 def _sinkhorn_knopp_affine_fwd_kernel(
     x_ptr,
     alpha_ptr,
@@ -1844,7 +1855,7 @@ def _sinkhorn_knopp_affine(
             num_sk_iters=num_sk_iters,
             sk_eps=sk_eps,
             out_dtype=out_dtype,
-            use_triton=(backend in ("triton", "auto") and x.is_cuda),
+            use_triton=(_HAS_TRITON and backend in ("triton", "auto") and x.is_cuda),
         )
     if _use_triton_backend(x, backend):
         return _triton_sinkhorn_knopp_affine_forward(
@@ -1854,7 +1865,7 @@ def _sinkhorn_knopp_affine(
     return _sinkhorn_knopp(h, num_sk_iters, sk_eps).to(out_dtype)
 
 
-@triton.jit
+@_triton_jit
 def _apply_hpre_fwd_kernel(
     h_pre_ptr,
     x_ptr,
@@ -1925,14 +1936,14 @@ def _apply_hpre(h_pre: torch.Tensor, x: torch.Tensor, backend: str) -> torch.Ten
         from mirai.core.models.magi2_preview.fused_norm_ops import fused_mhc_apply_hpre
 
         return fused_mhc_apply_hpre(
-            h_pre, x, use_triton=(backend in ("triton", "auto") and x.is_cuda)
+            h_pre, x, use_triton=(_HAS_TRITON and backend in ("triton", "auto") and x.is_cuda)
         )
     if _use_triton_backend(x, backend):
         return _triton_apply_hpre_forward(h_pre, x)
     return torch.einsum("tn,tnc->tc", h_pre, x)
 
 
-@triton.jit
+@_triton_jit
 def _hyper_connect_fwd_kernel(
     res_ptr,
     out_ptr,
@@ -2067,7 +2078,7 @@ def _hyper_connect(
             out,
             h_post,
             h_res,
-            use_triton=(backend in ("triton", "auto") and res.is_cuda),
+            use_triton=(_HAS_TRITON and backend in ("triton", "auto") and res.is_cuda),
         )
     if _use_triton_backend(res, backend):
         return _triton_hyper_connect_forward(res, out, h_post, h_res)
@@ -3845,18 +3856,22 @@ class TransformerBlock(nn.Module):
                 x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
             if side_net is not None and side_tap_map is not None and index in side_tap_map:
                 tap_idx = side_tap_map[index]
+                # mHC stores streams side by side. Give each equal weight at a ladder tap.
+                tap = x.detach()
+                if tap.shape[-1] != side_net.config.hidden_size:
+                    tap = tap.unflatten(-1, (-1, side_net.config.hidden_size)).mean(dim=-2)
                 if side_standalone:
                     if side_grad_enabled:
                         with torch.enable_grad():
-                            side_state = side_net.step(tap_idx, x, side_state)
+                            side_state = side_net.step(tap_idx, tap, side_state)
                     else:
-                        side_state = side_net.step(tap_idx, x, side_state)
+                        side_state = side_net.step(tap_idx, tap, side_state)
                 elif not torch.is_grad_enabled():
-                    side_state = side_net.step(tap_idx, x, side_state)
+                    side_state = side_net.step(tap_idx, tap, side_state)
                 elif side_taps is not None:
                     if len(side_taps) <= tap_idx:
                         side_taps.extend([None] * (tap_idx + 1 - len(side_taps)))
-                    side_taps[tap_idx] = x.detach()
+                    side_taps[tap_idx] = tap
             if residual_replay is not None and index + 1 == residual_replay.stop:
                 residual_replay.finish(x)
         if side_net is not None:
@@ -3865,7 +3880,11 @@ class TransformerBlock(nn.Module):
                     if tap_hidden is not None:
                         side_state = side_net.step(tap_idx, tap_hidden, side_state)
             delta = side_net.finalize(side_state, target_dtype=x.dtype)
-            x = x + delta
+            if x.shape[-1] == delta.shape[-1]:
+                x = x + delta
+            else:
+                streams = x.unflatten(-1, (-1, delta.shape[-1]))
+                x = (streams + delta.unsqueeze(-2)).flatten(-2)
         x = modality_dispatcher._inv_permute(x)
         return x
 
@@ -4314,19 +4333,16 @@ def ep_undispatch(x: torch.Tensor, ep_group: dist.ProcessGroup) -> torch.Tensor:
 """Plain multi-head MoE forward implementation (inference only)."""
 
 
-import torch
-import triton
-
 # ═══════════════════════════════════════════════════════════════════════════
 #  SwiGLU7 device function
 # ═══════════════════════════════════════════════════════════════════════════
 
-SWIGLU7_ALPHA = tl.constexpr(1.702)
-SWIGLU7_LIMIT = tl.constexpr(7.0)
-SWIGLU7_BIAS = tl.constexpr(1.0)
+SWIGLU7_ALPHA = tl.constexpr(1.702) if _HAS_TRITON else 1.702
+SWIGLU7_LIMIT = tl.constexpr(7.0) if _HAS_TRITON else 7.0
+SWIGLU7_BIAS = tl.constexpr(1.0) if _HAS_TRITON else 1.0
 
 
-@triton.jit
+@_triton_jit
 def swiglu7_fwd_func(gate, up, out_dtype: tl.constexpr):
     """Clamped, weighted, biased SwiGLU (GPT-OSS variant). Returns hidden only.
 
@@ -4347,7 +4363,7 @@ def swiglu7_fwd_func(gate, up, out_dtype: tl.constexpr):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-@triton.jit
+@_triton_jit
 def binary_search_expert_id(
     cu_expert_tile_counts_ptr,
     tile_id,

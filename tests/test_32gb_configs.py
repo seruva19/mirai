@@ -43,11 +43,66 @@ def _resolved(path: Path, *, entrypoint: str):
 
 
 class ReleaseProfileConfigTests(unittest.TestCase):
+    def test_magi2_pingpong_inference_profiles(self):
+        for vram, ram, resident, host in ((32, 96, 5, None), (24, 96, 0, None), (24, 64, 0, 12)):
+            path = MAGI2_INFER.with_name(f"inference_nvfp4_pingpong_{vram}gb_{ram}gb_ram.toml")
+            with self.subTest(path=path):
+                config = _resolved(path, entrypoint="infer")
+                memory = config.memory
+                self.assertEqual(memory.weight_residency_strategy, "layer_pingpong")
+                self.assertEqual(memory.packed_vram_resident_layers, resident)
+                self.assertEqual(memory.packed_pinned_host_layers, host)
+                self.assertEqual(memory.packed_host_ring_slots, 2)
+                self.assertEqual(config.inference.blocks_to_swap, 0)
+                self.assertTrue(config.model.params.family_params["expert_fused_fp4"])
+                self.assertTrue(config.model.params.family_params["expert_nvfp4_native_layout"])
+
+    def test_magi2_disk_training_chunk(self):
+        path = MAGI2_TRAIN.with_name("train_nf4_disk_stream_24gb_64gb_ram.toml")
+        self.assertEqual(_resolved(path, entrypoint="train").memory.expert_dequant_chunk_size, 512)
+
+    def test_magi2_hybrid_session_residency(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mirai.core.inference import session
+        from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline
+
+        def build(pipeline):
+            model = torch.nn.Module()
+            model.block = torch.nn.Module()
+            model.block.layers = torch.nn.ModuleList(torch.nn.Linear(2, 2) for _ in range(36))
+            model.requires_grad_(False)
+            pipeline._resolved_packed_vram_resident_layers = pipeline._packed_vram_resident_layers
+            arch = SimpleNamespace(moe_config=SimpleNamespace(num_experts=3, top_k=1))
+            return SimpleNamespace(arch_config=arch), model, None
+
+        for path in (MAGI2_NVFP4_32, MAGI2_INFER.with_name("inference_nvfp4_disk_stream_24gb_64gb_ram.toml")):
+            with (
+                self.subTest(path=path),
+                patch("mirai.core.training.runtime.cli.validate_native_backend_availability"),
+                patch("mirai.core.training.trainer.validate_native_backend_availability"),
+                patch.object(Magi2PreviewPipeline, "_build_model", build),
+                patch.object(Magi2PreviewPipeline, "set_adapter_config",
+                             lambda pipe, cfg: setattr(pipe, "_adapter_configured", True)),
+                patch.object(Magi2PreviewPipeline, "_attach_moe_execution"),
+                patch.object(Magi2PreviewPipeline, "enable_quantized_frozen_weights"),
+            ):
+                result = session.InferenceSession.from_config(str(path), place_on_device=False)
+                self.assertFalse(result.pipeline._residency_request.enabled)
+                self.assertIsNone(result.pipeline._block_swap_manager)
+                result.close()
+                cfg = _resolved(path, entrypoint="infer")
+                cfg.inference.blocks_to_swap = 36
+                with patch.object(session, "load_runtime_config", return_value=(cfg, [])):
+                    with self.assertRaisesRegex(ValueError, "Hybrid packed VRAM"):
+                        session.InferenceSession.from_config(str(path), place_on_device=False)
+
     def test_magi2_packed_inference_profiles(self) -> None:
         for path, quant, swaps, layers, cache, chunk in (
             (MAGI2_INFER.with_name("inference_nvfp4_80gb_fast.toml"), "nvfp4", 0, 0, 0, 512),
-            (MAGI2_NVFP4_32, "nvfp4", 0, 14, 44, 512),
-            (MAGI2_INFER.with_name("inference_nvfp4_disk_stream_24gb_64gb_ram.toml"), "nvfp4", 0, 7, 32, 256),
+            (MAGI2_NVFP4_32, "nvfp4", 0, 10, 44, 512),
+            (MAGI2_INFER.with_name("inference_nvfp4_disk_stream_24gb_64gb_ram.toml"), "nvfp4", 0, 5, 32, 256),
             (MAGI2_INFER.with_name("inference_nf4_disk_stream_24gb_64gb_ram.toml"), "nf4", 24, 11, 30, 128),
         ):
             with self.subTest(config=path.name):
@@ -112,10 +167,11 @@ class ReleaseProfileConfigTests(unittest.TestCase):
                     self.assertEqual(reserve, 384.0)
                     self.assertIn("384 GiB free RAM reserve plus model and runtime allocations", header)
                     continue
-                for tier, hardware in (
-                    (24, "24 GiB VRAM / 64 GiB RAM"),
-                    (32, "32 GiB VRAM / 96 GiB RAM"),
-                    (80, "80–96 GiB VRAM / 160+ GiB RAM"),
+                for tier, ram, hardware in (
+                    (24, 96, "24 GiB VRAM / 96 GiB RAM"),
+                    (24, 64, "24 GiB VRAM / 64 GiB RAM"),
+                    (32, 96, "32 GiB VRAM / 96 GiB RAM"),
+                    (80, 160, "80–96 GiB VRAM / 160+ GiB RAM"),
                 ):
                     if hardware in header:
                         coverage.add((path.parent.name, entrypoint, tier))
@@ -123,11 +179,11 @@ class ReleaseProfileConfigTests(unittest.TestCase):
                 else:
                     self.fail(f"Unknown hardware tier in {header}")
                 if "gb_" in path.stem:
-                    suffix = {24: "_24gb_64gb_ram", 32: "_32gb_96gb_ram", 80: "_80gb_fast"}[tier]
+                    suffix = "_80gb_fast" if tier == 80 else f"_{tier}gb_{ram}gb_ram"
                     self.assertTrue(path.stem.endswith(suffix), f"{path.name} conflicts with {header}")
                 # Configured caps and free RAM reserves cannot establish peak host RSS or VRAM.
                 self.assertGreaterEqual(reserve, 0.0)
-                self.assertLess(reserve, {24: 64, 32: 96, 80: 160}[tier])
+                self.assertLess(reserve, ram)
                 if tier == 80:
                     phase = config.training if entrypoint == "train" else config.inference
                     if config.model.type == "vidu-s3":

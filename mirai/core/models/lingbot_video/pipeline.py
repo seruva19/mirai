@@ -891,6 +891,23 @@ class LingBotVideoModelFamilyProvider(ModelFamilyProvider):
     def supports_esft_expert_selection(self, cfg: TrainingConfig | None = None) -> bool:
         return cfg is None or str(cfg.adapter.type).strip().lower() == "selected_expert"
 
+    def adapter_disable_is_exact(self, cfg=None):
+        adapter = getattr(cfg, "adapter", None)
+        return bool(adapter is not None and adapter.type == "lora"
+                    and adapter.target_preset == "attn_only" and not adapter.train_router
+                    and not adapter.use_dora and not adapter.perft_e_enabled
+                    and not adapter.ladder_side_enabled and not adapter.condenser_rank
+                    and adapter.timestep_rank_schedule == "none"
+                    and not getattr(adapter, "target_modules", None))
+
+    def offline_flow_shift(self, cfg: TrainingConfig) -> float:
+        if cfg.model.params.flow_shift_mode != "constant":
+            raise ValueError("Offline replay requires a constant flow shift")
+        return float(cfg.model.params.flow_shift)
+
+    def supports_feature_tap(self, cfg=None):
+        return True
+
     def supports_token_masking(self, cfg: TrainingConfig | None = None) -> bool:
         _ = cfg
         return True
@@ -6407,6 +6424,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if enabled and phase is WeightResidencyExecutionMode.INFERENCE
             else None
         )
+
+    def feature_tap_width(self) -> int:
+        return int(self.transformer_config["hidden_size"])
 
     def get_block_swap_units(self) -> list[tuple[int, Any]]:
         return [(idx, block) for idx, block in enumerate(self.transformer.blocks)]

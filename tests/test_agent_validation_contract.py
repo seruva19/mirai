@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import re
 import subprocess
@@ -28,6 +30,7 @@ from scripts.agent.architecture import scan_dependency_rules
 from scripts.agent.evaluate_agent_effectiveness import REQUIRED_FIELDS
 from scripts.agent.evaluate_agent_effectiveness import _self_check as evaluator_self_check
 from scripts.agent.run_agent_evaluation import _ignore_copy, run_evaluation
+from scripts.agent.config_ref import run as run_config_ref
 from scripts.agent.feature import create_feature
 from mirai.core.features import load_feature_catalog
 from mirai.core.features import _defined_python_symbols
@@ -36,6 +39,7 @@ from mirai.core.features import EXTENSION_KITS
 from mirai.core.features import FeatureDescriptor
 from mirai.core.features import FeatureInvariant
 from mirai.core.features import FeatureKind
+from mirai.core.features import FeatureStatus
 from mirai.core.features import prove_default_path
 from mirai.core.features import prove_gradients
 from mirai.core.features import prove_native_execution
@@ -192,6 +196,50 @@ class AgentValidationContractTests(unittest.TestCase):
             _feature_owned_paths()["moe_routing"],
         )
 
+    def test_feature_status_and_evidence(self) -> None:
+        raw = json.loads((ROOT / "agent/features.json").read_text(encoding="utf-8"))
+        entry = raw["features"][0].copy()
+        entry.pop("status")
+        with self.assertRaises(ValueError):
+            FeatureDescriptor.from_mapping(entry)
+        with self.assertRaises(ValueError):
+            FeatureDescriptor.from_mapping(dict(entry, status="unknown"))
+        feature = FeatureDescriptor.from_mapping(dict(entry, status="promoted"))
+        for path, code in (
+            ("", "missing_promotion_evidence"),
+            ("agent/evidence/nonexistent.json", "missing_promotion_evidence"),
+            ("agent/features.json", "invalid_promotion_evidence_path"),
+            ("agent/evidence/../features.json", "invalid_promotion_evidence_path"),
+        ):
+            issues = validate_feature_catalog(
+                root=ROOT, catalog=[replace(feature, promotion_evidence=path)],
+                checks_path=ROOT / "agent/checks.json",
+            )
+            self.assertIn(code, {issue.code for issue in issues if issue.feature == feature.name})
+
+    def test_config_reference_commands(self) -> None:
+        text = (ROOT / "CONFIG_REFERENCE.md").read_text(encoding="utf-8")
+        heading = "### `weight_residency_strategy`"
+        for query in ("weight_residency_strat", "[memory]", "memory.weight_residency_strategy"):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(run_config_ref("lookup", text, query), 0)
+            self.assertIn(heading, output.getvalue())
+            self.assertIn('`"disabled"`', output.getvalue())
+            self.assertNotIn("### `preset`", output.getvalue())
+        with redirect_stdout(StringIO()):
+            self.assertEqual(run_config_ref("check", text), 0)
+        changed = text.replace(heading, "### `unknown_key`")
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(run_config_ref("check", changed), 1)
+        self.assertIn("missing [memory] weight_residency_strategy", output.getvalue())
+        self.assertIn("extra [memory] unknown_key", output.getvalue())
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(run_config_ref("scaffold", changed), 0)
+        self.assertIn(heading, output.getvalue())
+        self.assertIn("**Type:** str", output.getvalue())
+        self.assertIn('`"disabled"`', output.getvalue())
+        self.assertEqual(output.getvalue().count("### "), 1)
+
     def test_feature_symbols_must_be_real_python_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             owner = Path(tmp) / "owner.py"
@@ -248,6 +296,7 @@ class AgentValidationContractTests(unittest.TestCase):
     ) -> None:
         topology = FeatureDescriptor(
             name="topology_probe",
+            status=FeatureStatus.EXPERIMENTAL,
             kind=FeatureKind.ROUTING_TOPOLOGY,
             owner="mirai/core/moe/routing/topology_probe.py",
             check="moe_routing",
@@ -347,6 +396,8 @@ class AgentValidationContractTests(unittest.TestCase):
 
     def test_feature_cli_inspects_and_validates_catalog(self) -> None:
         for command in (
+            ["summary"],
+            ["lookup", "WEIGHT_RESIDENCY_STRATEGY"],
             ["inspect"],
             ["validate"],
             ["validate", "dispersive_representation_regularization"],
@@ -359,6 +410,16 @@ class AgentValidationContractTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+            payload = json.loads(result.stdout)
+            if command[0] == "summary":
+                for field in ("by_kind", "by_status", "default_off"):
+                    self.assertEqual(sum(payload[field].values()), payload["features"])
+                self.assertGreater(payload["config_keys"], 0)
+            elif command[0] == "lookup":
+                self.assertTrue(payload["features"])
+                for match in payload["features"]:
+                    self.assertIn("memory.weight_residency_strategy", match["config_keys"])
 
     def test_manifest_routes_reference_cases_with_bounded_noise(self) -> None:
         result = self_check()

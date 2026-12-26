@@ -1,4 +1,4 @@
-"""Autograd Functions, dispatch resolution, and ``CompressedLinear`` (pure move)."""
+"""Autograd Functions, dispatch resolution, and ``CompressedLinear``."""
 
 from __future__ import annotations
 

@@ -113,6 +113,10 @@ def bitwise_sigmoid_topk_reference(
     return chosen_scores[..., :top_k].to(logits.dtype), chosen[..., :top_k].to(torch.int64)
 
 
+def _next_power_of_2(n: int) -> int:
+    return 1 << max(0, int(n) - 1).bit_length()
+
+
 def sigmoid_topk(logits, bias, *, top_k: int, normalize: bool, norm_topk: int | None = None):
     heads, tokens, experts = logits.shape
     if experts >= (1 << 16):
@@ -130,8 +134,8 @@ def sigmoid_topk(logits, bias, *, top_k: int, normalize: bool, norm_topk: int | 
     if tokens:
         _router_kernel()[(heads * tokens,)](
             logits.contiguous(), bias.float().contiguous(), probabilities, indices,
-            tokens, experts, top_k, norm_topk, normalize, triton.next_power_of_2(experts),
-            triton.next_power_of_2(norm_topk), num_warps=4,
+            tokens, experts, top_k, norm_topk, normalize, _next_power_of_2(experts),
+            _next_power_of_2(norm_topk), num_warps=4,
         )
     return probabilities, indices
 

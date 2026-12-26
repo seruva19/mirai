@@ -11,6 +11,7 @@ from torch import nn
 
 from mirai.core.models.base import MemoryFeatureCapabilities, ModelExtensionCapabilities, SyntheticBatchSpec
 from mirai.core.models.native_video import NativeVideoPipeline, VideoLatentLayout
+from mirai.core.training.masking import VideoMasking
 from mirai.core.models.providers import ModelFamilyProvider, register_model_family_provider
 from mirai.core.models.agnes_video.checkpoints import iter_agnes_safetensors, load_agnes_pt_checkpoint
 from mirai.core.models.agnes_video.lora import AgnesLoRALinear, ModalityLoRALinear, adapter_modules
@@ -48,7 +49,7 @@ def agnes_default_negative_prompt() -> str:
     return _AGNES_DEFAULT_NEGATIVE_PROMPT
 
 
-class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
+class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
     owns_native_conditioned_sampling = True
     native_block_sparse_cfg_modes = ("sequential",)
     REQUIRED_BATCH_KEYS_BY_STRATEGY = {"text_to_video": ["audio_latents"], "image_to_video": ["audio_latents"]}
@@ -546,6 +547,12 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
             parent_name, _, leaf = name.rpartition(".")
             parent = self.transformer.get_submodule(parent_name) if parent_name else self.transformer
             setattr(parent, leaf, replacement)
+        if getattr(config, "ladder_side_enabled", False):
+            from mirai.core.moe.adaptation.ladder_side import attach_ladder
+            if config.ladder_side_mode == "standalone":
+                self.transformer.requires_grad_(False)
+            spec["ladder_side"] = attach_ladder(self.transformer.block, config,
+                self.runtime_config.num_layers, self.runtime_config.hidden_size)
         self._adapter_spec = spec
         self.set_lora_scale(self._lora_scale)
 
@@ -565,6 +572,9 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
 
     def set_lora_scale(self, scale):
         self._lora_scale = float(scale)
+        side = getattr(self.transformer.block, "_mirai_ladder_side", None)
+        if side is not None:
+            side.set_lora_scale(scale)
         for module in adapter_modules(self.transformer):
             if isinstance(module, ModalityLoRALinear):
                 module.runtime_scale = float(scale)
@@ -676,7 +686,20 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
             text = torch.nn.utils.rnn.pad_sequence(texts, batch_first=True)
         packed = pack_inputs(video, audio, text, audio_lengths=kwargs.get("audio_lengths"),
                              text_lengths=None if mask is None else mask.sum(dim=-1))
-        prediction = self.transformer(packed.native_tokens, packed.coordinates, packed.modalities, packed.cu_seqlens)
+        plan = self.video_mask(video, (1, 2, 2), kwargs.get("loss_mask"))
+        if plan is None:
+            prediction = self.transformer(packed.native_tokens, packed.coordinates, packed.modalities, packed.cu_seqlens)
+        else:
+            visual, sound, caption = packed.native_tokens
+            kept = plan.gather_tokens(visual.reshape(len(video), plan.num_visual_tokens, -1))
+            visible = packed.modalities != 0
+            visible[~visible] = plan.visibility_mask.flatten()
+            bounds = packed.cu_seqlens - torch.arange(len(video)+1, device=video.device,
+                dtype=torch.int32) * (plan.num_visual_tokens - plan.num_kept_tokens)
+            result = self.transformer((kept.flatten(0, 1), sound, caption),
+                packed.coordinates[visible], packed.modalities[visible], bounds)
+            prediction = result.new_zeros((len(visible), result.shape[-1]))
+            prediction[visible] = result
         predicted_video, predicted_audio = packed.unpack(prediction)
         if predicted_audio.shape[1] < audio.shape[1]:
             predicted_audio = torch.nn.functional.pad(predicted_audio, (0, 0, 0, audio.shape[1]-predicted_audio.shape[1]))
@@ -699,7 +722,7 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
     def state_dict(self, *args, **kwargs):
         import json
         state = self.transformer.state_dict()
-        adapter = {key: value for key, value in state.items() if "lora_" in key}
+        adapter = {key: value for key, value in state.items() if "lora_" in key or "_mirai_ladder_side." in key}
         if self._adapter_spec is not None:
             encoded = json.dumps(self._adapter_lineage, sort_keys=True, separators=(",", ":")).encode()
             adapter["__mirai_adapter_lineage__"] = torch.tensor(list(encoded), dtype=torch.uint8)
@@ -819,10 +842,13 @@ class AgnesVideoPipeline(nn.Module, NativeVideoPipeline):
 
 
 class AgnesVideoModelFamilyProvider(ModelFamilyProvider):
+    def supports_token_masking(self, cfg=None):
+        return True
+
     def __init__(self):
         super().__init__(model_type="agnes-video", native=True, sparse_moe=True,
                          strict_native_assets_by_default=True, native_cache_encoding=True,
-                         config_defaults_name="agnes_video", pipeline_type=AgnesVideoPipeline,
+                         config_defaults_name="agnes_video", pipeline_type=AgnesVideoPipeline, ladder_side_tuning=True,
                          batched_cfg_inference=True,
                          inference_tasks=("text_to_video", "image_to_video", "video_to_video", "audio_to_video"))
 

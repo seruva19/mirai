@@ -1043,9 +1043,9 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                "PACT does not support compilation, activation hooks, microbatch cache, DoRA or LoRA-FA.")
     _check(
         str(config.memory.weight_residency_strategy).strip().lower()
-        in {"disabled", "block_swap", "stream_disk"},
+        in {"disabled", "block_swap", "stream_disk", "layer_pingpong"},
         "memory.weight_residency_strategy must be one of: disabled, block_swap, "
-        "stream_disk.",
+        "stream_disk, layer_pingpong.",
     )
     cache_gib = float(config.memory.microbatch_weight_cache_gib)
     _check(math.isfinite(cache_gib) and 0.0 <= cache_gib <= 1024.0,
@@ -1568,11 +1568,10 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "videorepa",
         "velocity_diff",
     }:
-        _check(
-            False,
-            f"training.objective='{_objective}' is not yet wired into the runtime trainer "
-            "or real-model cache dumpers; fail-closed.",
-        )
+        _check(bool(config.training.offline_lineage_path.strip()), "Offline objectives require offline_lineage_path.")
+        _check(config.strategy.type == "text_to_video" and not maskdit_ratio
+               and not config.training.noise_offset and not config.training.policy_modules,
+               "Offline replay requires text_to_video without masking, noise offsets or policy overrides.")
     _check(int(config.adapter.rank) >= 1, "adapter.rank must be >= 1.")
     _check(float(config.adapter.alpha) > 0.0, "adapter.alpha must be > 0.")
     _check(

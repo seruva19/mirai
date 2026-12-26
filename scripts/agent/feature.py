@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -20,6 +21,7 @@ from mirai.core.features import EXTENSION_KITS  # noqa: E402
 from mirai.core.features import FeatureDescriptor  # noqa: E402
 from mirai.core.features import FeatureInvariant  # noqa: E402
 from mirai.core.features import FeatureKind  # noqa: E402
+from mirai.core.features import FeatureStatus  # noqa: E402
 from mirai.core.features import load_feature_catalog  # noqa: E402
 from mirai.core.features import validate_feature_catalog  # noqa: E402
 
@@ -113,6 +115,7 @@ def create_feature(
     descriptor = FeatureDescriptor(
         name=args.name,
         kind=kind,
+        status=FeatureStatus(getattr(args, 'status', 'experimental')),
         owner=args.owner,
         check=args.check,
         invariants=tuple(invariants),
@@ -204,6 +207,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    subparsers.add_parser("summary")
+    subparsers.add_parser("lookup").add_argument("query")
     inspect_parser = subparsers.add_parser("inspect")
     inspect_parser.add_argument("name", nargs="?")
 
@@ -213,6 +218,7 @@ def main() -> int:
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("--name", required=True)
     create_parser.add_argument("--kind", required=True, choices=[item.value for item in FeatureKind])
+    create_parser.add_argument("--status", choices=[item.value for item in FeatureStatus], default="experimental")
     create_parser.add_argument("--owner", required=True)
     create_parser.add_argument("--check", required=True)
     create_parser.add_argument("--config-key", action="append", default=[])
@@ -235,7 +241,29 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        if args.command == "inspect":
+        if args.command == "summary":
+            catalog = load_feature_catalog(CATALOG_PATH)
+            payload = {
+                "status": "inspected",
+                "features": len(catalog),
+                "by_kind": Counter(item.kind.value for item in catalog),
+                "by_status": Counter(item.status.value for item in catalog),
+                "default_off": Counter(str(item.default_off).lower() for item in catalog),
+                "config_keys": len({key for item in catalog for key in item.config_keys}),
+            }
+        elif args.command == "lookup":
+            query = args.query.casefold()
+            matches = []
+            for item in load_feature_catalog(CATALOG_PATH):
+                values = (item.name, item.owner, *item.symbols, *item.config_keys)
+                if any(query in value.casefold() for value in values):
+                    matches.append({
+                        "name": item.name, "kind": item.kind.value, "status": item.status.value,
+                        "owner": item.owner, "symbols": item.symbols, "check": item.check,
+                        "config_keys": [key for key in item.config_keys if query in key.casefold()],
+                    })
+            payload = {"status": "inspected", "features": matches}
+        elif args.command == "inspect":
             payload = inspect_features(args.name)
         elif args.command == "validate":
             payload = validate_features(args.name)

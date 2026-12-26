@@ -260,3 +260,60 @@ class CfgBatchingContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_classic_cache_trajectories():
+    from mirai.core.inference.diffusion_cache import MagCachePredictionCache, TeaCachePredictionCache
+
+    def trace(cache, values):
+        hits = []
+        for i, v in enumerate(values):
+            inputs = (torch.tensor([float(v)]),)
+            result = cache.lookup(inputs)
+            if result is None:
+                cache.store(inputs, (torch.ones(2),))
+                assert cache.accumulated == 0.
+            else:
+                hits.append(i)
+                assert result[0].sum() == 2
+                result[0].zero_()
+        return hits
+
+    tea = TeaCachePredictionCache(steps=6, max_reuse=3, threshold=.05, coefficients=(0., 0., 2., 0., .01))
+    assert trace(tea, [100, 110, 121, 121, 121, 121]) == [1, 3, 4]
+    report = tea.snapshot()
+    assert abs(report["rescaled_drift_sum"] - .08) < 1e-6
+    assert (report["hits"], report["misses"], report["accumulated_resets"], report["max_consecutive_skips"]) == (3, 3, 3, 2)
+    mag = MagCachePredictionCache(steps=8, max_reuse=2, threshold=.125, retention_steps=2,
+                                  mag_ratios=(1., .9375, 1.0625, 1., 1., 1., 1.))
+    assert trace(mag, range(8)) == [2, 4, 5]
+    assert mag.snapshot()["magnitude_error_sum"] == .125
+    online = MagCachePredictionCache(steps=6, max_reuse=1, threshold=.1)
+    assert trace(online, range(6)) == [2, 4]
+    online.invalidate()
+    assert online.snapshot()["max_consecutive_skips"] == 1
+
+
+def test_cache_mode_schema():
+    import pytest
+    from mirai.core.inference.diffusion_cache import AdaptivePredictionCache, build_prediction_cache
+
+    def config(mode, **kwargs):
+        return TrainingConfig.from_dict({"inference": {"diffusion_cache_mode": mode,
+            "diffusion_cache_threshold": .1, **kwargs}}).inference
+
+    assert isinstance(build_prediction_cache(config("taylorseer", diffusion_cache_forecast_order=2), 5),
+                      AdaptivePredictionCache)
+    assert config("teacache", diffusion_cache_teacache_coefficients=[1, 0]).diffusion_cache_teacache_coefficients == (1., 0.)
+    for mode, kwargs in [
+        ("other", {}), ("teacache", {"diffusion_cache_teacache_coefficients": []}),
+        ("teacache", {"diffusion_cache_teacache_coefficients": [float("nan")]}),
+        ("teacache", {"diffusion_cache_linear_forecast": True}),
+        ("magcache", {"diffusion_cache_magcache_ratios": [-1]}),
+        ("magcache", {"diffusion_cache_retention_steps": True}),
+        ("drift", {"diffusion_cache_threshold": 0.}),
+    ]:
+        with pytest.raises(ConfigError):
+            config(mode, **kwargs)
+    with pytest.raises(ValueError, match="ratio"):
+        build_prediction_cache(config("magcache", diffusion_cache_magcache_ratios=[1]), 5)

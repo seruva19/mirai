@@ -1,32 +1,20 @@
 # MAGI-2 Preview
 
-Native single-GPU training and inference for
-[sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview) using
-plain `torch.nn.Module` components in
-[`mirai/vendors/magi2_preview`](../mirai/vendors/magi2_preview) (Diffusers is
-not imported for loading or execution). Mirai overrides upstream distributed
-defaults (`engine_config.cp_size = 8`, `engine_config.ep_size = 8` → `1`),
-stages frozen blocks in host RAM and streams them onto one GPU on demand. Full
-BF16 checkpoints (~228 GB) require large host RAM for uncompressed offload;
-packing the routed expert stack (for example with NF4) reduces both storage and
-host memory by ~4×.
-
 | Property | Value |
 |---|---|
 | **Model type / variant** | `magi2-preview` (`magi2-preview-114b-a6b`) |
 | **Scale** | `114B` total / `6B` active parameters per token |
-| **Backbone** | 40 layers (`hidden_size = 3072`, `head_dim = 128`): 4 dense + 36 multi-head sparse-MoE (`12 × 256` experts, `top-6`) |
 | **Supported tasks** | Text-to-Video (`text_to_video`), First-Frame Image-to-Video (`image_to_video`), optional `1920×1088` Refiner (`--refine`) |
-| **Measured hardware envelopes** | H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelopes), RTX PRO 6000 Blackwell `96 GB` |
 | **Target VRAM / RAM (GiB)** | Packed NF4 disk streaming for 24 / 64, NF4 RAM swap or NVFP4 streaming for 32 / 96, resident NF4 for 80+ / 160+. |
 | **Training** | LoRA-only (`adapter.type = "lora"`: `attn_only`, `attn_router`, `attn_router_routed_experts`); experimental PERFT-E extension and routed-expert ESFT selection |
 
 **On this page:**
-[Checkpoints and dependencies](#checkpoints-and-dependencies) ·
-[Configurations](#configurations) ·
-[Inference](#inference) ·
-[Training](#training) ·
-[Model-specific features](#model-specific-features) ·
+[1. Download weights](#checkpoints-and-dependencies) ·
+[2. Choose hardware](#configurations) ·
+[3. Run inference](#inference) ·
+[4. Train an adapter](#training) ·
+[5. Speed tuning and troubleshooting](#speed-tuning-and-troubleshooting) ·
+[6. Model-specific features](#model-specific-features) ·
 [Architecture and tuning](#architecture-and-tuning)
 
 ---
@@ -41,7 +29,7 @@ Standard Mirai requirements cover core MAGI-2 execution (`tqdm`, `scipy`,
 
 - **Triton:** PyPI Triton is Linux-only; Windows users require a manual Triton
   build.
-- **`accelerate` (optional):** Not included in `pyproject.toml`; install it for
+- **`accelerate`:** Included in `pyproject.toml` for
   Transformers device-mapped quantized Qwen3.5 loading
   (`inference.text_encoder_weight_quantization = "int8"` or `"nf4"`).
 - **Attention backends (optional):** Upstream `MagiAttention`, `MagiCompiler`,
@@ -82,6 +70,35 @@ the refiner index if you use `--refine`.
 
 ## Configurations
 
+**Measured hardware.** H100 `80 GB` (native & `39–40%` allocator-capped `128 GiB` host / `32 GiB` device envelopes), RTX PRO 6000 Blackwell `96 GB`.
+
+### Shipped profiles
+
+Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
+the hardware and workloads described below.
+
+| Profile | Mode | VRAM / RAM (GiB) | Residency & Precision | Highlights |
+|---|---|---|---|---|
+| [`inference_nvfp4_80gb_fast.toml`](../configs/magi2_preview/inference_nvfp4_80gb_fast.toml) | Inference (T2V) | 80–96 / 160+ | Resident NVFP4 | RTX PRO 6000 Blackwell (96 GiB), batched CFG, 57 frames at 256×448. **~4.45–5.11 s/it**, 71.04 GiB denoiser weights (56.95 experts + 14.09 other blocks). Allow extra VRAM for activations. |
+| [`inference_nvfp4_pingpong_32gb_96gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_pingpong_32gb_96gb_ram.toml) | Inference (T2V) | 32 / 96 | NVFP4 ping-pong, 5 resident layers | SM120, **6.542 s/step**, 29.06 / 30.53 GiB VRAM, 74.45 GiB RSS, cosine 0.9990, 99.81% of 96 GB full-VRAM speed. |
+| [`inference_nvfp4_pingpong_24gb_96gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_pingpong_24gb_96gb_ram.toml) | Inference (T2V) | 24 / 96 | NVFP4 ping-pong, 0 resident layers | SM120, **6.547 s/step**, 21.15 / 22.61 GiB VRAM, 84.23 GiB RSS, cosine 0.9990, 99.74% of 96 GB full-VRAM speed. |
+| [`inference_nvfp4_pingpong_24gb_64gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_pingpong_24gb_64gb_ram.toml) | Inference (T2V) | 24 / 64 (unmeasured target) | NVFP4 ping-pong, 12 pinned host layers | NVMe to pinned RAM to VRAM. Target RSS ≤56 GiB. |
+| [`inference_nvfp4_disk_stream_32gb_96gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_disk_stream_32gb_96gb_ram.toml) | Inference (T2V) | 32 / 96 (unmeasured target) | NVFP4 direct I/O, 44 GiB cache | 10 resident layers, staged INT8 text encoder. |
+| [`inference_nvfp4_disk_stream_24gb_64gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_disk_stream_24gb_64gb_ram.toml) | Inference (T2V) | 24 / 64 (unmeasured target) | NVFP4 direct I/O, 32 GiB cache | 5 resident layers. |
+| [`train_nvfp4_pingpong_32gb_96gb_ram.toml`](../configs/magi2_preview/train_nvfp4_pingpong_32gb_96gb_ram.toml) | Training | 32 / 96 | NVFP4 ping-pong, 7 resident layers | SM120, **5.29 s/step** steady (256×448×17, LoRA r=16, `adamw_8bit_sr`), 27.91 / 28.58 GiB VRAM, 59.3 / 70.5 GiB RSS. Block staging cap excludes the pinned NVFP4 suffix. |
+| [`inference_nf4_disk_stream_24gb_64gb_ram.toml`](../configs/magi2_preview/inference_nf4_disk_stream_24gb_64gb_ram.toml) | Inference (T2V) | 24 / 64 (unmeasured target) | Packed NF4, 40 synchronous disk swaps | Matching NF4 artifact at `memory.frozen_weight_packed_state_path`, 12 GiB cache, 256×448×17 |
+| [`inference_nf4_80gb_fast.toml`](../configs/magi2_preview/inference_nf4_80gb_fast.toml) | Inference (T2V) | 80–96 / 160+ (unmeasured target) | Resident NF4 | Staged NF4 text encoder |
+| [`inference_offload_32gb_96gb_ram.toml`](../configs/magi2_preview/inference_offload_32gb_96gb_ram.toml) | Inference (T2V) | 32 / 96 (unmeasured target) | On-load NF4, `block_swap` (`blocks_to_swap = 40`, `async`), chunk `512` | `flex`, staged INT8 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 4.0` cap |
+| [`inference_nf4.toml`](../configs/magi2_preview/inference_nf4.toml) | Inference (T2V) | 32 / 96 (unmeasured target) | On-load NF4, `block_swap`, chunk `256` | Triton SwiGLU7, staged NF4 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve |
+| [`inference_i2v_nf4.toml`](../configs/magi2_preview/inference_i2v_nf4.toml) | Inference (I2V) | 32 / 96 (unmeasured target) | On-load NF4, `block_swap` | `inference.task = "image_to_video"`, staged NF4 Qwen3.5 + Wan2.2 reference conditioning |
+| [`inference_offload.toml`](../configs/magi2_preview/inference_offload.toml) | Inference (T2V) | Target 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured target) | BF16, `block_swap` (`blocks_to_swap = 40`) | Batched CFG, non-resident text encoder and VAE, `minimum_system_memory_gib = 384.0` reserve |
+| [`train_nf4_disk_stream_24gb_64gb_ram.toml`](../configs/magi2_preview/train_nf4_disk_stream_24gb_64gb_ram.toml) | Training | 24 / 64 (unmeasured target) | Packed NF4, 40 synchronous disk swaps | Matching NF4 artifact at `memory.frozen_weight_packed_state_path`, 12 GiB cache, 256×448×17 |
+| [`train_offload_32gb_96gb_ram.toml`](../configs/magi2_preview/train_offload_32gb_96gb_ram.toml) | Training | 32 / 96 (unmeasured target) | On-load NF4, `block_swap` (`blocks_to_swap = 31`), chunk `512` | `flex`, `segmented_recompute`, Triton SwiGLU7, `max_pinned_host_gib = 4.0` cap |
+| [`train_nf4_80gb_fast.toml`](../configs/magi2_preview/train_nf4_80gb_fast.toml) | Training | 80–96 / 160+ (unmeasured target) | Resident NF4, chunk `256` | Rank-16 `attn_router` LoRA, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 16.0` cap |
+| [`train_offload.toml`](../configs/magi2_preview/train_offload.toml) | Training | Target 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured target) | BF16, `block_swap` (`blocks_to_swap = 40`) | `256×448×17` training / `121`-frame preview, `minimum_system_memory_gib = 384.0` reserve |
+
+### How settings resolve
+
 Setting `model.type = "magi2-preview"` resolves configuration in three layers:
 
 1. [`mirai/config/defaults/magi2_preview.toml`](../mirai/config/defaults/magi2_preview.toml)
@@ -94,24 +111,12 @@ Setting `model.type = "magi2-preview"` resolves configuration in three layers:
    `max_pinned_host_gib = 224.0`).
 3. Your chosen profile and user overrides.
 
-### Shipped profiles
-
-Hardware targets list VRAM / host RAM in GiB. Measurements apply only to
-the hardware and workloads described below.
-
-| Profile | Mode | Target Hardware | Residency & Precision | Highlights |
-|---|---|---|---|---|
-| [`inference_nvfp4_disk_stream_32gb_96gb_ram.toml`](../configs/magi2_preview/inference_nvfp4_disk_stream_32gb_96gb_ram.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM. **Measured** SM120 peak 25.82 GiB VRAM / 59.08 GiB host RSS (`448×256`, 12 steps; visual parity with BF16 TE / 64 GiB cache) | Packed NVFP4, `stream_disk`, 40 blocks, 24 GiB cache | Staged INT8 text encoder. Requires Linux [`io_uring`](#disk-streaming-hybrid-execution-and-runtime-optimizations) and a matching NVFP4 artifact at `memory.frozen_weight_packed_state_path`. |
-| [`inference_nf4_disk_stream_24gb_64gb_ram.toml`](../configs/magi2_preview/inference_nf4_disk_stream_24gb_64gb_ram.toml) | Inference (T2V) | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | Packed NF4, 40 synchronous disk swaps | Matching NF4 artifact at `memory.frozen_weight_packed_state_path`, 12 GiB cache, 256×448×17 |
-| [`inference_nf4_80gb_fast.toml`](../configs/magi2_preview/inference_nf4_80gb_fast.toml) | Inference (T2V) | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | Resident NF4 | Staged NF4 text encoder |
-| [`inference_offload_32gb_96gb_ram.toml`](../configs/magi2_preview/inference_offload_32gb_96gb_ram.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | On-load NF4, `block_swap` (`blocks_to_swap = 40`, `async`), chunk `512` | `flex`, staged INT8 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 4.0` cap |
-| [`inference_nf4.toml`](../configs/magi2_preview/inference_nf4.toml) | Inference (T2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | On-load NF4, `block_swap`, chunk `256` | Triton SwiGLU7, staged NF4 Qwen3.5, `minimum_system_memory_gib = 12.0` reserve |
-| [`inference_i2v_nf4.toml`](../configs/magi2_preview/inference_i2v_nf4.toml) | Inference (I2V) | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | On-load NF4, `block_swap` | `inference.task = "image_to_video"`, staged NF4 Qwen3.5 + Wan2.2 reference conditioning |
-| [`inference_offload.toml`](../configs/magi2_preview/inference_offload.toml) | Inference (T2V) | Target 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured) | BF16, `block_swap` (`blocks_to_swap = 40`) | Batched CFG, non-resident text encoder and VAE, `minimum_system_memory_gib = 384.0` reserve |
-| [`train_nf4_disk_stream_24gb_64gb_ram.toml`](../configs/magi2_preview/train_nf4_disk_stream_24gb_64gb_ram.toml) | Training | Target 24 GiB VRAM / 64 GiB RAM (unmeasured) | Packed NF4, 40 synchronous disk swaps | Matching NF4 artifact at `memory.frozen_weight_packed_state_path`, 12 GiB cache, 256×448×17 |
-| [`train_offload_32gb_96gb_ram.toml`](../configs/magi2_preview/train_offload_32gb_96gb_ram.toml) | Training | Target 32 GiB VRAM / 96 GiB RAM (unmeasured) | On-load NF4, `block_swap` (`blocks_to_swap = 31`), chunk `512` | `flex`, `segmented_recompute`, Triton SwiGLU7, `max_pinned_host_gib = 4.0` cap |
-| [`train_nf4_80gb_fast.toml`](../configs/magi2_preview/train_nf4_80gb_fast.toml) | Training | Target 80–96 GiB VRAM / 160+ GiB RAM (unmeasured) | Resident NF4, chunk `256` | Rank-16 `attn_router` LoRA, `minimum_system_memory_gib = 12.0` reserve, `max_pinned_host_gib = 16.0` cap |
-| [`train_offload.toml`](../configs/magi2_preview/train_offload.toml) | Training | Target 80–96 GiB VRAM / 384 GiB free RAM reserve plus model and runtime allocations (unmeasured) | BF16, `block_swap` (`blocks_to_swap = 40`) | `256×448×17` training / `121`-frame preview, `minimum_system_memory_gib = 384.0` reserve |
+> [!NOTE]
+> NVFP4 profiles need a matching artifact at `memory.frozen_weight_packed_state_path`.
+> A separate 40-block NVFP4 streaming run used Linux [`io_uring`](#disk-streaming-hybrid-execution-and-runtime-optimizations),
+> a 24 GiB cache and staged INT8 text encoding. SM120 peaked at 25.82 GiB VRAM
+> and 59.08 GiB host RSS (448×256, 12 steps), with visual parity against BF16
+> text encoding and a 64 GiB cache. The direct I/O profiles use different budgets.
 
 ### Host-RAM and block-swap planning
 
@@ -131,7 +136,7 @@ does not bound pageable allocations or total RSS.
   single whole-block recompute switch; `"selective"` and `"aggressive"` are
   rejected).
 - Unified-memory hosts such as DGX Spark (`128 GiB` unified) require a custom
-  measured residency budget because the `128/32` profiles assume separate host
+  measured residency budget because the block-swap profiles assume separate host
   and device memory pools.
 
 ---
@@ -153,7 +158,7 @@ python scripts/infer.py \
   --prompt "A cinematic drone shot over a misty mountain ridge at sunrise." \
   --out outputs/clip.mp4
 
-# Target 32 GiB VRAM / 96 GiB RAM at 512x512x57
+# 32 / 96 at 512x512x57
 python scripts/infer.py \
   --config configs/magi2_preview/inference_offload_32gb_96gb_ram.toml \
   --prompt "A cinematic drone shot over a misty mountain ridge at sunrise." \
@@ -169,7 +174,19 @@ python scripts/infer.py \
   --out outputs/boat.mp4
 ```
 
-On the `128/32` profile, all 40 blocks stream asynchronously with 1-block
+### Profile validation and optional inputs
+
+Validate the profile before loading weights. For the adapter example, set
+`ADAPTER` to a compatible checkpoint and match its training preset.
+
+```bash
+python scripts/infer.py --config configs/magi2_preview/inference_offload.toml --dry-run
+python scripts/infer.py --config configs/magi2_preview/inference_offload.toml --adapter "$ADAPTER" --prompt "A sailboat at sunset." --out outputs/adapter.mp4
+```
+
+### Inference settings
+
+On the 32 / 96 NF4 offload profile, all 40 blocks stream asynchronously with 1-block
 prefetch (`memory.block_swap_prefetch_depth = 1`), fused Triton SwiGLU7, and
 staged INT8 Qwen3.5 (`inference.stage_text_encoder_before_denoiser = true`,
 incompatible with `inference.keep_text_encoder_resident = true`;
@@ -268,9 +285,10 @@ rejects NF4 and targets the fused `fp4`/`gguf`/`int4` families instead.
   experimental `"paired"` (two `B = 1` branches per layer sharing one residency
   pass). `inference.cfg_interval`, `inference.uncond_reuse_stride`, and
   `"paired"` require `inference.expert_feature_cache = "off"`.
-  `inference.expert_feature_cache` requires `memory.moe_kernel_backend = "grouped"`.
+- **Cache compatibility:** `inference.expert_feature_cache` requires `memory.moe_kernel_backend = "grouped"`.
   `inference.diffusion_cache_threshold > 0` reuses whole branch predictions
-  within the drift bound. Experimental RhymeFlow
+  within the drift bound.
+- **Experimental RhymeFlow**
   (`inference.rhymeflow_keyframe_density < 1.0`) uses Euler with
   `cfg_mode = "batched"` and `sampler_graph = "off"`.
 - **Attention & sparse modes:** `model.attention_backend` supports `auto`
@@ -279,7 +297,8 @@ rejects NF4 and targets the fused `fp4`/`gguf`/`int4` families instead.
   (packed FA4 with LSE), experimental `sage2` (inference-only packed
   SageAttention-2 with natural-log LSE sink correction, `softcap <= 0`), and
   experimental low-bit inference backends `vc_fp8*`, `mx_fp4*`, `qk4v8_mpfa*`
-  (rejects `sage`, `open_vc`, `flashinfer_nvfp4_sm120`, and VSQA). Experimental `sparse_attention_mode`
+  (rejects `sage`, `open_vc`, `flashinfer_nvfp4_sm120`, and VSQA).
+- **Experimental sparse attention:** `sparse_attention_mode`
   (`basa`, `ab_sparse`, `hva`, `spade`) requires `cfg_mode = "batched"`,
   `attention_backend = "auto"`, and `sampler_graph = "off"`;
   `sparse_attention_mode = "basa"` rejects `--refine`.
@@ -362,6 +381,19 @@ Refiner uses single table-index re-noising.*
 
 ## Training
 
+### Prepare the dataset and cache
+
+Pair each video with a UTF-8 caption using the same stem, for example
+`data/videos/boat.mp4` and `data/videos/boat.txt`. Use raw captions, `8n + 1` frames and spatial dimensions divisible by 16.
+
+To build the cache explicitly with the training profile, run
+
+```bash
+python scripts/cache.py --config configs/magi2_preview/train_offload.toml
+```
+
+### Validate, launch and resume
+
 Set `model.path`, `dataset.path` and `logging.output_dir` for your run.
 For the resume command, set `CHECKPOINT` to a saved training checkpoint.
 
@@ -419,7 +451,10 @@ python -m scripts.tools.calibrate_routing_batches \
   residency hooks, attention, and expert dispatch outside capture. Experimental
   SAGE CFG alignment (`Magi2SageRuntime`, see
   [`CONFIG_REFERENCE.md`](../CONFIG_REFERENCE.md)) supports `attn_only`,
-  `attn_router`, and FP8+`bmm` `attn_router_routed_experts`.
+  `attn_router`, and `attn_router_routed_experts` with frozen FP8, NVFP4 or NF4
+  experts and explicit `bmm` or `torch_grouped` execution. SAGE supports
+  standard checkpointing and host-backed `layer_pingpong` for packed expert
+  LoRA. Disable compilation when using SAGE.
 - **Native dataset caching:** Set `dataset.caption_format = "raw"`,
   `dataset.auto_preprocess_cache = true`, and
   `dataset.preprocess_raw_media_to_pt = true` for lazy Qwen3.5 prompt encoding
@@ -499,6 +534,15 @@ python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_m
 
 ---
 
+## Speed tuning and troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| BF16 fails the RAM check | Check the 384 GiB free reserve plus model allocations. Choose a packed profile if needed. |
+| Packed state rejected | Match the quantization format and source checkpoint to the artifact before retrying. |
+| Refiner exceeds VRAM | Lower both dimensions to multiples of 16 or refine a saved preview latent separately. |
+| Slow first iteration | Time steady-state steps separately from compilation and text encoding. |
+
 ## Model-specific features
 
 ### Training, residency, and inference core
@@ -532,6 +576,7 @@ python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_m
   [(FlexAttention)](https://pytorch.org/blog/flexattention/)
 - **Spatial TurboVAE decoding** — Experimental overlapping CPU latent tiles
   with weighted blending.
+- **MAGI-2 local audio export** — Experimental joint MP4 and standalone PCM WAV decoding with a local Stable Audio VAE.
 - **MAGI-2 audio-token ablation** — Paired seeded comparison (`audio_ab.py`) of
   automatic vs zero Gaussian audio-token counts.
 
@@ -584,6 +629,21 @@ python -c 'from mirai.core.models.magi2_preview.empty_conditioning import load_m
 ---
 
 ## Architecture and tuning
+
+Native single-GPU training and inference for
+[sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview) using
+plain `torch.nn.Module` components in
+[`mirai/vendors/magi2_preview`](../mirai/vendors/magi2_preview) (Diffusers is
+not imported for loading or execution). Mirai overrides upstream distributed
+defaults (`engine_config.cp_size = 8`, `engine_config.ep_size = 8` → `1`),
+stages frozen blocks in host RAM and streams them onto one GPU on demand. Full
+BF16 checkpoints (~228 GB) require large host RAM for uncompressed offload;
+packing the routed expert stack (for example with NF4) reduces both storage and
+host memory by ~4×.
+
+### Backbone
+
+40 layers (`hidden_size = 3072`, `head_dim = 128`): 4 dense + 36 multi-head sparse-MoE (`12 × 256` experts, `top-6`).
 
 ### Model-specific configuration
 
@@ -1247,16 +1307,18 @@ under their submission phase. Each executed host read batch has
 `host_warm=True` and lists missing rows only. Merged gaps still count
 towards storage traffic. These records count as prefetches and are excluded
 from demand lifetimes. Drain workers within the capture before summarizing.
-For GDS, `gds=True` marks direct requests. Each completed aligned window
+
+**Direct reads.** For GDS, `gds=True` marks direct requests. Each completed aligned window
 records its file offset, payload and storage size once, including windows
 split into multiple DMA operations. VRAM lookahead uses the same prefetch
-flag. GDS traffic does not count towards host-to-device copies. Cancelled
-lookahead records carry `cancelled=True` and include the acknowledged bytes
+flag. GDS traffic does not count towards host-to-device copies.
+
+**Cancellation.** Cancelled lookahead records carry `cancelled=True` and include the acknowledged bytes
 of individual operations before cancellation. Their payload counts only
 the overlap with requested bytes. Short reads leave an incomplete trace
 for diagnosis and prevent summarization. Unrelated threads are outside this scope.
-Compare isolated
-demand with reader snapshot deltas before interpreting mixed workloads.
+
+Compare isolated demand with reader snapshot deltas before interpreting mixed workloads.
 Each phase reports bytes relative to its distinct requested field rows.
 Decoded bytes count compressed sidecar pages only. Summarize separate
 slices for cold and steady steps within the same capture. By default

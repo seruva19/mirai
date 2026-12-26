@@ -9,8 +9,15 @@ from pathlib import Path
 
 import torch
 
-from mirai.core.inference.session import InferenceSession
+from mirai.core.inference.session import InferenceSession, _write_pcm_wav, deserialize_inference_latent
 from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline, resolve_magi2_audio_tokens
+
+
+def export_magi2_audio_wav(pipeline: Magi2PreviewPipeline, audio_latents: torch.Tensor, path: Path) -> None:
+    """Decode a single clip with the local codec and write interleaved PCM16."""
+    audio, rate = pipeline.decode_audio_latents(audio_latents)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_pcm_wav(path, audio, rate)
 
 
 def run_audio_ab(session: InferenceSession, *, output: Path, seeds: list[int], **sampling) -> dict:
@@ -40,7 +47,8 @@ def run_audio_ab(session: InferenceSession, *, output: Path, seeds: list[int], *
                 )
                 peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
                 latent_path = destination.with_suffix(".pt")
-                latent = torch.load(latent_path, map_location="cpu", weights_only=True).float()
+                saved = deserialize_inference_latent(torch.load(latent_path, map_location="cpu", weights_only=True))
+                latent = (saved if isinstance(saved, torch.Tensor) else saved.video).float()
                 latents[mode] = latent
                 cases.append({
                     "setting": mode,

@@ -1,4 +1,5 @@
-# Inference — 24 GiB VRAM / 64 GiB RAM (unmeasured target).
+# Inference — 24 GiB VRAM / 64 GiB RAM (target, measured on SM120).
+# RTX PRO 6000 Blackwell (96 GiB): 9.04 s @ 3.81 GiB VRAM. Separate INT8 6B Refiner: 0.58 s @ 8.17 GiB VRAM.
 [model]
 type = "vidu-s3"
 path = "./models/vidu-s3"

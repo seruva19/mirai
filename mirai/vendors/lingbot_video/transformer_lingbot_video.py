@@ -272,7 +272,7 @@ class LingBotVideoRotaryEmbedding(nn.Module):
         # Same shape => same deterministic grid => same max positions, so the
         # rebuild check (a device->host .tolist() sync per forward) only needs
         # to run when the grid changes. After the first forward of a run this
-        # path is sync-free (B5-R2).
+        # path is sync-free.
         # A set, not a single key: cond/uncond forwards alternate between two
         # text lengths (two shapes) every step — a single cached key would miss
         # on every call. The freqs table only ever grows, so once a shape was
@@ -1390,7 +1390,7 @@ class LingBotVideoRouter(nn.Module):
             # eval they stay unset (absent) so the extra softmax/sigmoid + top-k
             # over [N, num_experts] is skipped entirely. Computed here (after
             # selection) rather than inline so the eval fast-path drops the dead
-            # work; the values are bit-identical to the pre-change training path.
+            # work while preserving exact training values.
             if self.score_func == "softmax":
                 unbiased_scores = F.softmax(score_logits, dim=-1)
             else:
@@ -1799,7 +1799,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             # active_positions == arange(N*top_k), hence
             # sorted_positions == argsort(flat_indices, stable) and the
             # scatter_add over flat_indices equals the filtered one. Emits
-            # zero device->host copies (B5-R2).
+            # zero device->host copies.
             counts = torch.zeros(num_experts, device=tokens.device, dtype=torch.int64)
             counts.scatter_add_(
                 0, flat_indices, torch.ones_like(flat_indices, dtype=torch.int64)
@@ -3355,7 +3355,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
             },
             "cp_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
         }
-        # Host-side text-length cache (B5): the per-forward
+        # Host-side text-length cache: the per-forward
         # ``encoder_attention_mask.sum(...).cpu().tolist()`` D2H sync is constant
         # across every denoise forward of a fixed prompt. Cache the resolved
         # lengths keyed on the mask tensor's identity so the sync happens once per
