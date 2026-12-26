@@ -383,7 +383,12 @@ def main() -> int:
         from mirai.core.training.runtime.cli import emit_runtime_policy_notes, validate_runtime_config
 
         register_builtin_components()
-        _, notes = validate_runtime_config(args.config, entrypoint="infer")
+        from mirai.core.inference.component_residency import residency_overrides
+
+        _, notes = validate_runtime_config(
+            args.config, entrypoint="infer",
+            inference_overrides=residency_overrides(args.keep_text_encoder_resident, args.keep_vae_resident),
+        )
         emit_runtime_policy_notes(notes)
         print(f"Validated inference configuration {args.config} (model files and hardware unchecked)")
         return 0

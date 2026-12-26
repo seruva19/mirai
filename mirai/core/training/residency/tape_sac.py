@@ -12,6 +12,7 @@ import json
 import math
 import time
 import weakref
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -31,7 +32,7 @@ _PURE_OPS = frozenset({
     "aten.t.default", "aten.transpose.int", "aten.permute.default",
     "aten.slice.Tensor", "aten.select.int", "aten.unsqueeze.default",
     "aten.squeeze.dim", "aten.detach.default", "aten.alias.default",
-    "aten.rand_like.default", "aten.randn_like.default",
+    "aten.rand_like.default", "aten.randn_like.default", "aten.rand.default", "aten.randn.default",
 })
 _MOE_ACT_PURE_OPS = frozenset(
     f"aten.{packet}.{overload}"
@@ -46,7 +47,7 @@ _MOE_ACT_PURE_OPS = frozenset(
     )
     if getattr(getattr(torch.ops.aten, packet, None), overload, None) is not None
 )
-_RANDOM_OPS = frozenset({"aten.rand_like.default", "aten.randn_like.default"})
+_RANDOM_OPS = frozenset({"aten.rand_like.default", "aten.randn_like.default", "aten.rand.default", "aten.randn.default"})
 _MAX_NODES = 50000
 _MAX_SLOTS = 4096
 _MAX_CANDIDATES = 64
@@ -89,10 +90,12 @@ def _metadata(tensor: torch.Tensor) -> tuple[Any, ...]:
             tuple(tensor.stride()), int(tensor.storage_offset()))
 
 
-def _storage(tensor: torch.Tensor) -> tuple[tuple[str, int], int]:
-    _metadata(tensor)
+_StorageKey = tuple[str, int, int]
+
+
+def _storage(tensor: torch.Tensor) -> tuple[str, int]:
     storage = tensor.untyped_storage()
-    return (str(tensor.device), int(storage._cdata)), int(storage.nbytes())
+    return str(tensor.device), int(storage._cdata)
 
 
 def _bucket(inputs: Any) -> str:
@@ -111,7 +114,7 @@ class _Root:
     ref: Any
     version: int
     strong: bool
-    storage: tuple[str, int]
+    storage: _StorageKey
     nbytes: int
 
     def get(self) -> torch.Tensor:
@@ -130,7 +133,7 @@ class _Node:
     edges: tuple[_Edge, ...]
     safe: bool
     signatures: tuple[Any, ...]
-    storages: tuple[tuple[str, int], ...]
+    storages: tuple[_StorageKey, ...]
     sizes: tuple[int, ...]
     time_ns: int
     event_pair: Any = None
@@ -141,7 +144,7 @@ class _Node:
 class _Slot:
     edge: _Edge | None
     metadata: tuple[Any, ...]
-    storage: tuple[str, int]
+    storage: _StorageKey
     nbytes: int
     version: int
     tensor_ref: Any
@@ -173,6 +176,7 @@ class _Frozen:
 class _Ticket:
     tape: Any
     slot: int
+    saved: _Saved | _Frozen | None = None
 
 
 @dataclass(frozen=True)
@@ -221,25 +225,49 @@ class _Tape(TorchDispatchMode):
         self.slots: list[_Slot] = []
         self._outputs: dict[int, tuple[Any, _Edge]] = {}
         self._roots: dict[int, _Root] = {}
-        self._frozen: dict[tuple[str, int], _Root] = {}
-        self._mutated: set[tuple[str, int]] = set()
-        self._escaped: set[tuple[str, int]] = set()
+        self._frozen: dict[_StorageKey, _Root] = {}
+        self._mutated: set[_StorageKey] = set()
+        self._escaped: set[_StorageKey] = set()
         self._devices: set[int] = set()
         self._fingerprint = ""
         self._complete = False
         self._retained: dict[_Edge, _Saved | _Frozen] = {}
-        self._live_storages: dict[tuple[str, int], tuple[int, Any]] = {}
+        self._live_storages: dict[_StorageKey, int] = {}
         self._slot_groups: list[int] = []
-        self._next_group = 0
+        self._generations: dict[tuple[str, int], int] = {}
+        self._live_refs: dict[tuple[str, int], list[weakref.ReferenceType[torch.Tensor]]] = {}
         self._in_pack = False
+        self._profile: dict[int, _Ticket] = {}
+        self._evicted: set[int] = set()
+        self._replay_cache: dict[int, list[torch.Tensor]] = {}
+        self._remaining: Counter[int] = Counter()
+        self._pending: set[int] = set()
         for tensor in _leaves(inputs):
             self._add_root(tensor, strong=not isinstance(tensor, torch.nn.Parameter))
         if isinstance(model, torch.nn.Module):
             for tensor in (*model.parameters(), *model.buffers()):
                 self._add_root(tensor, strong=False)
 
+        self._resident = {r.storage: r.nbytes for r in self._roots.values() if r.strong}
+        self._mandatory = set(self._resident)
+        self._resident_bytes = sum(self._resident.values())
+        if self._resident_bytes > controller.budget_bytes:
+            raise RuntimeError("TapeSAC inputs exceed the tape-memory budget.")
+
+    def _storage_key(self, tensor: torch.Tensor) -> _StorageKey:
+        _metadata(tensor)
+        raw = _storage(tensor)
+        refs = self._live_refs.setdefault(raw, [])
+        # StorageImpl addresses can be reused as soon as the last alias is evicted.
+        refs[:] = [ref for ref in refs if (alias := ref()) is not None and _storage(alias) == raw]
+        if not refs:
+            self._generations[raw] = self._generations.get(raw, -1) + 1
+        if not any(ref() is tensor for ref in refs):
+            refs.append(weakref.ref(tensor))
+        return (*raw, self._generations[raw])
+
     def _add_root(self, tensor: torch.Tensor, *, strong: bool) -> None:
-        key, size = _storage(tensor)
+        key, size = self._storage_key(tensor), tensor.untyped_storage().nbytes()
         root = _Root(tensor if strong else weakref.ref(tensor), tensor._version,
                      strong, key, size)
         self._roots[id(tensor)] = root
@@ -286,12 +314,20 @@ class _Tape(TorchDispatchMode):
         encoded_kwargs = self._encode(kwargs, deps, unsafe)
         mutable = bool(func._schema.is_mutable)
         if mutable:
-            self._mutated.update(_storage(t)[0] for t in _leaves((args, kwargs)))
+            self._mutated.update(self._storage_key(t) for t in _leaves((args, kwargs)))
         safe = (name in self._pure_ops and not mutable and not unsafe[0]
                 and torch.is_grad_enabled() and all(self.nodes[e.node].safe for e in deps))
         tensors = list(_leaves((args, kwargs)))
         cuda_devices = {t.device.index if t.device.index is not None else torch.cuda.current_device()
                         for t in tensors if t.device.type == "cuda"}
+        if name in _RANDOM_OPS:
+            target = kwargs.get("device")
+            if target is None:
+                target = next((arg for arg in args if isinstance(arg, torch.device)), None)
+            if target is not None:
+                target = torch.device(target)
+                if target.type == "cuda":
+                    cuda_devices.add(target.index if target.index is not None else torch.cuda.current_device())
         if cuda_devices and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("TapeSAC does not support CUDA graph capture.")
         if any(type(t) not in {torch.Tensor, torch.nn.Parameter} for t in tensors):
@@ -321,10 +357,16 @@ class _Tape(TorchDispatchMode):
         if pair:
             pair[1].record(torch.cuda.current_stream(pair[2]))
         outputs = list(_leaves(result))
+        if random_op:
+            # An unexpected output device has no pre-dispatch RNG snapshot.
+            output_devices = {t.device.index for t in outputs if t.is_cuda}
+            if not output_devices <= cuda_devices:
+                safe = False
+                rng = None
         signatures, storages, sizes = [], [], []
         for tensor in outputs:
             signatures.append(_metadata(tensor))
-            key, size = _storage(tensor)
+            key, size = self._storage_key(tensor), tensor.untyped_storage().nbytes()
             storages.append(key)
             sizes.append(size)
         index = len(self.nodes)
@@ -336,22 +378,49 @@ class _Tape(TorchDispatchMode):
             self._outputs[id(tensor)] = (weakref.ref(tensor), _Edge(index, position))
         return result
 
+    def _reserve_profile_storage(self, index: int, group: int) -> bool:
+        slot = self.slots[index]
+        if slot.edge is None or slot.storage in self._frozen or not self.nodes[slot.edge.node].safe:
+            self._mandatory.add(slot.storage)
+        if group in self._evicted:
+            return False
+        if slot.storage in self._resident:
+            return True
+        while self._resident_bytes + slot.nbytes > self.controller.budget_bytes:
+            if slot.storage not in self._mandatory and self._eligible(slot):
+                self._evicted.add(group)
+                return False
+            # Mandatory saves can displace an earlier replayable storage.
+            for previous in reversed(self._profile):
+                key = self.slots[previous].storage
+                if key in self._mandatory:
+                    continue
+                members = [i for i in self._profile if self.slots[i].storage == key]
+                if all(self._eligible(self.slots[i]) for i in members):
+                    for i in members:
+                        self._evicted.add(self._slot_groups[i])
+                        self._profile.pop(i).saved = None
+                        self._retained.pop(self.slots[i].edge, None)
+                    self._resident_bytes -= self._resident.pop(key)
+                    break
+            else:
+                raise RuntimeError("TapeSAC mandatory saves exceed the tape-memory budget.")
+        self._resident[slot.storage] = slot.nbytes
+        self._resident_bytes += slot.nbytes
+        return True
+
     def pack(self, tensor: torch.Tensor):
         if len(self.slots) >= _MAX_SLOTS:
             raise RuntimeError("TapeSAC exceeds its bounded saved-tensor limit.")
-        key, size = _storage(tensor)
+        key, size = self._storage_key(tensor), tensor.untyped_storage().nbytes()
         slot = _Slot(self._edge(tensor), _metadata(tensor), key, size,
                      tensor._version, weakref.ref(tensor))
         index = len(self.slots)
         self.slots.append(slot)
-        entry = self._live_storages.get(key)
-        if entry is not None and entry[1]() is not None:
-            gid = entry[0]
-        else:
-            gid = self._next_group
-            self._next_group += 1
-            self._live_storages[key] = (gid, slot.tensor_ref)
+        gid = self._live_storages.setdefault(key, len(self._live_storages))
         self._slot_groups.append(gid)
+        if self.plan is None and not self._reserve_profile_storage(index, gid):
+            return _Ticket(self, index)
         if self.plan is not None and index in self.plan.recompute_slots:
             return _Ticket(self, index)
         frozen = self._frozen.get(key)
@@ -367,9 +436,14 @@ class _Tape(TorchDispatchMode):
                 detached = tensor.detach()
             finally:
                 self._in_pack = False
+            self._storage_key(detached)
             saved = _Saved(detached, tensor._version)
         if slot.edge is not None:
             self._retained[slot.edge] = saved
+        if self.plan is None and slot.edge is not None and frozen is None:
+            ticket = _Ticket(self, index, saved)
+            self._profile[index] = ticket
+            return ticket
         return saved
 
     @staticmethod
@@ -382,11 +456,13 @@ class _Tape(TorchDispatchMode):
             return value.tensor
         if not isinstance(value, _Ticket) or not value.tape._complete:
             raise RuntimeError("TapeSAC replay requested before tape validation.")
+        if value.saved is not None:
+            return _Tape.unpack(value.saved)
         return value.tape._replay(value.slot)
 
     def set_output(self, output: Any) -> None:
         _validate_tree(output)
-        self._escaped.update(_storage(t)[0] for t in _leaves(output))
+        self._escaped.update(self._storage_key(t) for t in _leaves(output))
 
     def _closure(self, edge: _Edge, anchors: set[_Edge] | None = None) -> set[int]:
         pending, seen = [edge], set()
@@ -427,16 +503,21 @@ class _Tape(TorchDispatchMode):
                     node.event_pair = None
         groups = list(self._slot_groups)
         self._live_storages.clear()
+        self._live_refs.clear()
+        self._generations.clear()
         eligible = [self._eligible(slot) for slot in self.slots]
         fingerprint = self._signature(eligible, groups)
         if self.plan is None:
             self.plan = self._solve(fingerprint, eligible, groups)
-            self.controller.plans[self.bucket] = self.plan
         elif fingerprint != self.plan.fingerprint or any(
             i >= len(self.slots) or not eligible[i] for i in self.plan.recompute_slots
         ):
             raise RuntimeError("TapeSAC graph or saved-tensor contract changed within a bucket.")
         dropped = set(self.plan.recompute_slots)
+        for i, ticket in self._profile.items():
+            if i in dropped:
+                ticket.saved = None
+        self._profile.clear()
         for group in set(groups):
             members = {i for i, current in enumerate(groups) if current == group}
             if members & dropped and not members <= dropped:
@@ -456,21 +537,41 @@ class _Tape(TorchDispatchMode):
                         if edge in anchors:
                             needed_edges.add(edge)
             self._retained = {e: v for e, v in self._retained.items() if e in needed_edges}
-        transient = max((sum(sum(self.nodes[n].sizes)
-                             for n in self._closure(self.slots[i].edge, anchors))
-                         for i in dropped), default=0)
-        modeled = (sum(root_sizes.values()) + sum(size for key, size in saved_sizes.items()
-                                                  if key not in root_sizes) + transient)
-        if modeled > self.controller.budget_bytes:
+        permanent = sum(root_sizes.values()) + sum(
+            size for key, size in saved_sizes.items() if key not in root_sizes)
+        closures = [self._closure(self.slots[i].edge, anchors) for i in dropped]
+        transient, _, self._remaining = self._replay_cost(closures, self.controller.budget_bytes - permanent)
+        if permanent + transient > self.controller.budget_bytes:
             raise RuntimeError("TapeSAC active tape exceeds its modeled memory budget.")
+        self._pending = dropped
+        self.controller.plans[self.bucket] = self.plan
         self._fingerprint = fingerprint
         self._complete = True
+
+    def _replay_cost(self, closures, available):
+        uses = Counter(n for closure in closures for n in closure)
+        sizes = {n: sum(self.nodes[n].sizes) for n in uses}
+        shared = Counter({n: count for n, count in uses.items() if count > 1})
+        # Autograd may unpack in any order. All shared nodes can be live
+        # alongside the private portion of any one demanded closure.
+        def peak():
+            return sum(sizes[n] for n in shared) + max(
+                (sum(sizes[n] for n in closure if n not in shared) for closure in closures), default=0)
+
+        transient = peak()
+        if transient > available and shared:
+            shared.clear()
+            transient = peak()
+        replay = sum(self.nodes[n].time_ns * (1 if n in shared else count) for n, count in uses.items())
+        return transient, replay, shared
 
     def _solve(self, fingerprint: str, eligible: list[bool], groups: list[int]) -> TapeSACPlan:
         by_group: dict[int, list[int]] = {}
         for index, group in enumerate(groups):
             by_group.setdefault(group, []).append(index)
         optional = [g for g, slots in by_group.items() if all(eligible[i] for i in slots)]
+        if not self._evicted.issubset(optional):
+            raise RuntimeError("TapeSAC discarded storage became unsafe for replay.")
         closures = {i: self._closure(s.edge) for i, s in enumerate(self.slots)
                     if eligible[i] and s.edge is not None}
         benefit = {
@@ -478,7 +579,7 @@ class _Tape(TorchDispatchMode):
             for g in optional
         }
         optional.sort(key=lambda g: (benefit[g] / max(1, self.slots[by_group[g][0]].nbytes), g))
-        optional = optional[:_MAX_CANDIDATES]
+        optional = [g for g in optional if g not in self._evicted][:_MAX_CANDIDATES]
         frontier: list[tuple[int, int, tuple[int, ...]]] = [(0, 0, ())]
         for group in optional:
             size = self.slots[by_group[group][0]].nbytes
@@ -512,7 +613,7 @@ class _Tape(TorchDispatchMode):
                     frontier.append((0, 0, (group,)))
         root_sizes = {r.storage: r.nbytes for r in self._roots.values() if r.strong}
         group_sizes = {g: self.slots[slots[0]].nbytes for g, slots in by_group.items()}
-        fixed_groups = set(by_group) - set(optional)
+        fixed_groups = set(by_group) - set(optional) - self._evicted
         candidates = []
         for _, _, selected in frontier:
             keep = fixed_groups | set(selected)
@@ -525,9 +626,8 @@ class _Tape(TorchDispatchMode):
             anchors = {self.slots[i].edge for g in keep for i in by_group[g]
                        if self.slots[i].edge is not None}
             actual_closures = [self._closure(self.slots[i].edge, anchors) for i in dropped]
-            transient = max((sum(sum(self.nodes[n].sizes) for n in closure)
-                             for closure in actual_closures), default=0)
-            replay = sum(sum(self.nodes[n].time_ns for n in closure) for closure in actual_closures)
+            transient, replay, _ = self._replay_cost(
+                actual_closures, self.controller.budget_bytes - mandatory - retained)
             if mandatory + retained + transient <= self.controller.budget_bytes:
                 candidates.append((replay, mandatory + retained + transient, dropped,
                                    mandatory, retained, transient))
@@ -544,6 +644,7 @@ class _Tape(TorchDispatchMode):
         if slot.edge is None:
             raise RuntimeError("TapeSAC cannot replay an opaque saved tensor.")
         cache: dict[int, list[torch.Tensor]] = {}
+        first_use = slot_index in self._pending
 
         def decode(value):
             if isinstance(value, _Root):
@@ -562,6 +663,8 @@ class _Tape(TorchDispatchMode):
             return value
 
         def produce(index: int) -> list[torch.Tensor]:
+            if index in self._replay_cache:
+                return self._replay_cache[index]
             if index not in cache:
                 node = self.nodes[index]
                 if not node.safe:
@@ -585,6 +688,17 @@ class _Tape(TorchDispatchMode):
         try:
             with torch.no_grad():
                 result = produce(slot.edge.node)[slot.edge.output]
+                if first_use:
+                    self._pending.remove(slot_index)
+                    if self._remaining:
+                        for index in self._closure(slot.edge, self._retained):
+                            if index in self._remaining:
+                                self._remaining[index] -= 1
+                                if not self._remaining[index]:
+                                    self._replay_cache.pop(index, None)
+                                    del self._remaining[index]
+                                elif index in cache:
+                                    self._replay_cache[index] = cache[index]
         finally:
             cache.clear()
         if _metadata(result) != slot.metadata:

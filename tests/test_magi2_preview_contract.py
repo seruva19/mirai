@@ -721,6 +721,7 @@ def test_magi2_int8_norm_preserves_reference_dispatch_and_gradients(num_modality
         assert options["weight"].dtype == torch.float32
         return sentinel
 
+    monkeypatch.setattr(vendored, "_HAS_TRITON", True)
     monkeypatch.setattr(vendored, kernel, capture_kernel)
     with torch.no_grad():
         fixture = SimpleNamespace(is_cuda=True, dtype=x.dtype, device=x.device)
@@ -4719,3 +4720,144 @@ def test_shipped_attention(path):
     model = load_config(path).model
     if not model.params.family_params.get("attention_tile_size", 0):
         assert model.attention_backend == "flex"
+
+
+def test_vae_residency_and_sample_space_tiles():
+    from unittest.mock import Mock
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline, Magi2RuntimeOptions
+
+    pipe = object.__new__(Magi2PreviewPipeline)
+    pipe._refine_settings = None
+    pipe.options = Magi2RuntimeOptions(config_path="")
+    pipe._vae = Mock()
+    pipe._audio_vae = Mock()
+    pipe.offload_vae()
+    pipe._audio_vae.to.assert_called_once_with("cpu")
+    pipe.configure_vae_tiling(enabled=True, tile_size=256, tile_stride=192)
+    assert (pipe.options.vae_decode_tile_size, pipe.options.vae_decode_tile_overlap) == (16, 4)
+    for stride in (0, 1, 272):
+        with pytest.raises(ValueError):
+            pipe.configure_vae_tiling(enabled=True, tile_size=256, tile_stride=stride)
+    pipe.configure_vae_tiling(enabled=True, tile_size=32, tile_stride=32)
+    assert pipe.options.vae_decode_tile_overlap == 0
+    pipe._vae.first_chunk_size = pipe._vae.step_size = 1
+    pipe._vae.parameters.return_value = iter([torch.empty(0)])
+    value = torch.arange(-6., 6.).view(1, 1, 3, 4)
+    original = value.clone()
+    pipe._vae.decode.side_effect = lambda x, **kw: x.float()
+    actual = pipe.decode_latents_native([value])
+    torch.testing.assert_close(actual, original.permute(1, 0, 2, 3).mul(.5).add(.5).clamp(0, 1))
+    torch.testing.assert_close(value, original)
+
+
+@pytest.mark.parametrize("bounds", [(0, 6), (0, 2, 6)])
+def test_packed_attention_host_offsets(bounds, monkeypatch):
+    from mirai.core.models.magi2_preview import flex_attention as flex
+    from mirai.core.models import lowbit_dit_attention
+    from mirai.vendors.magi2_preview.model.magi2_preview import VarlenHandler, flash_attn_with_sink
+
+    q = torch.linspace(-1, 1, 48).reshape(6, 1, 8)
+    cu = torch.tensor(bounds, dtype=torch.int32)
+    maximum = max(b - a for a, b in zip(bounds, bounds[1:]))
+    handler = VarlenHandler(cu, cu, maximum, maximum)
+    if len(bounds) > 2:
+        handler.host_offsets = bounds
+    expected = flex.flex_varlen_attention_with_sink(
+        q, q, q, cu_seqlens_q=cu, cu_seqlens_k=cu, softcap=0, sink=None)
+
+    def lowbit(q, k, v, **kwargs):
+        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == maximum
+        return v
+
+    monkeypatch.setattr(lowbit_dit_attention, "lowbit_varlen_attention", lowbit)
+    calls = []
+    with monkeypatch.context() as spy:
+        for name in ("tolist", "item", "__int__"):
+            original = getattr(torch.Tensor, name)
+
+            def track(value, *args, fn=original, op=name):
+                if value.dtype == torch.int32 or value.dtype == torch.int64:
+                    calls.append(op)
+                return fn(value, *args)
+
+            spy.setattr(torch.Tensor, name, track)
+        for backend, reference in ((flex.Magi2FlexAttentionBackend(), expected),
+                                   (flex.Magi2LowBitAttentionBackend("mx_fp4"), q)):
+            out = flash_attn_with_sink(q, q, q, handler, None, 0, None, backend)
+            assert torch.equal(out, reference)
+    assert calls == []
+    for bad in ([1, 6], [0, 5]):
+        with pytest.raises(ValueError):
+            flex.flex_varlen_attention_with_sink(
+                q, q, q, cu_seqlens_q=torch.tensor(bad), cu_seqlens_k=cu, softcap=0, sink=None)
+
+
+@torch.inference_mode()
+def test_refiner_alternating_range_cache(monkeypatch):
+    from mirai.core.models.magi2_preview import refiner_attention as attention
+
+    backend = attention.Magi2RefinerFlexAttentionBackend()
+    sources = [torch.tensor([[0, n]]) for n in (5, 7)]
+
+    def resolve(ranges, n):
+        return attention._resolve_cached_range_mask(
+            backend, ranges, ranges, query_tokens=n, key_tokens=n, device=ranges.device)
+
+    modes = [torch.zeros(1, dtype=torch.int32) for _ in sources]
+    validate = attention._validate_attn_type_map
+    checks = []
+
+    def track(types, **kwargs):
+        if types is not None:
+            checks.append(types)
+        return validate(types, **kwargs)
+
+    monkeypatch.setattr(attention, "_validate_attn_type_map", track)
+    for _ in range(3):
+        for r, n, mode in zip(sources, (5, 7), modes):
+            q = torch.ones(n, 1, 8)
+            backend.execute(q, q, q, q_ranges=r, k_ranges=r, attn_type_map=mode, max_seqlen_q=n)
+    assert len(checks) == 2
+    warm = [resolve(r, n) for r, n in zip(sources, (5, 7))]
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("unexpected to call")
+
+    monkeypatch.setattr(torch.Tensor, "to", forbid)
+    for _ in range(4):
+        for r, n, (mask, blocks) in zip(sources, (5, 7), warm):
+            current, current_blocks = resolve(r, n)
+            assert current is mask and current_blocks is blocks
+
+
+def test_refiner_scoped_projection_cache(monkeypatch):
+    from mirai.core.models.magi2_preview import refiner
+
+    source = torch.nn.Linear(32, 32)
+    source.num_experts = 1
+    linear = refiner._CompressedRefinerLinear(source, "fp8")
+    projection = linear.projections[0]
+    materialize = projection._materialize_weight
+    rows = torch.linspace(-1, 1, 53 * 32).reshape(53, 32)
+    weight = materialize(dtype=torch.bfloat16, device=rows.device)
+    expected = (rows.bfloat16() @ weight.T + source.bias.bfloat16()).float()
+    calls = []
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        return materialize(**kwargs)
+
+    monkeypatch.setattr(projection, "_materialize_weight", spy)
+    with refiner._projection_cache():
+        for _ in range(2):
+            actual = torch.cat([linear(chunk.bfloat16(), output_dtype=torch.float32)
+                                for chunk in rows.split(16)])
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(calls) == 1
+    linear(rows)
+    assert len(calls) == 2
+    with pytest.raises(RuntimeError), refiner._projection_cache():
+        linear(rows)
+        raise RuntimeError("interrupted projection")
+    linear(rows)
+    assert len(calls) == 4

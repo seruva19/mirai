@@ -88,22 +88,34 @@ def summarize_routing_by_diffusion_timestep(
             continue
         shaped = indices.detach().reshape(int(batch_size), int(tokens_per_sample), -1)
         active = state[4] if len(state) == 5 else None
-        per_layer.append(active_assignment_counts(shaped, int(num_experts), active, batch_size=batch_size).cpu())
+        per_layer.append(active_assignment_counts(shaped, int(num_experts), active, batch_size=batch_size))
+    if not per_layer:
+        return {}
+    widths = [counts.shape[1] for counts in per_layer]
+    host = torch.cat(per_layer, dim=1).cpu()
+    return summarize_timestep_counts(host.split(widths, dim=1), timestep_values)
+
+
+def summarize_timestep_counts(per_layer, timestep_values):
+    """Aggregate CPU assignment matrices with potentially different expert widths."""
+    per_layer = [row for row in per_layer if row.shape[0] == timestep_values.numel()]
+    if not per_layer:
+        return {}
+    width = max(row.shape[1] for row in per_layer)
     boundaries = (0.0, 0.25, 0.5, 0.75, 1.000001)
     bucket_counts: dict[str, Any] = {}
     for bucket_idx in range(4):
         low, high = boundaries[bucket_idx], boundaries[bucket_idx + 1]
         label = f"{low:.2f}-{min(high, 1.0):.2f}"
-        total_counts = None
-        samples = 0
+        total_counts = torch.zeros(width, dtype=torch.float32, device="cpu")
         mask = (timestep_values >= low) & (timestep_values < high)
         if not bool(mask.any()):
             continue
+        samples = int(mask.sum()) * len(per_layer)
         for layer_counts in per_layer:
             counts = layer_counts[mask].sum(dim=0).float()
-            total_counts = counts if total_counts is None else total_counts + counts
-            samples += int(mask.sum().item())
-        if total_counts is not None and float(total_counts.sum().item()) > 0.0:
+            total_counts[:counts.numel()] += counts
+        if float(total_counts.sum().item()) > 0.0:
             fractions = total_counts / total_counts.sum()
             bucket_counts[label] = {
                 "samples": int(samples),

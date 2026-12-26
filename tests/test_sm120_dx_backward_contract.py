@@ -319,11 +319,8 @@ def test_sm120_fp8_dx_workspace_chunking_boundary_and_packed_policy_guards(monke
     )
     dy = torch.randn(m_dim, n_dim, generator=rng, dtype=torch.bfloat16)
 
-    block = fp8_dx_mod.FP8_DX_BLOCK_SIZE
-    row_bytes = block + k_dim * 4
-    fixed_bytes = block * k_dim
-    # Budget holds 48 rows without fixed weight tile, but overflows once fixed_bytes is included.
-    tight_budget = m_dim * row_bytes + fixed_bytes // 2
+    fixed_bytes, row_bytes = fp8_dx_mod._workspace_bytes(k_dim)
+    tight_budget = max(m_dim * row_bytes, fixed_bytes + 16 * row_bytes)
     assert tight_budget < m_dim * row_bytes + fixed_bytes
     assert tight_budget - fixed_bytes >= fp8_dx_mod.FP8_DX_MM_ALIGN * row_bytes
 
@@ -380,3 +377,47 @@ def test_sm120_fp8_dx_workspace_chunking_boundary_and_packed_policy_guards(monke
                     moe_activation_quant="nvfp4",
                 )
             )
+
+
+def test_long_sequence_workspace(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sm120_fp8_dx as dx
+
+    m, n, k = 8192, 16384, 4096
+    fixed, row = dx._workspace_bytes(k)
+    budget = 256 << 20
+    rows = (budget - fixed) // row // 16 * 16
+    assert 0 < rows < m and fixed + rows * row <= budget
+    assert row >= 4 * (2 * k + 128)
+    assert m * n * 4 > budget
+
+    class FirstTile(Exception):
+        pass
+
+    def inspect_tile(tile):
+        assert tile.shape == (rows, 128)
+        assert tile.dtype == torch.float32
+        raise FirstTile
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dx, "_quantize_dy_tile_e4m3", inspect_tile)
+        with pytest.raises(FirstTile):
+            dx.sm120_fp8_dx_from_dense_weight(
+                torch.empty(m, n, device="meta", dtype=torch.bfloat16),
+                torch.empty(n, k, device="meta", dtype=torch.bfloat16),
+            )
+
+    fixed, row = dx._workspace_bytes(64)
+    monkeypatch.setattr(dx, "MAX_FP8_DX_TILE_WORKSPACE_BYTES", fixed + 16 * row)
+    seen = []
+    quantize = dx._quantize_dy_tile_e4m3
+
+    def record(tile):
+        seen.append(tuple(tile.shape))
+        return quantize(tile)
+
+    monkeypatch.setattr(dx, "_quantize_dy_tile_e4m3", record)
+    dy = torch.ones(35, 257, dtype=torch.bfloat16)
+    weight = torch.ones(257, 64)
+    result = dx.sm120_fp8_dx_from_dense_weight(dy, weight)
+    torch.testing.assert_close(result, (dy.float() @ weight).bfloat16())
+    assert seen == [(16, 128)] * 6 + [(3, 128)] * 3

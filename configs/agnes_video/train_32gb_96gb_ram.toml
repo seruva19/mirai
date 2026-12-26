@@ -8,7 +8,7 @@ batch_size = 1
 max_steps = 1000
 gradient_checkpointing = "standard"
 blocks_to_swap = 30
-block_swap_mode = "sync"
+block_swap_mode = "async"
 
 [adapter]
 type = "lora"
@@ -25,6 +25,7 @@ frame_buckets = [17]
 bucket_resolutions = ["256x448"]
 
 [memory]
+block_swap_transfer_strategy = "flat_ring"
 frozen_weight_quantization = "none"
 weight_residency_strategy = "block_swap"
 minimum_system_memory_gib = 8.0

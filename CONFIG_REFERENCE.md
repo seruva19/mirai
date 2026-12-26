@@ -2514,11 +2514,13 @@ Finite polynomial coefficients in descending order, default `[1.0, 0.0]`
 Nonnegative finite array with one ratio per transition or per step (first
 entry ignored for per-step arrays). Default `[]` estimates the ratio from
 the two most recent full prediction L2 norms, requiring two initial evaluations.
+Across skipped steps the estimate is the geometric mean per transition.
+Video-to-video sampling indexes supplied ratios on the original schedule.
 
 ### `diffusion_cache_retention_steps`
 
 Positive integer, default `1`. TeaCache and MagCache always compute this many
-steps at each end of the trajectory.
+steps at each end of the effective trajectory after any video-to-video truncation.
 
 ### `diffusion_cache_threshold`
 
@@ -2526,8 +2528,9 @@ steps at each end of the trajectory.
 - **Default:** `0.0`
 
 Experimental prediction reuse for native inference. Zero disables it.
-In default drift mode positive values bound relative mean absolute change in the current inputs and
-timestep against the last computed anchor. A hit skips the denoiser for that
+In default drift mode positive values bound relative mean absolute change in the latent inputs
+against the last computed anchor. Scalar time is excluded from the drift maximum.
+The final scheduled step always evaluates the denoiser. A hit skips the denoiser for that
 step and reuses its prediction. Requires a compatible single-denoiser path,
 default CFG scheduling, and expert-feature caching off.
 
@@ -2545,7 +2548,7 @@ This changes sampling results. No cached state is shared across clips.
 - **Default:** `0.0`
 
 Experimental. Set above a positive `diffusion_cache_threshold` to accumulate
-relative input and time changes between adjacent steps since the last full
+relative latent changes between adjacent steps since the last full
 evaluation. Stable steps use this higher limit, others use the base limit.
 Zero keeps the original distance to the last computed input.
 
@@ -2680,6 +2683,10 @@ with caching enabled reports compute, reuse, and invalidation counts.
 - **Type:** bool
 - **Default:** `False`
 
+For both residency flags, an explicit CLI override takes precedence over the
+configuration. A per-call `generate()` override applies to that call only.
+Staging conflicts are checked against the effective flags before generation.
+
 Keeps native text-encoder weights on their compute device across repeated `InferenceSession.generate()` calls. Increases VRAM use; the CLI BooleanOptional override is `--keep-text-encoder-resident` ([`session.py`](mirai/core/inference/session.py)).
 
 ### `stage_text_encoder_before_denoiser`
@@ -2700,7 +2707,7 @@ encoded conditioning ([`session.py`](mirai/core/inference/session.py)).
 - **Type:** bool
 - **Default:** `False`
 
-Releases the native denoiser from the compute device after the sampling loop and before loading the VAE for media decode. The denoiser remains off the device after the decode completes and is placed again before the next denoise, bounding accelerator residency when the denoiser and VAE cannot co-reside. This requires a native pipeline, is incompatible with `--compile-mode`, and does not alter the latent or decoded media ([`session.py`](mirai/core/inference/session.py)).
+Releases the native denoiser from the compute device after the sampling loop and before loading the VAE for media decode. The denoiser remains off the device after the decode completes and is placed again before the next denoise, bounding accelerator residency when the denoiser and VAE cannot co-reside. This requires a native pipeline, is incompatible with `keep_vae_resident=true` and `--compile-mode`, and does not alter the latent or decoded media ([`session.py`](mirai/core/inference/session.py)).
 
 ### `text_encoder_weight_quantization`
 
@@ -2729,7 +2736,9 @@ Keeps native VAE weights on their compute device across repeated `InferenceSessi
 - **Type:** bool
 - **Default:** `False`
 
-Enables provider-native spatial VAE tiling for inference encode and decode. This
+Enables provider-native spatial VAE tiling for supported inference operations.
+MAGI-2 tiles video decode only. Sample-space size and stride must be multiples
+of 16. Latent overlap is (size minus stride) divided by 16 and can be zero. This
 bounds peak activation memory for high-resolution refinement at the cost of
 additional overlapping tile work. The selected model-family provider must
 implement the VAE-tiling hook; unsupported providers fail explicitly
@@ -5338,7 +5347,9 @@ Weight decay ([`optimizer.py`](mirai/core/training/optim/optimizer.py)).
 ### `moe_weight_decay`
 
 Optional finite nonnegative float. Overrides `weight_decay` for MoE parameter
-groups. When omitted, these groups inherit the global weight decay.
+groups. When omitted, routed experts using `adamw_8bit_sr` use
+`weight_decay * model.params.experts_per_token / model.params.num_experts`.
+Other optimizers inherit the global weight decay. Decay exemptions still apply.
 
 ### `weight_decay_filter`
 
@@ -5581,7 +5592,7 @@ One candidate provider configuration uses `model.attention_backend = "auto"` (SD
 
 - **Type:** list[int]
 - **Default:** `[]`
-- **Allowed / range:** unique non-negative ids
+- **Allowed / range:** unique non-negative integers below `model.params.num_experts`
 
 Manual expert set applied to every MoE layer by the selected-expert optimizer. Required when `adapter.type="selected_expert"` and `adapter.expert_selection="all"`; must remain empty for automatic ESFT selection.
 
@@ -6829,9 +6840,12 @@ existing bucket fails explicitly.
 - **Allowed / range:** finite and nonnegative; positive for `tape_sac` and within the signed 64-bit byte range
 
 The planner bounds its modeled mandatory input/saved storage, selected retained
-storage, and the largest individual replay closure. Tensor views count their
-full backing storage. The first profiling forward is not subject to this plan,
-and the estimate does not include unrelated model allocations, operator
+storage, and replay memory. Shared producers count together with the largest
+private replay closure. If sharing would exceed the budget, replay uses
+independent closures. Tensor views count their full backing storage.
+The profiling forward limits saved storage online, dropping replayable saves
+as needed. Mandatory storage exceeding the budget fails explicitly.
+The estimate does not include unrelated model allocations, operator
 workspaces, or concurrently live backward tensors. It is not a full-step VRAM
 limit. Plans and their configured budget are checkpointed; incompatible
 checkpoints fail. GPU peak and gradient behavior can be checked with the

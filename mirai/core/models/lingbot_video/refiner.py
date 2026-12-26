@@ -37,6 +37,8 @@ is unit-tested on CPU without any real weights.
 
 from __future__ import annotations
 
+import gc
+
 import contextlib
 from pathlib import Path
 from typing import Any
@@ -445,10 +447,9 @@ class LingBotRefiner:
         if self._block_swap_manager is not None:
             self._block_swap_manager.release_device()
         self._block_swap_manager = None
-        if self._transformer is not None:
-            self._transformer.to(device=torch.device("cpu"))
-            self._transformer = None
+        self._transformer = None
         if torch.cuda.is_available():
+            gc.collect()
             torch.cuda.empty_cache()
 
 

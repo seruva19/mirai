@@ -2664,9 +2664,28 @@ def test_step_statistics_single_transfer(monkeypatch, bad_index):
     times = [i for i, size in enumerate(sizes) for _ in range(size)]
     assert metrics == dict(
         loss=16., loss_pre_accum=256., loss_values=list(range(1, 17)),
-        loss_step_mean=sum(i + 1 for i in times) / len(times), microbatch_sizes=sizes,
+        loss_step_mean=sum((i + 1) * 16 for i in times) / len(times), microbatch_sizes=sizes,
         timesteps_all=times, loss_weights_all=[i + 1 for i in times],
         timesteps=[15, 15], loss_weights=[16, 16], per_sample_loss=[17, 17],
         weighted_loss=[18, 18], auxiliary_losses={"a": 16.}, diagnostics={"nested": [[15, 15], True]},
     )
     assert p.grad.item() == 136
+
+
+def test_layerwise_loss_step_mean_uses_unscaled_loss_pre_accum():
+    model = SyntheticLayerwiseModel()
+    batches = make_batches(4)
+    zero_grads(model)
+    _, (last_metrics, non_finite, _) = run_layerwise(model, batches, window=2)
+    assert not non_finite
+    expected_raw = [
+        float(model.sequential_forward_loss(batch, grad_accum=1).item())
+        for batch in batches
+    ]
+    assert last_metrics["loss_values"] == pytest.approx([v / 4.0 for v in expected_raw], rel=1e-2, abs=1e-3)
+    assert last_metrics["loss_step_mean"] == pytest.approx(
+        sum(last_metrics["loss_values"]) / len(last_metrics["loss_values"]) * 4.0,
+        rel=1e-6,
+        abs=1e-7,
+    )
+    assert last_metrics["loss_step_mean"] == pytest.approx(sum(expected_raw) / len(expected_raw), rel=1e-2, abs=1e-3)

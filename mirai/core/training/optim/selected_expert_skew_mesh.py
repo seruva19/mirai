@@ -24,6 +24,14 @@ class OptimizerParameterRole(str, Enum):
     ROUTER = "router"
 
 
+def _role_decay(group, role):
+    if role == OptimizerParameterRole.ROUTER:
+        return 0.0
+    if role == OptimizerParameterRole.EXPERT and group.get("moe_weight_decay") is not None:
+        return group["moe_weight_decay"]
+    return group["weight_decay"]
+
+
 def _validate_hyperparameters(lr, weight_decay, betas, eps, steps, scale):
     values = (float(lr), float(weight_decay), float(eps), float(scale))
     if not all(math.isfinite(value) for value in values):
@@ -119,7 +127,7 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
 
     def __init__(self, params: Iterable[Any], *, expert_ids=(), named_params=(),
                  expert_ids_by_name=None, parameter_roles=None, lr=1e-4,
-                 weight_decay=0.0, betas=(0.9, 0.999), eps=1e-8,
+                 weight_decay=0.0, moe_weight_decay=None, betas=(0.9, 0.999), eps=1e-8,
                  sinkhorn_rounds=5, sinkhorn_scale=10.0, stochastic_rounding=False):
         parameters = tuple(params)
         named = tuple((str(name), parameter) for name, parameter in named_params)
@@ -148,7 +156,9 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
         _validate_hyperparameters(lr, weight_decay, betas, eps, sinkhorn_rounds, sinkhorn_scale)
         if any(not p.is_floating_point() or p.numel() == 0 for p in parameters):
             raise ValueError("Optimizer parameters must be nonempty floating-point tensors.")
-        super().__init__(parameters, dict(lr=float(lr), weight_decay=float(weight_decay),
+        if moe_weight_decay is not None and (not math.isfinite(moe_weight_decay) or moe_weight_decay < 0):
+            raise ValueError("moe_weight_decay must be finite and non-negative.")
+        super().__init__(parameters, dict(moe_weight_decay=moe_weight_decay, lr=float(lr), weight_decay=float(weight_decay),
                                          betas=tuple(float(b) for b in betas), eps=float(eps),
                                          sinkhorn_rounds=int(sinkhorn_rounds), sinkhorn_scale=float(sinkhorn_scale)))
         self._roles = roles
@@ -192,6 +202,9 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
                     or len(saved_group["params"]) != len(current_group["params"])):
                 raise ValueError("Selected-expert optimizer checkpoint parameter count mismatch.")
             try:
+                decay = saved_group.get("moe_weight_decay")
+                if decay is not None and (not math.isfinite(decay) or decay < 0):
+                    raise ValueError("Invalid expert decay.")
                 _validate_hyperparameters(saved_group["lr"], saved_group["weight_decay"],
                                           saved_group["betas"], saved_group["eps"],
                                           saved_group["sinkhorn_rounds"], saved_group["sinkhorn_scale"])
@@ -208,6 +221,13 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
         exact_states = [_clone_state(saved.get(key, {}), p.device) for key, p in zip(saved_ids, parameters)]
         for parameter, state in zip(parameters, exact_states):
             self._validate_saved_state(parameter, state)
+        # Legacy groups stored only the effective expert decay when overridden.
+        payload["param_groups"] = [
+            dict(saved_group, weight_decay=current["weight_decay"], moe_weight_decay=saved_group["weight_decay"])
+            if "moe_weight_decay" not in saved_group and current.get("moe_weight_decay") is not None
+            else saved_group
+            for saved_group, current in zip(saved_groups, self.param_groups)
+        ]
         super().load_state_dict(payload)
         for parameter, state in zip(parameters, exact_states):
             if state:
@@ -259,7 +279,7 @@ class _SelectedRoleOptimizer(SelectedExpertRegionMixin, torch.optim.Optimizer):
             direction = direction * group["sinkhorn_scale"]
         else:
             direction = _skew_direction(gradient, state, role=role, betas=group["betas"], eps=group["eps"])
-        weight_decay = 0.0 if role == OptimizerParameterRole.ROUTER else group["weight_decay"]
+        weight_decay = _role_decay(group, role)
         result = current.float().mul(1 - group["lr"] * weight_decay).add_(direction, alpha=-group["lr"])
         if self.stochastic_rounding and current.dtype == torch.bfloat16:
             return stochastic_round_bfloat16(result)
@@ -504,7 +524,7 @@ class SelectedExpertMESH(_SelectedRoleOptimizer):
                             continue
                         hidden = p.grad[row]
                         direction = sinkhorn_direction(hidden, rounds=group["sinkhorn_rounds"], eps=group["eps"])
-                        result = p[row].float().mul(1 - group["lr"] * group["weight_decay"])
+                        result = p[row].float().mul(1 - group["lr"] * _role_decay(group, role))
                         result.add_(direction, alpha=-group["lr"] * group["sinkhorn_scale"])
                         p[row].copy_(stochastic_round_bfloat16(result) if self.stochastic_rounding and p.dtype == torch.bfloat16 else result.to(p.dtype))
                         new_rows[p][row] = hidden.detach().clone()

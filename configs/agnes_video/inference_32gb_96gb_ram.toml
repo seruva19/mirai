@@ -6,13 +6,14 @@ path = "./models/agnes-video"
 
 [inference]
 task = "text_to_video"
-cfg_mode = "sequential"
+cfg_mode = "batched"
 keep_text_encoder_resident = false
 keep_vae_resident = false
 blocks_to_swap = 30
-block_swap_mode = "sync"
+block_swap_mode = "async"
 
 [memory]
+block_swap_transfer_strategy = "flat_ring"
 frozen_weight_quantization = "none"
 weight_residency_strategy = "block_swap"
 minimum_system_memory_gib = 8.0

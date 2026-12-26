@@ -152,6 +152,7 @@ class StepStatisticsAccumulator:
             {"auxiliary_losses": result.auxiliary_losses or {}, "diagnostics": diagnostics},
         )
         losses, times, weights, sizes = [], [], [], []
+        raw_total = 0.0
         for i, (loss, pre, steps, scale) in enumerate(rows):
             value, raw = float(loss[0]), float(pre[0])
             if callbacks:
@@ -171,11 +172,12 @@ class StepStatisticsAccumulator:
             times.extend(steps)
             weights.extend(scale)
             sizes.append(max(1, len(steps)))
+            raw_total += raw * sizes[-1]
         return dict(
             **telemetry, loss=value, loss_pre_accum=raw, timesteps=steps, loss_weights=scale,
             per_sample_loss=per_sample, weighted_loss=weighted,
             loss_values=losses, timesteps_all=times, loss_weights_all=weights, microbatch_sizes=sizes,
-            loss_step_mean=sum(v * n for v, n in zip(losses, sizes)) / sum(sizes),
+            loss_step_mean=raw_total / sum(sizes),
         )
 
 

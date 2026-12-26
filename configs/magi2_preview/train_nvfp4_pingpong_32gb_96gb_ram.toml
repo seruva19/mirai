@@ -1,10 +1,14 @@
-# Training — 32 GiB VRAM / 96 GiB RAM (measured on SM120).
-# 5.29 s/step steady (256x448x17, LoRA r=16, adamw_8bit_sr, K=7+2 slots), 27.91 / 28.58 GiB VRAM, 59.3 / 70.5 GiB RSS.
+# Training — 32 GiB VRAM / 96 GiB RAM (unmeasured target).
 preset = "magi2_preview_offload"
 
 [model]
 attention_backend = "flex"
 path = "./models/MAGI-2-preview"
+
+[model.params.family_params]
+# Requires a packed checkpoint with the native NVFP4 schema.
+expert_fused_fp4 = true
+expert_nvfp4_native_layout = true
 
 [training]
 gradient_checkpointing = "standard"

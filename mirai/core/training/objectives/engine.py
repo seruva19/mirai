@@ -199,7 +199,8 @@ def compute_training_loss(
             noise=inputs.noise,
             timesteps=objective_timesteps,
         )
-    if training and prepared_loss is not None:
+    regularization = str(batch.get("source_type", "")).strip().lower() == "regularization"
+    if training and not regularization and prepared_loss is not None:
         override = prepared_loss(
             pipeline=pipeline, inputs=inputs,
             gradient_accumulation=max(int(accumulation), 1),
@@ -211,16 +212,18 @@ def compute_training_loss(
             if callable(update_loss):
                 update_loss(override.timesteps, override.per_sample_loss)
             return override
-    if replay is not None:
+
+    def predict_prepared():
+        return objective.predict(
+            inputs=inputs, predict=predict, pipeline=pipeline, config=config, training=bool(training),
+        )
+
+    if regularization:
+        prediction, distances = prior_preservation_loss(pipeline=pipeline, predict=predict_prepared)
+    elif replay is not None:
         prediction, target = replay.evaluate(inputs, pipeline, predict, objective)
     else:
-        prediction = objective.predict(
-            inputs=inputs,
-            predict=predict,
-            pipeline=pipeline,
-            config=config,
-            training=bool(training),
-        )
+        prediction = predict_prepared()
     policy_auxiliary_losses = (
         {}
         if prediction_auxiliary_losses is None
@@ -239,91 +242,93 @@ def compute_training_loss(
     )
     if is_torch_tensor(prediction) and is_torch_tensor(loss_timesteps):
         loss_timesteps = loss_timesteps.to(device=prediction.device)
-    if replay is None:
-        target = objective.compute_target(
-            pipeline=pipeline,
-            prediction=prediction,
-            clean_latents=inputs.clean_latents,
-            noise=inputs.noise,
+    prior_loss = None
+    if regularization:
+        prior_loss = distances.mean() * float(config.training.prior_loss_weight)
+        samples = distances.detach()
+        loss_result = TrainingLossResult(
+            loss=prior_loss / max(int(accumulation), 1),
+            loss_pre_accum=prior_loss,
+            per_sample_loss=samples,
+            per_sample_loss_normalized=samples,
+            loss_weights=samples.new_full(samples.shape, float(config.training.prior_loss_weight)),
+            weighted_loss=samples * float(config.training.prior_loss_weight),
             timesteps=loss_timesteps,
         )
-    if training and str(getattr(config.training, "backward_compaction_mode", "off")) != "off":
-        from mirai.core.training.objectives.backward_compaction import (
-            current_backward_compaction,
-            select_velocity_tokens,
-        )
+    else:
+        if replay is None:
+            target = objective.compute_target(
+                pipeline=pipeline,
+                prediction=prediction,
+                clean_latents=inputs.clean_latents,
+                noise=inputs.noise,
+                timesteps=loss_timesteps,
+            )
+        if training and str(getattr(config.training, "backward_compaction_mode", "off")) != "off":
+            from mirai.core.training.objectives.backward_compaction import (
+                current_backward_compaction,
+                select_velocity_tokens,
+            )
 
-        policy = current_backward_compaction()
-        if policy is None:
-            raise RuntimeError("backward compaction requires the training-step context")
-        if policy.mode == "token_hypothesis":
-            if not is_torch_tensor(prediction):
-                raise TypeError("token selection requires a tensor prediction")
-            prediction = select_velocity_tokens(prediction, policy.effective_fraction)
-    masked_per_sample = None
-    if training:
-        masked_loss_fn = getattr(pipeline, "compute_token_masked_per_sample_loss", None)
-        if callable(masked_loss_fn):
-            masked_per_sample = masked_loss_fn(
+            policy = current_backward_compaction()
+            if policy is None:
+                raise RuntimeError("backward compaction requires the training-step context")
+            if policy.mode == "token_hypothesis":
+                if not is_torch_tensor(prediction):
+                    raise TypeError("token selection requires a tensor prediction")
+                prediction = select_velocity_tokens(prediction, policy.effective_fraction)
+        masked_per_sample = None
+        if training:
+            masked_loss_fn = getattr(pipeline, "compute_token_masked_per_sample_loss", None)
+            if callable(masked_loss_fn):
+                masked_per_sample = masked_loss_fn(
+                    prediction=prediction,
+                    target=target,
+                    inputs=inputs,
+                    loss_fn=loss_fn,
+                )
+        if masked_per_sample is not None:
+            if float(getattr(config.training, "contrastive_flow_weight", 0.0)) > 0.0:
+                raise ValueError(
+                    "Token-masked loss cannot be combined with training.contrastive_flow_weight > 0."
+                )
+            if float(getattr(config.training, "latent_wavelet_loss_weight", 0.0)) > 0.0:
+                raise ValueError(
+                    "Token-masked loss cannot be combined with training.latent_wavelet_loss_weight > 0."
+                )
+            if str(getattr(config.training, "objective", "")).strip().lower() == "sharp_moe":
+                raise ValueError(
+                    "Token-masked loss cannot be combined with the sharp_moe trajectory objective."
+                )
+            from mirai.core.training.objectives.base import ObjectiveLossTerms
+
+            objective_loss = ObjectiveLossTerms(
+                per_sample_loss=masked_per_sample,
+                diagnostics={},
+            )
+        else:
+            objective_loss = objective.compute_per_sample_loss(
                 prediction=prediction,
                 target=target,
                 inputs=inputs,
                 loss_fn=loss_fn,
+                strategy=strategy,
+                config=config,
             )
-    if masked_per_sample is not None:
-        if float(getattr(config.training, "contrastive_flow_weight", 0.0)) > 0.0:
-            raise ValueError(
-                "Token-masked loss cannot be combined with training.contrastive_flow_weight > 0."
-            )
-        if float(getattr(config.training, "latent_wavelet_loss_weight", 0.0)) > 0.0:
-            raise ValueError(
-                "Token-masked loss cannot be combined with training.latent_wavelet_loss_weight > 0."
-            )
-        if str(getattr(config.training, "objective", "")).strip().lower() == "sharp_moe":
-            raise ValueError(
-                "Token-masked loss cannot be combined with the sharp_moe trajectory objective."
-            )
-        from mirai.core.training.objectives.base import ObjectiveLossTerms
-
-        objective_loss = ObjectiveLossTerms(
-            per_sample_loss=masked_per_sample,
-            diagnostics={},
+        per_sample_loss = objective_loss.per_sample_loss
+        per_sample_loss = apply_source_loss_multipliers(
+            per_sample_loss,
+            batch.get("source_loss_multiplier"),
         )
-    else:
-        objective_loss = objective.compute_per_sample_loss(
-            prediction=prediction,
-            target=target,
-            inputs=inputs,
-            loss_fn=loss_fn,
-            strategy=strategy,
+        loss_result = objective.reduce(
+            per_sample_loss=per_sample_loss,
+            timesteps=loss_timesteps,
+            gradient_accumulation=accumulation,
             config=config,
+            bucket_ids=bucket_ids_from_batch(batch),
         )
-    per_sample_loss = objective_loss.per_sample_loss
-    per_sample_loss = apply_source_loss_multipliers(
-        per_sample_loss,
-        batch.get("source_loss_multiplier"),
-    )
-    loss_result = objective.reduce(
-        per_sample_loss=per_sample_loss,
-        timesteps=loss_timesteps,
-        gradient_accumulation=accumulation,
-        config=config,
-        bucket_ids=bucket_ids_from_batch(batch),
-    )
     pre_accum_loss = loss_result.loss_pre_accum
-    prior_loss = None
-    if str(batch.get("source_type", "")).strip().lower() == "regularization":
-        prior_loss = prior_preservation_loss(
-            pipeline=pipeline,
-            noisy_latents=inputs.noisy_latents,
-            timesteps=inputs.timestep,
-            text_embeds=inputs.text_embeds,
-        ) * float(config.training.prior_loss_weight)
-        pre_accum_loss = prior_loss
-        accum = max(int(accumulation), 1)
-        loss = pre_accum_loss / accum
-    else:
-        loss = loss_result.loss
+    loss = loss_result.loss
     task_pre_accum_loss = pre_accum_loss
     auxiliary_losses = dict(pipeline.get_training_auxiliary_losses())
     overlap = sorted(set(auxiliary_losses) & set(policy_auxiliary_losses))
@@ -342,7 +347,8 @@ def compute_training_loss(
         pre_accum_loss = pre_accum_loss + auxiliary_total
         loss = pre_accum_loss / max(int(accumulation), 1)
     diagnostics = dict(pipeline.get_training_diagnostics())
-    diagnostics.update(objective_loss.diagnostics)
+    if not regularization:
+        diagnostics.update(objective_loss.diagnostics)
     diagnostics.update(dict(loss_result.diagnostics or {}))
     take_gradient_probe = getattr(pipeline, "take_balance_gradient_probe", None)
     gradient_probe = (
@@ -358,7 +364,7 @@ def compute_training_loss(
                 ),
             )
         )
-    if training:
+    if training and not regularization:
         update_loss = getattr(timestep_sampler, "update_loss", None)
         if callable(update_loss):
             update_loss(loss_timesteps, loss_result.per_sample_loss)

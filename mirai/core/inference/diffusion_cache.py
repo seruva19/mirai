@@ -18,12 +18,24 @@ class DiffusionPredictionCache:
         self._inputs: tuple[torch.Tensor, ...] = ()
         self._prediction: tuple[torch.Tensor, ...] | None = None
         self._span = 0
+        self._steps = None
+        self._visits = 0
+        self._begin = 0
         self.reused = 0
         self.computed = 0
         self.invalidated = 0
 
     def lookup(self, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...] | None:
+        self._visits += 1
+        if self._steps is not None and self._visits >= self._steps:
+            self.invalidate()
         return self._lookup(inputs, chunked=False)
+
+    def set_schedule(self, effective_steps: int, original_begin_index: int = 0) -> None:
+        if effective_steps < 1 or original_begin_index < 0:
+            raise ValueError("Invalid prediction cache schedule.")
+        self._steps = effective_steps
+        self._begin = original_begin_index
 
     def _lookup(self, inputs, *, chunked):
         if self._prediction is None:
@@ -34,7 +46,8 @@ class DiffusionPredictionCache:
         )
         if compatible and self._span < self.max_reuse:
             distances = []
-            for new, old in zip(inputs, self._inputs, strict=True):
+            probes = len(inputs) - int(len(inputs) > 1 and inputs[-1].numel() == 1)
+            for new, old in zip(inputs[:probes], self._inputs[:probes], strict=True):
                 if new.numel():
                     if chunked and new.numel() > 2**20:
                         rows = max(1, 2**20 // new[0].numel())
@@ -48,10 +61,17 @@ class DiffusionPredictionCache:
                         continue
                     anchor = old.float()
                     distances.append((new.float() - anchor).abs().mean() / anchor.abs().mean().clamp_min(1e-6))
-            if distances and bool(torch.stack(distances).amax() <= self.threshold):
-                self._span += 1
-                self.reused += 1
-                return tuple(value.clone() for value in self._prediction)
+            if distances:
+                within_threshold = torch.stack(distances).amax() <= self.threshold
+                if probes < len(inputs):
+                    finite = torch.isfinite(inputs[-1]).all() & torch.isfinite(self._inputs[-1]).all()
+                    if finite.is_cuda and finite.device != within_threshold.device:
+                        within_threshold = within_threshold.to(finite.device, non_blocking=True)
+                    within_threshold = within_threshold & finite
+                if bool(within_threshold):
+                    self._span += 1
+                    self.reused += 1
+                    return tuple(value.clone() for value in self._prediction)
         self.invalidated += 1
         self._inputs = ()
         self._prediction = None
@@ -245,10 +265,13 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
             self.invalidate()
             return None
         distances = []
-        for x, old in zip(inputs, self._inputs, strict=True):
+        for x, old in zip(inputs[:-1], self._inputs[:-1], strict=True):
             if x.numel():
                 anchor = old.float()
                 distances.append((x.float() - anchor).abs().mean() / anchor.abs().mean().clamp_min(1e-6))
+        if not distances:
+            self.invalidate()
+            return None
         signal, time = torch.stack((torch.stack(distances).amax(), inputs[-1].float().reshape(()))).tolist()
         if not math.isfinite(signal) or not math.isfinite(time):
             self.invalidate()
@@ -321,7 +344,10 @@ class AdaptivePredictionCache(DiffusionPredictionCache):
                 max_len = self._forecast_order + 1
                 if len(self._history) > max_len:
                     self._history = self._history[-max_len:]
-        super().store(inputs, prediction)
+        if self._linear and self._forecast_order > 1:
+            self._store_owned(tuple(x.detach().clone() for x in inputs), cloned)
+        else:
+            super().store(inputs, prediction)
         self._drift = 0.0
 
     def snapshot(self) -> dict[str, int]:
@@ -335,7 +361,8 @@ class _AccumulatedPredictionCache(DiffusionPredictionCache):
         super().__init__(threshold=threshold, max_reuse=max_reuse)
         if type(steps) is not int or steps < 1 or type(retention_steps) is not int or retention_steps < 1:
             raise ValueError("Cache steps and retention_steps must be positive integers.")
-        self.steps, self.retention = steps, retention_steps
+        self.set_schedule(steps)
+        self.retention = retention_steps
         self.visits = self.longest = 0
         self.accumulated = self.total = 0.
 
@@ -346,6 +373,9 @@ class _AccumulatedPredictionCache(DiffusionPredictionCache):
     def store(self, inputs, prediction):
         super().store(inputs, prediction)
         self.accumulated = 0.
+
+    def _on_hit(self, inputs):
+        pass
 
     def _error(self, inputs):
         raise NotImplementedError
@@ -361,13 +391,14 @@ class _AccumulatedPredictionCache(DiffusionPredictionCache):
         ):
             self.invalidate()
             return None
-        if self.retention <= step < self.steps - self.retention and self._span < self.max_reuse:
+        if self.retention <= step < self._steps - self.retention and self._span < self.max_reuse:
             error = self._error(inputs)
             if math.isfinite(error):
                 self.accumulated += error
                 self.total += error
                 if self.accumulated < self.threshold:
                     self._span += 1
+                    self._on_hit(inputs)
                     self.longest = max(self.longest, self._span)
                     self.reused += 1
                     return tuple(value.clone() for value in self._prediction)
@@ -401,8 +432,10 @@ class TeaCachePredictionCache(_AccumulatedPredictionCache):
         value = 0.
         for coefficient in self.coefficients:
             value = value * drift + coefficient
-        self._inputs = tuple(v.detach().clone() for v in inputs)
         return value
+
+    def _on_hit(self, inputs):
+        self._inputs = tuple(v.detach().clone() for v in inputs)
 
     def snapshot(self):
         return {**super().snapshot(), "accumulated_rel_l1": self.accumulated, "rescaled_drift_sum": self.total}
@@ -413,28 +446,32 @@ class MagCachePredictionCache(_AccumulatedPredictionCache):
 
     def __init__(self, *, mag_ratios: tuple[float, ...] = (), **kwargs):
         super().__init__(**kwargs)
-        if (mag_ratios and len(mag_ratios) not in (self.steps, self.steps - 1)) or any(
+        if (mag_ratios and len(mag_ratios) not in (self._steps, self._steps - 1)) or any(
             type(r) not in (int, float) or not math.isfinite(r) or r < 0 for r in mag_ratios
         ):
             raise ValueError("MagCache requires a finite nonnegative ratio per step or transition.")
         self.ratios = tuple(mag_ratios)
-        self._norm = self._ratio = None
+        self._norm = self._ratio = self._norm_step = None
 
     def invalidate(self):
         super().invalidate()
-        self._norm = self._ratio = None
+        self._norm = self._ratio = self._norm_step = None
 
     def store(self, inputs, prediction):
         if not self.ratios:
             norm = math.sqrt(sum(float(v.float().square().sum()) for v in prediction))
-            self._ratio = norm / self._norm if self._norm else None
+            gap = max(1, self.visits - self._norm_step) if self._norm_step is not None else 1
+            self._ratio = (norm / self._norm) ** (1. / gap) if self._norm else None
+            self._norm_step = self.visits
             self._norm = norm
         super().store(inputs, prediction)
 
     def _error(self, inputs):
         if not all(bool(torch.isfinite(v).all()) for v in inputs):
             return math.inf
-        ratio = self.ratios[self.visits - 1 - (len(self.ratios) != self.steps)] if self.ratios else self._ratio
+        step = self._begin + self.visits - 1
+        transition = len(self.ratios) == self._steps + self._begin - 1
+        ratio = self.ratios[step - transition] if self.ratios else self._ratio
         return math.inf if ratio is None else abs(1. - ratio)
 
     def snapshot(self):
@@ -459,4 +496,6 @@ def build_prediction_cache(config, steps: int) -> DiffusionPredictionCache:
             stability_delta=getattr(config, "diffusion_cache_stability_delta", 0.),
             forecast_order=getattr(config, "diffusion_cache_forecast_order", 1),
         )
-    return DiffusionPredictionCache(**common)
+    cache = DiffusionPredictionCache(**common)
+    cache.set_schedule(steps)
+    return cache

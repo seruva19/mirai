@@ -15,8 +15,8 @@ def decode_spatial_tiles(
     overlap: int,
 ) -> torch.Tensor:
     """Decode overlapping latent tiles and assemble the pixel output on CPU."""
-    if not 0 < overlap < tile_size:
-        raise ValueError("TurboVAE tile overlap must be positive and smaller than the tile size.")
+    if not 0 <= overlap < tile_size:
+        raise ValueError("TurboVAE tile overlap must be nonnegative and smaller than the tile size.")
     height, width = latent.shape[-2:]
     stride = tile_size - overlap
     rows = range(0, height - overlap, stride) if height > tile_size else (0,)
@@ -55,7 +55,7 @@ def decode_spatial_tiles(
 
 def _axis_weights(length: int, overlap: int, leading: bool, trailing: bool) -> torch.Tensor:
     weights = torch.ones(length, dtype=torch.float32, device="cpu")
-    if leading or trailing:
+    if overlap and (leading or trailing):
         ramp = torch.arange(1, overlap + 1, dtype=torch.float32, device="cpu") / (overlap + 1)
         if leading:
             weights[:overlap].mul_(ramp)

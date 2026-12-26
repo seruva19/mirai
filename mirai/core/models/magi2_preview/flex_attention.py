@@ -187,6 +187,25 @@ def _apply_flex_attention(
     return attended.squeeze(0).transpose(0, 1).to(query_dtype)
 
 
+def _host_offsets(cu: torch.Tensor, tokens: int, cached: tuple[int, ...] | None) -> tuple[int, ...]:
+    if cu.ndim != 1:
+        raise ValueError("Packed cumulative sequence lengths must be one-dimensional.")
+    if cached is None and cu.numel() == 2:
+        valid = (cu[0] == 0) & (cu[1] == tokens)
+        message = "Packed cumulative sequence lengths must start at 0 and end at the token count."
+        if cu.is_cuda:
+            torch._assert_async(valid, message)
+        elif not bool(valid):
+            raise ValueError(message)
+        return (0, tokens)
+    offsets = cached if cached is not None else tuple(cu.to(dtype=torch.int64).tolist())
+    if len(offsets) != cu.numel() or len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != tokens:
+        raise ValueError("Packed cumulative sequence lengths must start at 0 and end at the token count.")
+    if any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("Packed cumulative sequence lengths must be nondecreasing.")
+    return offsets
+
+
 def flex_varlen_attention_with_sink(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -194,6 +213,8 @@ def flex_varlen_attention_with_sink(
     *,
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
+    q_offsets: tuple[int, ...] | None = None,
+    k_offsets: tuple[int, ...] | None = None,
     softcap: float,
     sink: torch.Tensor | None,
     compile_kernel: bool | None = None,
@@ -212,14 +233,8 @@ def flex_varlen_attention_with_sink(
     if compile_block_mask is None:
         compile_block_mask = device.type == "cuda"
 
-    if cu_seqlens_q.ndim != 1 or cu_seqlens_k.ndim != 1:
-        raise ValueError("Packed cumulative sequence lengths must be one-dimensional.")
-    query_offsets = tuple(cu_seqlens_q.to(dtype=torch.int64).tolist())
-    key_offsets = (
-        query_offsets
-        if cu_seqlens_q is cu_seqlens_k
-        else tuple(cu_seqlens_k.to(dtype=torch.int64).tolist())
-    )
+    query_offsets = _host_offsets(cu_seqlens_q, q.shape[0], q_offsets)
+    key_offsets = _host_offsets(cu_seqlens_k, k.shape[0], k_offsets)
     block_mask = _document_block_mask(
         query_offsets,
         key_offsets,
@@ -394,6 +409,7 @@ class Magi2FlexAttentionBackend:
     without an inductor toolchain.
     """
 
+    supports_host_offsets = True
     compile_kernel: bool | None = None
     compile_block_mask: bool | None = None
 
@@ -405,6 +421,8 @@ class Magi2FlexAttentionBackend:
         *,
         cu_seqlens_q: torch.Tensor,
         cu_seqlens_k: torch.Tensor,
+        q_offsets: tuple[int, ...] | None = None,
+        k_offsets: tuple[int, ...] | None = None,
         softcap: float,
         sink: torch.Tensor | None,
     ) -> torch.Tensor:
@@ -416,6 +434,7 @@ class Magi2FlexAttentionBackend:
             cu_seqlens_k=cu_seqlens_k,
             softcap=softcap,
             sink=sink,
+            q_offsets=q_offsets, k_offsets=k_offsets,
             compile_kernel=self.compile_kernel,
             compile_block_mask=self.compile_block_mask,
         )
@@ -476,9 +495,10 @@ class Magi2Sage2AttentionBackend:
 
 @dataclass(frozen=True)
 class Magi2LowBitAttentionBackend:
+    supports_host_offsets = True
     name: str
 
-    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink):
+    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink, q_offsets=None, k_offsets=None):
         from mirai.core.models.attention_backends import _lowbit_policy
         from mirai.core.models.lowbit_dit_attention import lowbit_varlen_attention
 
@@ -487,12 +507,13 @@ class Magi2LowBitAttentionBackend:
             q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
         if any(t.ndim != 3 for t in (q, k, v)):
             raise Magi2FlexAttentionUnsupported("MAGI-2 low-bit attention requires packed Q/K/V.")
-        query_lengths = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-        key_lengths = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+        qs = _host_offsets(cu_seqlens_q, q.shape[0], q_offsets)
+        ks = _host_offsets(cu_seqlens_k, k.shape[0], k_offsets)
         output = lowbit_varlen_attention(
             q.to(v.dtype), k.to(v.dtype), v,
             cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=int(query_lengths.max()), max_seqlen_k=int(key_lengths.max()),
+            max_seqlen_q=max(b - a for a, b in zip(qs, qs[1:])),
+            max_seqlen_k=max(b - a for a, b in zip(ks, ks[1:])),
             policy=_lowbit_policy(self.name), sink=sink, softcap=softcap,
             kernel=("native_qk" if self.name == "mx_fp4_native_qk"
                     else "native_sequence_v" if self.name == "mx_fp4_sequence_v_native"

@@ -66,6 +66,17 @@ class EulerFlowSolver:
         self.timesteps: torch.Tensor = torch.tensor([])
         self._step_index = 0
 
+    @property
+    def timesteps(self) -> torch.Tensor:
+        return self._timesteps
+
+    @timesteps.setter
+    def timesteps(self, grid: torch.Tensor) -> None:
+        # Refiner callers can install a custom grid. Subtract after FP32 rounding.
+        self._timesteps = grid
+        values = grid.detach().cpu().tolist() + [0.0]
+        self._deltas = tuple(a - b for a, b in zip(values, values[1:]))
+
     def set_timesteps(
         self,
         num_inference_steps: int,
@@ -92,11 +103,7 @@ class EulerFlowSolver:
         """One Euler step: x_{t-dt} = x_t - v * dt."""
         _ = generator
         idx = self._step_index
-        sigmas = self.timesteps
-        if idx + 1 < len(sigmas):
-            dt = float(sigmas[idx].item()) - float(sigmas[idx + 1].item())
-        else:
-            dt = float(sigmas[idx].item())
+        dt = self._deltas[idx]
         prev_sample = sample - model_output * dt
         self._step_index += 1
         return SolverOutput(prev_sample=prev_sample)
@@ -106,7 +113,8 @@ class EulerFlowSolver:
         begin = int(begin_index)
         if not 0 <= begin <= len(self.timesteps):
             raise ValueError("begin_index is outside the inference schedule.")
-        self.timesteps = self.timesteps[begin:]
+        self._timesteps = self.timesteps[begin:]
+        self._deltas = self._deltas[begin:]
         self._step_index = 0
 
 

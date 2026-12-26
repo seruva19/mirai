@@ -1577,3 +1577,240 @@ def test_cli_config_paths_before_trainer(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="conflict"):
             infer.main()
     trainer.assert_not_called()
+
+
+def test_v2v_cache_schedule():
+    from mirai.core.inference.conditioning import InferenceConditioningRequest, PreparedInferenceConditioning
+    from mirai.core.inference.diffusion_cache import MagCachePredictionCache, TeaCachePredictionCache
+    from mirai.core.training.preview.preview import run_native_denoise_loop
+
+    shape = (1, 1, 1, 2)
+    calls = []
+
+    def forward(sample, timestep, text_embeds):
+        calls.append(float(timestep))
+        return torch.zeros_like(sample)
+
+    pipe = SimpleNamespace(
+        get_training_model=lambda: torch.nn.Linear(1, 1),
+        load_text_encoder=lambda **kw: None, offload_text_encoder=lambda: None,
+        encode_prompt=lambda *a, **kw: torch.ones(1, 1, 1),
+        preview_latent_geometry=lambda **kw: shape, resolve_flow_shift_for_latent_shape=lambda s: 1.,
+        forward=forward,
+        prepare_inference_conditioning=lambda req, **kw: PreparedInferenceConditioning(
+            req.task, source_latent=torch.ones(shape), denoising_strength=req.denoising_strength),
+    )
+    for strength in (.75, .5):
+        for ratios in (None, (2., 1., 1.), (0., 2., 1., 1.)):
+            calls.clear()
+            opts = dict(steps=4, max_reuse=3, threshold=.1)
+            cache = (TeaCachePredictionCache(**opts, coefficients=(0.,)) if ratios is None
+                     else MagCachePredictionCache(**opts, mag_ratios=ratios))
+            run_native_denoise_loop(
+                pipeline=pipe, prompt="test", negative_prompt="", cfg_scale=1., seed=1, step=0,
+                denoise_steps=4, scheduler="euler", frame_count=1, height=8, width=16,
+                diffusion_cache=cache, conditioning=InferenceConditioningRequest(
+                    task="v2v", input_video="clip", denoising_strength=strength,
+                    frame_count=1, height=8, width=16))
+            assert len(calls) == 2 and calls[-1] == .25
+            assert cache.reused == int(strength == .75)
+
+
+def test_prediction_rejects_nonfinite_scalar_time():
+    from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
+
+    x = torch.ones(4)
+    for bad in (torch.tensor(float("nan")), torch.tensor([float("inf")])):
+        good = torch.ones_like(bad)
+        for anchor, current in ((good, bad), (bad, good)):
+            cache = DiffusionPredictionCache(threshold=.01, max_reuse=2)
+            cache.store((x, anchor), (x,))
+            assert cache.lookup((x, current)) is None
+            assert cache.invalidated == 1
+            assert cache.lookup((x, good)) is None
+
+
+def test_block_replay_checks_time_with_one_scalar_read(monkeypatch):
+    from mirai.core.inference.diffusion_cache import BlockResidualReplay, DiffusionPredictionCache
+
+    cache = DiffusionPredictionCache(threshold=.01, max_reuse=2)
+    replay = BlockResidualReplay(cache, (0, 1, 1), layers=1, steps=4)
+    x = torch.ones(4)
+    reads = []
+    original = torch.Tensor.__bool__
+
+    def read(tensor):
+        reads.append(tensor.shape)
+        return original(tensor)
+
+    with torch.inference_mode(), replay:
+        replay.begin_step(torch.tensor(.5))
+        assert replay.lookup(x) is None
+        replay.finish(x + 1)
+        monkeypatch.setattr(torch.Tensor, "__bool__", read)
+        monkeypatch.setattr(torch.Tensor, "item", mock.Mock(side_effect=AssertionError("extra scalar read")))
+        replay.begin_step(torch.tensor(.25))
+        assert replay.lookup(x) is not None
+        replay.begin_step(torch.tensor(float("nan")))
+        assert replay.lookup(x) is None
+        assert reads == [(), ()]
+
+
+def test_prediction_drift_and_norm_gap():
+    from mirai.core.inference.diffusion_cache import DiffusionPredictionCache, MagCachePredictionCache
+
+    cache = DiffusionPredictionCache(threshold=.01, max_reuse=2)
+    x = torch.ones(4)
+    cache.store((x, torch.tensor(.02)), (x,))
+    assert cache.lookup((x, torch.tensor(.01))) is not None
+    mag = MagCachePredictionCache(threshold=.1, max_reuse=1, steps=6)
+    for norm in (1., 1., None, 1.16):
+        if norm is None:
+            assert mag.lookup((x,)) is not None
+        else:
+            assert mag.lookup((x,)) is None
+            mag.store((x,), (torch.tensor(norm),))
+    assert mag.lookup((x,)) is not None
+
+
+def test_component_residency_overrides(tmp_path, monkeypatch):
+    from itertools import product
+    import pytest
+    from mirai.core.inference import session as runtime
+
+    cfg = tmp_path / "policy.toml"
+    from mirai.core.training.preview import preview
+    monkeypatch.setattr(runtime, "resolve_inference_mode", lambda pipeline: "native")
+    monkeypatch.setattr(preview, "run_native_denoise_loop", lambda **kw: (torch.zeros(1), []))
+    monkeypatch.setattr(runtime, "decode_pipeline_media", lambda **kw: None)
+    for name, stage in (("text_encoder", "stage_text_encoder_before_denoiser"), ("vae", "stage_vae_after_denoiser")):
+        key = f"keep_{name}_resident"
+        for staged, keep, override in product((False, True), repeat=3):
+            _write_config(cfg)
+            with cfg.open("a") as f:
+                print("[inference]", f"{stage} = {str(staged).lower()}", f"{key} = {str(keep).lower()}", sep="\n", file=f)
+            if staged and override:
+                with pytest.raises(ValueError, match=key):
+                    runtime.InferenceSession.from_config(str(cfg), **{key: override})
+                continue
+            session = runtime.InferenceSession.from_config(str(cfg), **{key: override})
+            try:
+                assert getattr(session, f"_resident_{name}") == override
+                args = dict(prompt="test", out_path=tmp_path / "test.mp4", **_RUN_KW)
+                session.generate(**args)
+                if staged:
+                    with pytest.raises(ValueError, match=key):
+                        session.generate(**args, **{key: True})
+                else:
+                    session.generate(**args, **{key: not override})
+                    assert getattr(session, f"_resident_{name}") != override
+            finally:
+                session.close()
+
+
+def test_refiner_release_order(monkeypatch):
+    import gc
+    from mirai.core.models.lingbot_video.refiner import LingBotRefiner
+    from mirai.core.models.magi2_preview.refiner import Magi2Refiner
+
+    for cls in (LingBotRefiner, Magi2Refiner):
+        refiner = object.__new__(cls)
+        refiner._block_hook_handles = []
+        refiner._block_swap_manager = None
+        refiner._transformer = transformer = mock.Mock()
+        calls = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(gc, "collect", lambda calls=calls, refiner=refiner: calls.append(("gc", refiner._transformer)))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda calls=calls: calls.append(("empty", None)))
+        refiner.release()
+        transformer.to.assert_not_called()
+        assert calls == [("gc", None), ("empty", None)]
+
+
+def test_session_configures_magi_vae_tiles(tmp_path, monkeypatch):
+    from mirai.core.inference.session import InferenceSession
+    from mirai.core.models.magi2_preview.pipeline import Magi2PreviewPipeline, Magi2RuntimeOptions
+    from mirai.core.models.testbed.sparse_moe import SparseMoETestPipeline
+
+    pipe = object.__new__(Magi2PreviewPipeline)
+    pipe.options = Magi2RuntimeOptions(config_path="")
+    pipe._refine_settings = None
+    monkeypatch.setattr(SparseMoETestPipeline, "configure_vae_tiling", pipe.configure_vae_tiling, raising=False)
+    path = tmp_path / "tiling.toml"
+    _write_config(path)
+    with path.open("a") as f:
+        print("[inference]\nvae_tiling = true\nvae_tile_size = 128\nvae_tile_stride = 96", file=f)
+    session = InferenceSession.from_config(str(path), place_on_device=False)
+    try:
+        assert (pipe.options.vae_decode_tile_size, pipe.options.vae_decode_tile_overlap) == (8, 2)
+    finally:
+        session.close()
+
+
+def test_dry_run_uses_residency_overrides(tmp_path, monkeypatch):
+    import pytest
+
+    infer = _load_module("mirai_infer_residency", "scripts/infer.py")
+    cfg = tmp_path / "policy.toml"
+    _write_config(cfg)
+    with cfg.open("a") as f:
+        print("[inference]\nstage_vae_after_denoiser = true\nkeep_vae_resident = true", file=f)
+    argv = ["infer.py", "--config", str(cfg), "--dry-run"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--no-keep-vae-resident"])
+    assert infer.main() == 0
+    monkeypatch.setattr(sys, "argv", [*argv, "--keep-vae-resident"])
+    with pytest.raises(ValueError, match="keep_vae_resident"):
+        infer.main()
+
+
+def test_cache_miss_does_not_clone_probe_and_final_step_is_dense(monkeypatch):
+    from mirai.core.inference.diffusion_cache import TeaCachePredictionCache, build_prediction_cache
+
+    x = torch.ones(4)
+    cache = TeaCachePredictionCache(threshold=.1, max_reuse=3, steps=4)
+    assert cache.lookup((x,)) is None
+    cache.store((x,), (x,))
+    with monkeypatch.context() as patch:
+        clone = mock.Mock(side_effect=AssertionError("unexpected clone on miss"))
+        patch.setattr(torch.Tensor, "clone", clone)
+        assert cache.lookup((x * 2,)) is None
+        clone.assert_not_called()
+
+    config = SimpleNamespace(diffusion_cache_threshold=.1, diffusion_cache_max_reuse=3)
+    cache = build_prediction_cache(config, steps=2)
+    assert cache.lookup((x,)) is None
+    cache.store((x,), (x,))
+    assert cache.lookup((x,)) is None
+
+
+def test_flow_step_host_schedule(monkeypatch):
+    from mirai.core.inference.solvers.flow import EulerFlowSolver
+    from mirai.core.inference.solvers.dmd import DMDStudentSolver, _ddim_ancestral_std
+
+    for steps, start in ((4, 0), (20, 0), (50, 0), (20, 7), (8, 0)):
+        student = steps == 8
+        solver = DMDStudentSolver() if student else EulerFlowSolver(shift=3)
+        solver.set_timesteps(steps)
+        if start:
+            solver.set_begin_index(start)
+        sigmas = solver.timesteps.tolist() + [0.0]
+        expected = actual = torch.linspace(-1, 1, 7)
+        rng = torch.Generator().manual_seed(7)
+        reference = torch.Generator().manual_seed(7)
+        for t, s, end in zip(solver.timesteps, sigmas, sigmas[1:]):
+            velocity = expected.sin()
+            if student and s >= solver.HIGH_NOISE_THRESHOLD:
+                u = torch.tensor(end)
+                std = _ddim_ancestral_std(t, u, eta=solver.DDIM_ETA)
+                expected = ((expected - t * velocity) * (1 - u)
+                            + (expected + (1 - t) * velocity) * (u**2 - std**2).sqrt()
+                            + std * torch.randn(7, generator=reference))
+            else:
+                expected = expected - velocity * (s - end)
+            with monkeypatch.context() as spy:
+                def forbid(*args):
+                    raise AssertionError("scalar read during step")
+                spy.setattr(torch.Tensor, "item", forbid)
+                spy.setattr(torch.Tensor, "__float__", forbid)
+                actual = solver.step(velocity, t, actual, generator=rng).prev_sample
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)

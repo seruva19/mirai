@@ -2686,3 +2686,33 @@ def test_device_cache_reads_only_unique_native_misses():
                 assert torch.equal(codes, source.data["q"][ids])
                 assert scales.dtype == torch.float32 and torch.equal(scales, source.data["s"][ids].float())
         assert source.calls == [("q", (1,)), ("s", (1,)), ("q", (3, 0)), ("s", (3, 0))]
+
+
+def test_persistent_probe_checkpoint_rng(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from torch.utils.checkpoint import checkpoint
+    from mirai.core.models.compressed_weights.execution import linear
+
+    def gemm(x, w, ends):
+        return torch.cat([x[a:b] @ weight.T for a, b, weight in zip([0, 2, 5], ends, w)])
+
+    monkeypatch.setitem(sys.modules, "mirai.vendors.qwen3_moe_fused", SimpleNamespace(grouped_gemm_forward=gemm))
+    monkeypatch.setattr(linear, "_PERSISTENT_PROBE_CACHE", {})
+    monkeypatch.setattr(linear, "torch", SimpleNamespace(**{**vars(torch), "device": lambda _: "cpu"}))
+    x = torch.ones(128, requires_grad=True)
+
+    def run(value):
+        assert linear._persistent_probe(8, 0)
+        return torch.nn.functional.dropout(value, p=.5)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        state = torch.get_rng_state()
+        for _ in range(2):
+            assert linear._persistent_probe(8, 0)
+            assert torch.equal(state, torch.get_rng_state())
+        linear._PERSISTENT_PROBE_CACHE.clear()
+        y = checkpoint(run, x, use_reentrant=True)
+        y.sum().backward()
+        torch.testing.assert_close(x.grad, y)

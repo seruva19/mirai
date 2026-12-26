@@ -186,7 +186,7 @@ from mirai.core.moe.routing.lightweight_experts import (
 from mirai.core.moe.routing.routers import route_expert_choice_logits
 from mirai.core.moe.monitoring.summary import (
     active_assignment_counts,
-    summarize_routing_by_diffusion_timestep,
+    summarize_timestep_counts,
     summarize_routing_stats,
 )
 from mirai.core.moe.artifacts.manifest import DEFAULT_DOWNLOAD_MANIFEST
@@ -3021,14 +3021,15 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             self._last_diagnostics = {}
             _clear_router_runtime_state(self.transformer)
             return prediction
+        routing_loads = {}
+        sample_loads = []
+        routing = _routing_stats(self.transformer, loads=routing_loads, sample_loads=sample_loads)
         if self._moe_bias_update_rate > 0.0:
-            for name, counts in _router_assignment_counts(self.transformer).items():
+            for name, counts in _router_assignment_counts(self.transformer, routing_loads).items():
                 previous = self._pending_router_loads.get(name)
                 self._pending_router_loads[name] = (
                     counts if previous is None else previous + counts
                 )
-        routing_loads = {}
-        routing = _routing_stats(self.transformer, loads=routing_loads)
         coverage_metrics = _expert_choice_coverage_metrics(
             self.transformer,
             alarm_threshold=self._expert_choice_coverage_alarm_threshold,
@@ -3139,16 +3140,10 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         # Raw (unweighted) per-step aux VALUES for telemetry -- emitted even
         # when the corresponding loss weights are 0.
         # Detached: never touches the loss graph, defaults stay bit-identical.
-        moe_balance_raw = (
-            float(torch.stack(balance_terms).mean().detach().float().cpu().item())
-            if balance_terms
-            else None
-        )
-        moe_z_raw = (
-            float(torch.stack(z_terms).mean().detach().float().cpu().item())
-            if z_terms
-            else None
-        )
+        metrics = [torch.stack(terms).mean().detach().float() for terms in (balance_terms, z_terms) if terms]
+        values = iter(torch.stack(metrics).cpu().tolist() if metrics else ())
+        moe_balance_raw = next(values) if balance_terms else None
+        moe_z_raw = next(values) if z_terms else None
         # Stochastic expert-subset router-consistency loss (opt-in; only present
         # when a KL weight is set AND the router is trainable). Rides the same
         # auxiliary-loss seam as the balance/z terms -> added to the total loss.
@@ -3190,20 +3185,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             if isinstance(module, LingBotVideoRouter)
             and getattr(module, "last_dataset_affinity_hit_rate", None) is not None
         ]
-        routing_states = []
-        for module in self.transformer.modules():
-            if not isinstance(module, LingBotVideoRouter):
-                continue
-            indices = getattr(module, "last_top_indices", None)
-            batch_size = int(getattr(module, "training_batch_size", 0))
-            tokens_per_sample = int(getattr(module, "training_tokens_per_sample", 0))
-            if indices is not None and batch_size > 0 and tokens_per_sample > 0:
-                routing_states.append(
-                    (indices, batch_size, tokens_per_sample, int(module.num_experts),
-                     getattr(module, "last_route_active_mask", None))
-                )
-        routing_summary["diffusion_timestep_buckets"] = (
-            summarize_routing_by_diffusion_timestep(routing_states, timestep_tensor)
+        routing_summary["diffusion_timestep_buckets"] = summarize_timestep_counts(
+            sample_loads, timestep_tensor.detach().float().reshape(-1).cpu()
         )
         if combination_usage:
             routing_summary["expert_combination_usage"] = combination_usage
@@ -3347,21 +3330,21 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
             total = counts.sum().clamp_min(1.0)
             dist = counts / total
             probs = dist.clamp_min(1e-12)
-            entropies.append(float(-(dist * probs.log()).sum().item()))
+            entropies.append(float(-(dist * probs.log()).sum()))
             mean = dist.mean().clamp_min(1e-20)
-            cvs.append(float((dist.std(unbiased=False) / mean).item()))
-            monopolies.append(float(dist.max().item()))
+            cvs.append(float(dist.std(unbiased=False) / mean))
+            monopolies.append(float(dist.max()))
             # Logical assignments can differ from physical transfers on cache hits.
-            uniques.append(float(int((counts > 0).sum().item())))
+            uniques.append(float((counts > 0).sum()))
             if capture:
-                snapshot[name] = dist.detach().cpu()
+                snapshot[name] = dist.detach() if dist.device.type == "cpu" else dist.detach().cpu()
             else:
                 ref = snapshot.get(name)
                 if ref is not None:
                     ref = ref.to(device=dist.device, dtype=dist.dtype)
                     kl = (dist * (dist.clamp_min(1e-12).log()
                                   - ref.clamp_min(1e-12).log())).sum()
-                    kls.append(float(kl.item()))
+                    kls.append(float(kl))
             if self._selection_margin_probe is not None:
                 scores = getattr(module, "last_scores", None)
                 if scores is not None and int(scores.shape[0]) == int(indices.shape[0]):

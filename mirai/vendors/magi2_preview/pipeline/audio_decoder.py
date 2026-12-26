@@ -69,6 +69,13 @@ class SAAudioFeatureExtractor:
             SA_RESCALE_STD, dtype=torch.float32, device=self.device
         ).view(1, -1, 1)
 
+    def to(self, device):
+        self.vae_model.to(device)
+        self.rescale_mean = self.rescale_mean.to(device)
+        self.rescale_std = self.rescale_std.to(device)
+        self.device = str(device)
+        return self
+
     @property
     def latent_fps(self) -> float:
         return self.sample_rate / self.downsampling_ratio

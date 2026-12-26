@@ -14,7 +14,7 @@ Layout & numerical specification for ``dX [M, K] = dY [M, N] @ W [N, K]``:
 - Native execution runs tiled ``torch._scaled_mm(left_e4m3_rowmajor,
   right_e4m3_colmajor, out_dtype=torch.float32, use_fast_accum=False)`` with
   FP32 accumulation across reduction tiles ``N // 128``, bounding temporary
-  workspace to one tile pair plus the ``[M_pad, K_pad]`` FP32 accumulator.
+  workspace to a tile pair, conversion scratch and two M-chunk FP32 matrices.
 - ``native=True`` fails closed on non-SM120 / non-CUDA devices and records
   verified kernel calls via ``record_dx_kernel_call("sm120_fp8_dx")``.
 """
@@ -102,6 +102,20 @@ def _quantize_weight_tile_n_e4m3(tile_fp32: "torch.Tensor") -> tuple["torch.Tens
     return codes, scales
 
 
+def _workspace_bytes(padded_k: int) -> tuple[int, int]:
+    """Fixed and per-row live bytes, excluding inputs and the final output.
+
+    Reserve twelve 32-bit lanes per tile element for the software E4M3 path
+    (magnitude, exponent, mantissa, masks, codes and expression temporaries).
+    This also covers padded weight storage and column-major repacking.
+    """
+    block = FP8_DX_BLOCK_SIZE
+    scratch = 12 * 4 * block
+    fixed = padded_k * scratch + _pad_multiple(padded_k, block) * 4 + 4
+    row = 4 * (2 * padded_k + block) + scratch + 4
+    return fixed, row
+
+
 def _run_fp8_dx_tiled_2d(
     dy_2d: "torch.Tensor",
     n_dim: int,
@@ -128,8 +142,7 @@ def _run_fp8_dx_tiled_2d(
     padded_n = _pad_multiple(n_dim, block)
     padded_k = _pad_multiple(k_dim, FP8_DX_MM_ALIGN) if native else k_dim
 
-    fixed_bytes = block * padded_k
-    row_bytes = block + padded_k * 4
+    fixed_bytes, row_bytes = _workspace_bytes(padded_k)
     tile_bytes = padded_m * row_bytes + fixed_bytes
     if tile_bytes > MAX_FP8_DX_TILE_WORKSPACE_BYTES:
         # Process in M-chunks to keep peak temporary tile workspace strictly bounded.
@@ -148,7 +161,7 @@ def _run_fp8_dx_tiled_2d(
                 f"FP8 dX chunking could not shrink m_dim={m_dim} below max_rows={max_rows} "
                 f"for padded_k={padded_k}."
             )
-        out = dy_2d.new_empty((m_dim, k_dim), dtype=torch.float32)
+        out = dy_2d.new_empty((m_dim, k_dim))
         for row0 in range(0, m_dim, max_rows):
             row1 = min(m_dim, row0 + max_rows)
             out[row0:row1] = _run_fp8_dx_tiled_2d(
@@ -156,17 +169,15 @@ def _run_fp8_dx_tiled_2d(
             )
         return out
 
-    dy_fp32 = dy_2d.float()
-    if padded_m != m_dim or padded_n != n_dim:
-        dy_fp32 = F.pad(dy_fp32, (0, padded_n - n_dim, 0, padded_m - m_dim))
-
     accumulator = torch.zeros((padded_m, padded_k), dtype=torch.float32, device=dy_2d.device)
     unit_scale = torch.ones(1, device=dy_2d.device, dtype=torch.float32) if native else None
 
     for n_block in range(padded_n // block):
         n_start = n_block * block
         n_end = min(n_dim, n_start + block)
-        dy_tile = dy_fp32[:, n_start : n_start + block]
+        dy_tile = dy_2d[:, n_start:n_end].float()
+        if padded_m != m_dim or n_end - n_start != block:
+            dy_tile = F.pad(dy_tile, (0, block - (n_end - n_start), 0, padded_m - m_dim))
         dy_codes, dy_scales = _quantize_dy_tile_e4m3(dy_tile)
         w_codes, w_col_scales = tile_provider(n_block, n_start, n_end, padded_k)
 
@@ -184,10 +195,13 @@ def _run_fp8_dx_tiled_2d(
             )
             partial.mul_(dy_scales.unsqueeze(-1))
             accumulator.addcmul_(partial, w_col_scales.unsqueeze(0))
+            del partial, left, right
         else:
             left_fp32 = _decode_e4m3(dy_codes) * dy_scales.unsqueeze(-1)
             right_fp32 = _decode_e4m3(w_codes) * w_col_scales.unsqueeze(0)
             accumulator.addmm_(left_fp32, right_fp32)
+            del left_fp32, right_fp32
+        del dy_tile, dy_codes, dy_scales, w_codes, w_col_scales
 
     if native:
         from mirai.core.moe.runtime.gemm import record_dx_kernel_call
@@ -222,16 +236,14 @@ def sm120_fp8_dx_blockwise(
     padded_out = math.ceil(out_features / block) * block
     padded_in_blocks = math.ceil(in_features / block) * block
     target_device = grad_output.device
-    w_codes_dev = codes.to(device=target_device)
-    w_scales_dev = scales.to(device=target_device, dtype=torch.float32)
 
     def tile_provider(n_block: int, n_start: int, n_end: int, padded_k: int):
-        tile = w_codes_dev[n_start:n_end, :]
+        tile = codes[n_start:n_end, :].to(device=target_device)
         pad_rows = block - (n_end - n_start)
         pad_cols = padded_k - in_features
         if pad_rows > 0 or pad_cols > 0:
             tile = F.pad(tile, (0, pad_cols, 0, pad_rows))
-        col_scales = w_scales_dev[n_block].repeat_interleave(block)
+        col_scales = scales[n_block].to(device=target_device, dtype=torch.float32).repeat_interleave(block)
         if padded_k <= padded_in_blocks:
             col_scales = col_scales[:padded_k]
         else:
@@ -263,10 +275,9 @@ def sm120_fp8_dx_from_dense_weight(
         return grad_output.new_empty((*leading, in_features))
 
     block = FP8_DX_BLOCK_SIZE
-    w_fp32 = weight_n_k.to(device=grad_output.device, dtype=torch.float32)
 
     def tile_provider(n_block: int, n_start: int, n_end: int, padded_k: int):
-        tile = w_fp32[n_start:n_end, :]
+        tile = weight_n_k[n_start:n_end, :].to(device=grad_output.device, dtype=torch.float32)
         pad_rows = block - (n_end - n_start)
         pad_cols = padded_k - in_features
         if pad_rows > 0 or pad_cols > 0:

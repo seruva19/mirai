@@ -506,3 +506,153 @@ class TrainingRuntimePolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_manual_expert_ids_require_bounded_integers():
+    import pytest
+    from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+    for ids in ("12", [1.9], [-0.2], [True], ["1"], (1,)):
+        with pytest.raises(ValueError, match="selected_expert_ids"):
+            TrainingConfig.from_dict({"optimizer": {"selected_expert_ids": ids}})
+    config = TrainingConfig()
+    for ids in ([config.model.params.num_experts], [-1], [True], [1, 1], "12"):
+        config.optimizer.selected_expert_ids = ids
+        with pytest.raises(ValueError, match="selected_expert_ids"):
+            validate_training_runtime_config(config)
+
+
+def test_step_mean_uses_unscaled_sample_losses():
+    import torch
+    from mirai.core.training.runtime.execution import StepStatisticsAccumulator
+
+    for accumulation in (1, 2):
+        stats = StepStatisticsAccumulator()
+        for values in ([[1., 4., 4.]] if accumulation == 1 else [[1.], [4., 4.]]):
+            samples = torch.tensor(values)
+            raw = samples.mean()
+            result = TrainingLossResult(raw / accumulation, raw, samples, samples,
+                                        torch.ones_like(samples), samples, samples)
+            stats.append(result.loss, result)
+        metrics = stats.finish(result, SimpleNamespace(observed_fraction=None))
+        assert metrics["loss_step_mean"] == 3.
+
+
+def test_skipped_windows_advance_sampling_after_resume(monkeypatch):
+    from unittest.mock import MagicMock
+    import torch
+    from mirai.core.training.lifecycle import training_step_pre as step
+    import random
+    from mirai.core.training.lifecycle.session_state import (
+        build_checkpoint_payload, init_training_run_state, restore_training_run_state,
+    )
+    from mirai.core.training.runtime.execution import apply_optimizer_update
+
+    cfg = TrainingConfig()
+    policy = MagicMock()
+    policy.select_records.return_value = [{}]
+    curriculum = MagicMock()
+    curriculum.filter_records_for_batch.return_value = ([{}], None)
+    session = SimpleNamespace(config=cfg, trainer=SimpleNamespace(training_policies=policy),
+                              grad_accum=2, curriculum=curriculum, temporal_groups={},
+                              train_records=[{}], temporal_base_ids=[], compute_dtype=torch.float32,
+                              compute_device=torch.device("cpu"))
+    monkeypatch.setattr(step, "build_batch_from_records", lambda records, **kwargs: kwargs)
+    trainer = MagicMock()
+    session.run_state = init_training_run_state(trainer=trainer, config=cfg)
+    session.run_state.global_step = 3
+    rng = random.Random(3)
+    for skipped in range(3):
+        context = step.resolve_step_sampling_context(session)
+        factory = step._build_training_batch_factory(session=session, sampling_context=context)
+        assert [factory(i)["global_batch_index"] for i in range(2)] == [6 + skipped * 2, 7 + skipped * 2]
+        assert context.epoch_index == 0
+        assert curriculum.filter_records_for_batch.call_args.kwargs["step"] == 3
+        if skipped == 2:
+            break
+        state = session.run_state
+        update = apply_optimizer_update(
+            params=[], optimizer=MagicMock(), scheduler=MagicMock(), pipeline=trainer.pipeline,
+            max_grad_norm=1., optimizer_cpu_offload=False, non_finite_gradients=True,
+            non_finite_grad_policy="skip_step", consecutive_skipped_steps=state.consecutive_skipped_steps,
+            max_consecutive_skipped_steps=4, skipped_steps=state.skipped_steps, global_step=state.global_step,
+        )
+        assert not update.advanced
+        state.skipped_steps = update.skipped_steps
+        state.consecutive_skipped_steps = update.consecutive_skipped_steps
+        payload = build_checkpoint_payload(
+            step=update.global_step, trainer=trainer, optimizer=MagicMock(), scheduler=MagicMock(),
+            rng=rng, state=state, config=cfg, manifest_sha256="",
+        )
+        session.run_state = restore_training_run_state(
+            state=init_training_run_state(trainer=trainer, config=cfg), payload=payload, rng=rng, config=cfg,
+        )
+        assert session.run_state.consecutive_skipped_steps == skipped + 1
+    cfg.dataset.online_temporal_resampling = True
+    monkeypatch.setattr(step, "build_temporal_groups", lambda _: (["a"], {}))
+    assert step.resolve_step_sampling_context(session).epoch_index == 3
+
+
+def test_conditioned_prior_preserves_scale_and_statistics():
+    import pytest
+    import torch
+    from unittest.mock import MagicMock
+    from mirai.core.training.objectives.engine import compute_training_loss
+    from mirai.core.training.objectives.flow_matching import FlowMatchingObjective
+    from mirai.core.training.runtime.execution import StepStatisticsAccumulator
+    from mirai.core.training.strategies.base import TrainingInputs
+
+    config = TrainingConfig()
+    config.training.prior_loss_weight = 2.
+    x = torch.tensor([[1.], [2.]])
+    inputs = TrainingInputs(x, torch.tensor([0.1, 0.3]), x, x, {}, extra_forward_kwargs={"cond": x})
+    strategy, sampler = MagicMock(), MagicMock()
+    strategy.prepare_inputs.return_value = inputs
+    strategy.compute_per_sample_loss.return_value = x.flatten()
+    scale = torch.nn.Parameter(torch.tensor(1.))
+    calls = []
+
+    def forward(*args, cond=None):
+        calls.append((pipeline.scale, torch.is_grad_enabled(), cond is x))
+        if pipeline.scale == 0 and pipeline.fail:
+            raise RuntimeError("prior failed")
+        return x * scale * pipeline.scale
+
+    pipeline = SimpleNamespace(scale=0.5, fail=False, forward=forward,
+                               get_lora_scale=lambda: pipeline.scale,
+                               set_lora_scale=lambda value: setattr(pipeline, "scale", value),
+                               get_training_auxiliary_losses=dict, get_training_diagnostics=dict,
+                               compute_target=lambda **_: x)
+    objective = FlowMatchingObjective()
+    objective.configure(config)
+
+    def evaluate():
+        return compute_training_loss(
+            config=config, batch={"source_type": "regularization"}, pipeline=pipeline,
+            strategy=strategy, objective=objective, loss_fn=None, timestep_sampler=sampler,
+            noise_generator=None, predict=lambda prepared: forward(**prepared.extra_forward_kwargs),
+            strategy_prepare_accepts_training=True, gradient_accumulation=2,
+        )
+
+    result = evaluate()
+    assert calls == [(0., False, True), (0.5, True, True)]
+    assert not result.per_sample_loss.requires_grad
+    stats = StepStatisticsAccumulator()
+    stats.append(result.loss, result)
+    metrics = stats.finish(result, SimpleNamespace(observed_fraction=None))
+    assert metrics["per_sample_loss"] == [0.25, 1.]
+    assert metrics["loss_step_mean"] == 1.25
+    result.loss.backward()
+    assert scale.grad.item() == 1.25
+    calls.clear()
+    objective.replay = MagicMock()
+    objective.replay.prepare.return_value = inputs
+    config.training.backward_compaction_mode = "token_hypothesis"
+    evaluate()
+    objective.replay.evaluate.assert_not_called()
+    assert calls == [(0., False, True), (0.5, True, True)]
+    sampler.update_loss.assert_not_called()
+    pipeline.fail = True
+    with pytest.raises(RuntimeError, match="prior failed"):
+        evaluate()
+    assert pipeline.scale == 0.5

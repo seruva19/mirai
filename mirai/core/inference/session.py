@@ -42,6 +42,7 @@ from mirai.core.inference.prompt_rewriter import (
     rewrite_inference_prompts,
 )
 from mirai.core.inference.component_residency import (
+    residency_overrides,
     resolve_inference_component_residency,
 )
 from mirai.core.models.native_video import (
@@ -624,9 +625,19 @@ class InferenceSession:
 
         adapter_path = str(adapter or "").strip()
         register_builtin_components()
+        overrides = residency_overrides(keep_text_encoder_resident, keep_vae_resident)
         cfg, runtime_policy_notes = load_runtime_config(
-            config_path,
-            entrypoint="infer",
+            config_path, entrypoint="infer", **({"inference_overrides": overrides} if overrides else {})
+        )
+        component_residency = resolve_inference_component_residency(
+            config_text_encoder=cfg.inference.keep_text_encoder_resident,
+            config_vae=cfg.inference.keep_vae_resident,
+            text_encoder_override=keep_text_encoder_resident,
+            vae_override=keep_vae_resident,
+        )
+        component_residency.validate(
+            stage_text_encoder=cfg.inference.stage_text_encoder_before_denoiser,
+            stage_vae=cfg.inference.stage_vae_after_denoiser,
         )
         if validate_paths is not None:
             validate_paths(cfg)
@@ -791,11 +802,6 @@ class InferenceSession:
             stage_text_encoder = bool(
                 cfg.inference.stage_text_encoder_before_denoiser
             )
-            if stage_text_encoder and bool(cfg.inference.keep_text_encoder_resident):
-                raise ValueError(
-                    "inference.stage_text_encoder_before_denoiser=true is incompatible "
-                    "with inference.keep_text_encoder_resident=true."
-                )
             if stage_text_encoder and str(compile_mode or "").strip():
                 raise ValueError(
                     "inference.stage_text_encoder_before_denoiser=true is currently "
@@ -917,12 +923,6 @@ class InferenceSession:
             trainer.pipeline.set_text_encoder_weight_quantization(
                 str(cfg.inference.text_encoder_weight_quantization)
             )
-            component_residency = resolve_inference_component_residency(
-                config_text_encoder=bool(cfg.inference.keep_text_encoder_resident),
-                config_vae=bool(cfg.inference.keep_vae_resident),
-                text_encoder_override=keep_text_encoder_resident,
-                vae_override=keep_vae_resident,
-            )
             session._arm_expert_feature_cache()
             session._arm_moe_token_chunking()
             if component_residency.text_encoder:
@@ -1023,7 +1023,11 @@ class InferenceSession:
         try:
             self._offload_modules()
         finally:
-            _close_packed_streams(self.pipeline)
+            try:
+                if isinstance(self.pipeline, NativeVideoPipeline):
+                    self.pipeline.release_inference_runtime()
+            finally:
+                _close_packed_streams(self.pipeline)
 
     def _offload_modules(self) -> None:
         if getattr(self, "_paged_arena_bytes", 0):
@@ -1045,20 +1049,26 @@ class InferenceSession:
                     except Exception:
                         pass
         if self._resident_text_encoder:
-            del self.pipeline.load_text_encoder
-            del self.pipeline.offload_text_encoder
-            self._resident_text_encoder = False
             try:
-                self.pipeline.offload_text_encoder()
+                self._release_text_encoder()
             except Exception:
                 pass
         if self._resident_vae:
-            del self.pipeline.offload_vae
-            self._resident_vae = False
             try:
-                self.pipeline.offload_vae()
+                self._release_vae()
             except Exception:
                 pass
+
+    def _release_text_encoder(self) -> None:
+        del self.pipeline.load_text_encoder
+        del self.pipeline.offload_text_encoder
+        self._resident_text_encoder = False
+        self.pipeline.offload_text_encoder()
+
+    def _release_vae(self) -> None:
+        del self.pipeline.offload_vae
+        self._resident_vae = False
+        self.pipeline.offload_vae()
 
     def _ensure_base_placement(self) -> None:
         """Restore the base transformer after an on-demand refiner released it."""
@@ -1163,6 +1173,8 @@ class InferenceSession:
         reference_images: Sequence[Any] | None = None,
         denoising_strength: float | None = None,
         preserve_input_audio: bool | None = None,
+        keep_text_encoder_resident: bool | None = None,
+        keep_vae_resident: bool | None = None,
     ) -> dict:
         """Run one denoise + decode and return the ``scripts/infer.py`` payload.
 
@@ -1180,6 +1192,24 @@ class InferenceSession:
         transformer is released off the compute device before the refiner is
         loaded (VRAM realism).
         """
+        residency = resolve_inference_component_residency(
+            config_text_encoder=getattr(self.cfg.inference, "keep_text_encoder_resident", False),
+            config_vae=getattr(self.cfg.inference, "keep_vae_resident", False),
+            text_encoder_override=keep_text_encoder_resident,
+            vae_override=keep_vae_resident,
+        )
+        residency.validate(
+            stage_text_encoder=getattr(self, "_stage_text_encoder_before_denoiser", False),
+            stage_vae=getattr(self, "_stage_vae_after_denoiser", False),
+        )
+        if not residency.text_encoder and getattr(self, "_resident_text_encoder", False):
+            self._release_text_encoder()
+        if not residency.vae and getattr(self, "_resident_vae", False):
+            self._release_vae()
+        if residency.text_encoder:
+            self._make_text_encoder_resident()
+        if residency.vae:
+            self._make_vae_resident()
         output_fps = resolve_output_fps(pipeline=self.pipeline, requested=fps)
         from mirai.core.inference.cfg_schedule import CfgSchedule
         from mirai.core.inference.diffusion_cache import build_prediction_cache

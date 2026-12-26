@@ -386,6 +386,9 @@ if triton is not None:
             tl.store(p_ptr + offsets, p_new.to(p_ptr.dtype.element_ty), mask=mask)
 
 
+_ResumeGroups = tuple[int, list[tuple[int, ...]]]
+
+
 class AdamW8BitSR(torch.optim.Optimizer):
     """8-bit AdamW with closed-form 7-decade codebook and dual Philox stochastic rounding."""
 
@@ -412,6 +415,8 @@ class AdamW8BitSR(torch.optim.Optimizer):
             raise ValueError("AdamW8BitSR block_size must be a positive power of two.")
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
         self.seed = int(seed)
+        self._resume_groups: _ResumeGroups | None = None
+        self._philox_keys: dict[int, tuple[int, int]] = {}
         self.block_size = int(block_size)
         self.use_triton = bool(use_triton)
 
@@ -448,6 +453,63 @@ class AdamW8BitSR(torch.optim.Optimizer):
         }
         return payload
 
+    def _restore_groups(
+        self, names: Any, groups: Any, expected: list[list[str]],
+    ) -> tuple[list[dict[str, Any]], _ResumeGroups | None]:
+        if not isinstance(names, list) or not isinstance(groups, list) or len(names) != len(groups):
+            raise ValueError("AdamW8BitSR invalid saved group layout.")
+        by_name = {}
+        ids = set()
+        for index, (labels, group) in enumerate(zip(names, groups, strict=True)):
+            params = group.get("params") if isinstance(group, dict) else None
+            if not isinstance(labels, list) or not isinstance(params, list) or len(labels) != len(params):
+                raise ValueError("AdamW8BitSR invalid saved parameter layout.")
+            for name, pid in zip(labels, params, strict=True):
+                if not isinstance(name, str) or name in by_name or type(pid) is not int or pid in ids:
+                    raise ValueError("AdamW8BitSR invalid or duplicate parameter name or ID.")
+                by_name[name] = (index, pid)
+                ids.add(pid)
+        flat = [name for labels in expected for name in labels]
+        if len(flat) != len(by_name) or set(flat) != by_name.keys():
+            raise ValueError("AdamW8BitSR state_dict metadata does not match optimizer layout.")
+        if names == expected:
+            return groups, None
+
+        restored = []
+        sources = []
+        for labels, current in zip(expected, self.param_groups, strict=True):
+            indices = tuple(dict.fromkeys(by_name[name][0] for name in labels))
+            if not indices:
+                raise ValueError("AdamW8BitSR cannot remap an empty parameter group.")
+            sources.append(indices)
+            options = [{k: v for k, v in groups[i].items()
+                        if k not in {"params", "param_names", "weight_decay"}} for i in indices]
+            if any(option != options[0] for option in options[1:]):
+                raise ValueError("AdamW8BitSR cannot merge conflicting parameter group settings.")
+            # PyTorch binds saved state IDs to current parameters in group order.
+            group = {**current, **options[0], "params": [by_name[name][1] for name in labels]}
+            if any("param_names" in groups[i] for i in indices):
+                group["param_names"] = labels
+            restored.append(group)
+        return restored, (len(groups), sources)
+
+    def remap_scheduler_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        if self._resume_groups is None:
+            return state
+        count, sources = self._resume_groups
+        result = dict(state)
+        for key in ("base_lrs", "_last_lr", "lr_lambdas", "min_lrs", "max_lrs",
+                    "base_momentums", "max_momentums"):
+            if key not in state:
+                continue
+            values = state[key]
+            if not isinstance(values, (list, tuple)) or len(values) != count:
+                raise ValueError(f"AdamW8BitSR scheduler {key} does not match saved groups.")
+            if any(values[i] != values[group[0]] for group in sources for i in group[1:]):
+                raise ValueError(f"AdamW8BitSR cannot merge conflicting scheduler {key}.")
+            result[key] = [values[group[0]] for group in sources]
+        return result
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         payload = dict(state_dict)
         meta = payload.pop("mirai_adamw_8bit_sr", None)
@@ -456,16 +518,17 @@ class AdamW8BitSR(torch.optim.Optimizer):
             not isinstance(meta, dict)
             or meta.get("version") != 1
             or int(meta.get("block_size", -1)) != self.block_size
-            or meta.get("names") != expected_names
         ):
             raise ValueError("AdamW8BitSR state_dict metadata does not match optimizer layout.")
         raw_state = state_dict.get("state", {})
-        raw_groups = state_dict.get("param_groups", [])
+        raw_groups, resume_groups = self._restore_groups(
+            meta.get("names"), payload.get("param_groups"), expected_names,
+        )
+        payload["param_groups"] = raw_groups
         raw_by_param: dict[int, dict[str, Any]] = {}
-        if isinstance(raw_state, dict) and isinstance(raw_groups, list):
-            for g_local, g_saved in zip(self.param_groups, raw_groups, strict=False):
-                saved_ids = g_saved.get("params", []) if isinstance(g_saved, dict) else []
-                for p, pid in zip(g_local["params"], saved_ids, strict=False):
+        if isinstance(raw_state, dict):
+            for g_local, g_saved in zip(self.param_groups, raw_groups, strict=True):
+                for p, pid in zip(g_local["params"], g_saved["params"], strict=True):
                     st_raw = raw_state.get(pid)
                     if isinstance(st_raw, dict):
                         numel = int(p.numel())
@@ -493,7 +556,9 @@ class AdamW8BitSR(torch.optim.Optimizer):
                             )
                         raw_by_param[id(p)] = st_raw
         self.seed = int(meta.get("seed", self.seed))
+        self._philox_keys.clear()
         super().load_state_dict(payload)
+        self._resume_groups = resume_groups
         for group in self.param_groups:
             for p in group["params"]:
                 st = self.state.get(p)
@@ -532,7 +597,10 @@ class AdamW8BitSR(torch.optim.Optimizer):
                 state["step"] = step_num
                 bc1 = 1.0 - (beta1 ** step_num)
                 bc2 = 1.0 - (beta2 ** step_num)
-                key0, key1 = _seed_name_key(self.seed, self._names[id(param)])
+                pid = id(param)
+                if pid not in self._philox_keys:
+                    self._philox_keys[pid] = _seed_name_key(self.seed, self._names[pid])
+                key0, key1 = self._philox_keys[pid]
 
                 g_view = grad.contiguous().view(-1)
                 m_codes = state["m_codes"]
@@ -569,6 +637,7 @@ class AdamW8BitSR(torch.optim.Optimizer):
                         BLOCK_SIZE=self.block_size,
                         IS_BF16=(param.dtype == torch.bfloat16),
                     )
+                    torch.autograd.graph.increment_version(param)
                     continue
 
                 p_view = param.view(-1) if param.is_contiguous() else param.contiguous().view(-1)

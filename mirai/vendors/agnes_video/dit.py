@@ -424,6 +424,44 @@ class SparseMoEMLP(nn.Module):
         self._last_aux_loss = None
         self._last_expert_frac = None
         self.released_inference_grouped = False
+        self._grouped_resident = False
+        self._grouped_weights = None
+
+    def clear_grouped_weights(self):
+        self._grouped_weights = None
+
+    def _apply(self, fn, recurse=True):
+        self.clear_grouped_weights()
+        return super()._apply(fn, recurse=recurse)
+
+    @torch.no_grad()
+    def prepare_grouped_weights(self, dtype, *, resident=True):
+        """Share frozen expert storage with BMM, including strided flat-ring views."""
+        self.clear_grouped_weights()
+        self._grouped_resident = resident
+        if not self._can_use_inference_bmm():
+            return
+        groups = []
+        for name in ("up_gate_proj", "down_proj"):
+            weights = [getattr(expert, name).weight for expert in self.experts]
+            first = weights[0]
+            if any(w.requires_grad or w.dtype != dtype or not w.is_contiguous() for w in weights):
+                return
+            stride = weights[1].storage_offset() - first.storage_offset()
+            if stride >= first.numel() and all(
+                w.untyped_storage() == first.untyped_storage()
+                and w.storage_offset() == first.storage_offset() + i * stride
+                for i, w in enumerate(weights)
+            ):
+                grouped = first.as_strided((len(weights), *first.shape), (stride, *first.stride()))
+            elif resident:
+                grouped = torch.stack(weights)
+                for weight, view in zip(weights, grouped.unbind(), strict=True):
+                    weight.data = view
+            else:
+                return
+            groups.append(grouped)
+        self._grouped_weights = tuple(groups)
 
     @property
     def last_aux_loss(self):
@@ -460,15 +498,26 @@ class SparseMoEMLP(nn.Module):
         padded_gates = x.new_zeros(len(self.experts), maximum)
         padded[sorted_ids, columns] = x[order]
         padded_gates[sorted_ids, columns] = gates[:, 0].to(x.dtype)[order]
-        up_weights = torch.stack([expert.up_gate_proj.weight.to(x.dtype) for expert in self.experts])
+        if self._grouped_resident and (self._grouped_weights is None or any(
+            projection.weight.data_ptr() != group[i].data_ptr()
+            for i, expert in enumerate(self.experts)
+            for projection, group in zip((expert.up_gate_proj, expert.down_proj), self._grouped_weights)
+        )):
+            self.prepare_grouped_weights(x.dtype)
+        if self._grouped_weights is None or self._grouped_weights[0].dtype != x.dtype:
+            up_weights = torch.stack([expert.up_gate_proj.weight.to(x.dtype) for expert in self.experts])
+            down_weights = torch.stack([expert.down_proj.weight.to(x.dtype) for expert in self.experts])
+        else:
+            up_weights, down_weights = self._grouped_weights
         projected = torch.bmm(padded, up_weights.transpose(-2, -1)).to(x.dtype)
-        lengths = counts.tolist()
+        has_delta = any(isinstance(proj, InferenceDeltaProjection) and getattr(proj, "lora_scale", 1.0) != 0
+                        for expert in self.experts for proj in (expert.up_gate_proj, expert.down_proj))
+        lengths = counts.tolist() if has_delta else ()
         for index, (expert, length) in enumerate(zip(self.experts, lengths)):
             if length and isinstance(expert.up_gate_proj, InferenceDeltaProjection):
                 projected[index, :length] = expert.up_gate_proj.apply_inference_delta(
                     padded[index, :length], projected[index, :length])
         hidden = self.experts[0].activation_func(projected).to(x.dtype)
-        down_weights = torch.stack([expert.down_proj.weight.to(x.dtype) for expert in self.experts])
         prediction = torch.bmm(hidden, down_weights.transpose(-2, -1)).to(x.dtype)
         for index, (expert, length) in enumerate(zip(self.experts, lengths)):
             if length and isinstance(expert.down_proj, InferenceDeltaProjection):

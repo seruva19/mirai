@@ -266,25 +266,19 @@ def _run_pre_postprocessed_training_step(
             if unavailable_reason is not None:
                 loss_spike_rollback_state.mark_unrestorable(unavailable_reason)
 
-    base_batch_factory = _build_training_batch_factory(
-        session=session,
-        sampling_context=sampling_context,
-    )
-    build_training_batch = base_batch_factory
-    if (
-        loss_spike_mode == "rerun_once"
-        and loss_spike_rollback_state is not None
-        and loss_spike_rollback_state.can_restore
-    ):
-        def build_training_batch(micro_batch_index):
-            batch = base_batch_factory(micro_batch_index)
+    build_cpu_batch = _build_cpu_batch_factory(session=session, sampling_context=sampling_context)
+
+    def build_training_batch(micro_batch_index):
+        batch = build_cpu_batch(micro_batch_index)
+        if (loss_spike_mode == "rerun_once" and loss_spike_rollback_state is not None
+                and loss_spike_rollback_state.can_restore):
             try:
                 loss_spike_microbatch_cache.append(deepcopy(batch))
             except Exception as exc:
                 loss_spike_rollback_state.mark_unrestorable(
                     f"Could not cache microbatch {int(micro_batch_index)} for rollback: {exc}"
                 )
-            return batch
+        return _place_batch(session, batch)
 
     def _run_gradient_accumulation(batch_factory):
         return accumulate_training_gradients(
@@ -440,7 +434,7 @@ def _run_pre_postprocessed_training_step(
                     if restore_step_rollback_state(loss_spike_rollback_state):
                         reset_gradients()
                         replay_result = _run_gradient_accumulation(
-                            lambda micro_batch_index: loss_spike_microbatch_cache[int(micro_batch_index)]
+                            lambda index: _place_batch(session, loss_spike_microbatch_cache[index])
                         )
                         run_state.gradient_offload_ops += replay_result.gradient_offload_ops
                         accumulation_result = replay_result
@@ -749,7 +743,16 @@ def _plan_routing_window(session, profile, window):
     return result
 
 
-def _build_training_batch_factory(
+def _place_batch(session, batch):
+    return move_batch_to_device(batch, device=session.compute_device, dtype=session.compute_dtype)
+
+
+def _build_training_batch_factory(*, session: Any, sampling_context: StepSamplingContext):
+    build = _build_cpu_batch_factory(session=session, sampling_context=sampling_context)
+    return lambda index: _place_batch(session, build(index))
+
+
+def _build_cpu_batch_factory(
     *,
     session: Any,
     sampling_context: StepSamplingContext,
@@ -758,7 +761,10 @@ def _build_training_batch_factory(
     run_state = session.run_state
 
     def _global_index(micro_batch_index):
-        return int(run_state.global_step) * int(session.grad_accum) + micro_batch_index
+        window = int(run_state.global_step)
+        if not config.dataset.online_temporal_resampling:
+            window += int(getattr(run_state, "skipped_steps", 0))
+        return window * int(session.grad_accum) + micro_batch_index
 
     def _candidate_records(global_batch_index):
         batch_records, _selected_task = session.curriculum.filter_records_for_batch(
@@ -827,11 +833,7 @@ def _build_training_batch_factory(
                 training_policies=session.trainer.training_policies,
                 global_batch_index=global_batch_index,
             )
-            return move_batch_to_device(
-                batch,
-                device=session.compute_device,
-                dtype=session.compute_dtype,
-            )
+            return batch
         if planned is None:
             chosen_records = _select_records(batch_records, global_batch_index)
             timesteps = None
@@ -853,10 +855,6 @@ def _build_training_batch_factory(
         )
         if timesteps is not None:
             batch[ROUTING_TIMESTEPS_KEY] = timesteps
-        return move_batch_to_device(
-            batch,
-            device=session.compute_device,
-            dtype=session.compute_dtype,
-        )
+        return batch
 
     return _build_training_batch

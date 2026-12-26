@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from mirai.core.moe.monitoring.summary import active_assignment_counts
 from mirai.core.moe.runtime.routed_gemm import (
     RoutedFusionSpec,
     RoutedGroupLayout,
@@ -31,7 +32,7 @@ class LingBotRoutedTritonBackend:
         flat_scores = top_scores.reshape(-1)
         flat_experts = top_indices.reshape(-1)
         grouped_to_assignment = flat_experts.argsort(stable=True)
-        counts = torch.bincount(flat_experts, minlength=int(experts.w1.shape[0]))
+        counts = active_assignment_counts(flat_experts, int(experts.w1.shape[0]), None)[0]
         boundaries = counts.cumsum(0).to(torch.int32)
         top_k = int(top_indices.shape[1])
         layout = RoutedGroupLayout(
@@ -58,7 +59,7 @@ class LingBotRoutedTritonBackend:
         verdicts.append(
             routed_gemm_verdict(
                 self.mode,
-                tokens.new_empty((int(flat_scores.numel()), int(experts.w2.shape[-1]))),
+                tokens.new_empty((0, int(experts.w2.shape[-1]))),
                 experts.w2.transpose(-2, -1),
                 RoutedFusionSpec(output=RoutedOutputMode.WEIGHTED_TOKEN_REDUCTION),
                 training=torch.is_grad_enabled(),

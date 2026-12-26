@@ -9,6 +9,7 @@ reference computation; only the persistent state is quantized.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 import math
 from typing import Any, Mapping
 
@@ -143,11 +144,16 @@ class PackedMomentState:
             raise ValueError("QEMA bases must be finite and lie in [0, 1].")
 
 
-def _padded_blocks(tensor: Any, *, block_size: int) -> tuple[Any, int]:
+@cache
+def _de4_levels(device, dtype):
+    return torch.tensor(SIGNED_DE_4BIT_LEVELS, device=device, dtype=dtype)
+
+
+def _padded_blocks(tensor: Any, *, block_size: int, validate: bool) -> tuple[Any, int]:
     values = tensor.detach().to(dtype=torch.float32).reshape(-1)
     if values.numel() == 0:
         raise ValueError("Cannot quantize an empty optimizer moment.")
-    if not torch.isfinite(values).all():
+    if validate and not torch.isfinite(values).all():
         raise ValueError("Optimizer moments must be finite before quantization.")
     blocks = math.ceil(values.numel() / block_size)
     padded_numel = blocks * block_size
@@ -202,23 +208,20 @@ def encode_signed_de_4bit(
     tensor: Any,
     *,
     block_size: int = SOLO_4_2_BLOCK_SIZE,
+    _validate: bool = True,
 ) -> PackedMomentState:
     """Encode a signed first moment with SOLO's 4-bit DE mapping."""
 
     if block_size != SOLO_4_2_BLOCK_SIZE:
         raise ValueError("SOLO 4/2-bit optimizer state requires block_size=128.")
-    blocks, _ = _padded_blocks(tensor, block_size=block_size)
+    blocks, _ = _padded_blocks(tensor, block_size=block_size, validate=_validate)
     scales = blocks.abs().amax(dim=1)
     normalized = torch.where(
         scales[:, None] > 0,
         blocks / scales.clamp_min(torch.finfo(torch.float32).tiny)[:, None],
         torch.zeros_like(blocks),
     )
-    levels = torch.tensor(
-        SIGNED_DE_4BIT_LEVELS,
-        device=blocks.device,
-        dtype=torch.float32,
-    )
+    levels = _de4_levels(blocks.device, torch.float32)
     result = PackedMomentState(
         encoding="signed_de_4bit",
         codes=_pack_4bit(_nearest_code(normalized, levels)),
@@ -227,19 +230,17 @@ def encode_signed_de_4bit(
         shape=tuple(int(value) for value in tensor.shape),
         block_size=block_size,
     )
-    result.validate()
+    if _validate:
+        result.validate()
     return result
 
 
-def decode_signed_de_4bit(payload: PackedMomentState) -> Any:
-    payload.validate()
+def decode_signed_de_4bit(payload: PackedMomentState, *, _validate: bool = True) -> Any:
+    if _validate:
+        payload.validate()
     if payload.encoding != "signed_de_4bit":
         raise ValueError("Expected a signed DE4 optimizer moment.")
-    levels = torch.tensor(
-        SIGNED_DE_4BIT_LEVELS,
-        device=payload.codes.device,
-        dtype=torch.float32,
-    )
+    levels = _de4_levels(payload.codes.device, torch.float32)
     values = levels[_unpack_4bit(payload.codes).long()].view(
         -1, payload.block_size
     )
@@ -252,6 +253,7 @@ def encode_unsigned_qema_2bit(
     *,
     block_size: int = SOLO_4_2_BLOCK_SIZE,
     quantile: float = SOLO_4_2_QUANTILE,
+    _validate: bool = True,
 ) -> PackedMomentState:
     """Encode an unsigned second moment with SOLO's logarithmic QEMA map."""
 
@@ -259,9 +261,9 @@ def encode_unsigned_qema_2bit(
         raise ValueError("SOLO 4/2-bit optimizer state requires block_size=128.")
     if quantile != SOLO_4_2_QUANTILE:
         raise ValueError("SOLO 4/2-bit optimizer state requires quantile=0.1.")
-    if (tensor < 0).any():
+    if _validate and (tensor < 0).any():
         raise ValueError("Unsigned QEMA optimizer moments must be non-negative.")
-    blocks, original_numel = _padded_blocks(tensor, block_size=block_size)
+    blocks, original_numel = _padded_blocks(tensor, block_size=block_size, validate=_validate)
     scales = blocks.amax(dim=1)
     normalized = torch.where(
         scales[:, None] > 0,
@@ -304,27 +306,27 @@ def encode_unsigned_qema_2bit(
         shape=tuple(int(value) for value in tensor.shape),
         block_size=block_size,
     )
-    result.validate()
+    if _validate:
+        result.validate()
     return result
 
 
-def decode_unsigned_qema_2bit(payload: PackedMomentState) -> Any:
-    payload.validate()
+def decode_unsigned_qema_2bit(payload: PackedMomentState, *, _validate: bool = True) -> Any:
+    if _validate:
+        payload.validate()
     if payload.encoding != "unsigned_qema_2bit":
         raise ValueError("Expected an unsigned QEMA2 optimizer moment.")
     codes = _unpack_2bit(payload.codes).view(-1, payload.block_size)
     values = payload.bases[:, None].pow(codes.to(torch.float32))
     values = values * payload.scales[:, None]
-    zero_blocks = payload.scales == 0
-    if zero_blocks.any():
-        values[zero_blocks] = 0
+    values.masked_fill_(payload.scales[:, None] == 0, 0)
     return values.reshape(-1)[: payload.numel].view(payload.shape)
 
 
-def encode_solo_4_2_moments(first: Any, second: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+def encode_solo_4_2_moments(first: Any, second: Any, *, validate: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
     return (
-        encode_signed_de_4bit(first).state_dict(),
-        encode_unsigned_qema_2bit(second).state_dict(),
+        encode_signed_de_4bit(first, _validate=validate).state_dict(),
+        encode_unsigned_qema_2bit(second, _validate=validate).state_dict(),
     )
 
 
@@ -333,11 +335,17 @@ def decode_solo_4_2_moments(
     second: Mapping[str, Any],
     *,
     device: Any,
+    validate: bool = True,
 ) -> tuple[Any, Any]:
-    first_payload = PackedMomentState.from_state_dict(first, device=device)
-    second_payload = PackedMomentState.from_state_dict(second, device=device)
-    m = decode_signed_de_4bit(first_payload)
-    v = decode_unsigned_qema_2bit(second_payload)
+    if validate:
+        first_payload = PackedMomentState.from_state_dict(first, device=device)
+        second_payload = PackedMomentState.from_state_dict(second, device=device)
+    else:
+        # Optimizer-owned moments already reside on the parameter device.
+        first_payload = PackedMomentState(**first)
+        second_payload = PackedMomentState(**second)
+    m = decode_signed_de_4bit(first_payload, _validate=False)
+    v = decode_unsigned_qema_2bit(second_payload, _validate=False)
     # A collapsed legacy block has lost its non-maximal second moments.
     # Use its scale as a conservative bound wherever momentum is still active.
     scales = second_payload.scales.clamp_min(torch.finfo(torch.float32).tiny)

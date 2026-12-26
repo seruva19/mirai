@@ -825,6 +825,14 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             stream_disk_direct_shards=True,
         )
 
+    def get_compilation_regions(self):
+        from mirai.core.training.runtime.compilation import CompilationRegion
+
+        return [
+            CompilationRegion(name=f"transformer.vidu_blocks.{index}", owner=block)
+            for index, block in self.get_block_swap_units()
+        ]
+
     def get_block_swap_units(self) -> list[tuple[int, Any]]:
         if self.transformer is None:
             return []

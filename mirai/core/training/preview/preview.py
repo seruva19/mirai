@@ -27,7 +27,7 @@ except ModuleNotFoundError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from mirai.core.inference.cfg_schedule import CfgSchedule
-from mirai.core.inference.diffusion_cache import AdaptivePredictionCache, DiffusionPredictionCache
+from mirai.core.inference.diffusion_cache import DiffusionPredictionCache
 
 try:
     import torch
@@ -645,6 +645,8 @@ def _run_native_denoise_loop(
         latents = [blend_source_with_noise(source, noise, sigma)]
     else:
         latents = [noise]
+    if diffusion_cache is not None:
+        diffusion_cache.set_schedule(len(solver.timesteps), begin_index if request.task == VIDEO_TO_VIDEO else 0)
     prepared.pin_condition(latents[0])
 
     if rhymeflow_enabled:
@@ -746,9 +748,6 @@ def _run_native_denoise_loop(
                     sparse_cache_coupling.needs_anchor(branch) for branch in branches
                 ):
                     diffusion_cache.invalidate()
-            if isinstance(diffusion_cache, AdaptivePredictionCache) and idx + 1 == len(solver.timesteps):
-                # Conditioned runs may truncate the requested schedule.
-                diffusion_cache.invalidate()
             reused = diffusion_cache.lookup(cache_inputs) if diffusion_cache is not None else None
             if reused is not None:
                 v_out = reused[0]

@@ -2562,3 +2562,30 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shipped_residency_profiles():
+    root = _REPO_ROOT / "configs"
+    configs = {path.stem + "/" + path.parent.name: load_config(path) for path in root.rglob("*.toml")}
+    import torch
+
+    from mirai.vendors.agnes_video.dit import AgnesDiT, AgnesDiTConfig
+
+    with torch.device("meta"):
+        blocks = AgnesDiT(AgnesDiTConfig()).block.layers
+    slot_bytes = max(sum(2 * p.numel() for p in block.parameters()) for block in blocks)
+    assert 4 * slot_bytes <= configs["train_24gb_64gb_ram/agnes_video"].memory.max_pinned_host_gib * 2**30
+    assert len(configs) >= 40
+    for mode in ("train", "inference"):
+        for tier in ("24gb_64gb", "32gb_96gb"):
+            cfg = configs[f"{mode}_{tier}_ram/agnes_video"]
+            phase = cfg.training if mode == "train" else cfg.inference
+            assert phase.block_swap_mode == "async"
+            assert cfg.memory.block_swap_transfer_strategy == "flat_ring"
+    assert configs["inference_32gb_96gb_ram/agnes_video"].inference.cfg_mode == "batched"
+    fast = configs["inference_nf4_80gb_fast/magi2_preview"]
+    assert fast.training.blocks_to_swap == fast.inference.blocks_to_swap == 0
+    for key, cfg in configs.items():
+        if key.startswith(("inference_nvfp4_disk_stream_", "train_nvfp4_pingpong_")):
+            assert cfg.model.params.family_params["expert_fused_fp4"]
+            assert cfg.model.params.family_params["expert_nvfp4_native_layout"]

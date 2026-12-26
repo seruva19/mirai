@@ -1155,3 +1155,80 @@ class LingBotCaptionContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_routed_projection_empty_probe(monkeypatch):
+    from mirai.core.models.lingbot_video import routed_moe as routed
+
+    tokens = torch.ones(3, 4, dtype=torch.bfloat16)
+    experts = SimpleNamespace(w1=torch.ones(2, 8, 4), w3=torch.ones(2, 8, 4), w2=torch.ones(2, 4, 8))
+    probes = []
+
+    def verdict(mode, rows, *args, **kwargs):
+        probes.append(rows)
+        return SimpleNamespace(selected="fallback", supported=False)
+
+    monkeypatch.setattr(routed, "routed_gemm_verdict", verdict)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("unexpected bincount call")
+
+    monkeypatch.setattr(torch, "bincount", forbid)
+    routed.LingBotRoutedTritonBackend("auto").execute_direct(
+        experts, tokens, torch.ones(3, 1), torch.tensor([[0], [1], [1]]))
+    assert probes[-1].shape == (0, 8) and probes[-1].untyped_storage().nbytes() == 0
+    assert probes[-1].device == tokens.device and probes[-1].dtype == tokens.dtype
+
+
+def test_routing_bucket_host_transfers(monkeypatch):
+    from mirai.core.moe.monitoring.summary import summarize_routing_by_diffusion_timestep
+
+    times = torch.tensor([0.1, 0.6])
+    layers = [(torch.tensor([[0], [1]]), 2, 1, size) for size in (2, 3) * 4]
+    expected = summarize_routing_by_diffusion_timestep(
+        [(ids, b, t, 3) for ids, b, t, _ in layers], times)
+    calls = []
+    original = torch.Tensor.cpu
+
+    def track(value, *args, **kwargs):
+        calls.append(value.shape)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", track)
+    assert summarize_routing_by_diffusion_timestep(layers, times) == expected
+    assert len(calls) <= 2
+
+
+def test_lingbot_training_diagnostics_host_calls(monkeypatch):
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.models.lingbot_video.pipeline import LingBotVideoPipeline
+
+    torch.manual_seed(7)
+    inputs = (torch.randn(1, 1, 2, 2, 2), torch.tensor([0.4]), {"t5": torch.randn(1, 1, 12)})
+    transfers = []
+    for depth in (1, 8):
+        cfg = TrainingConfig.from_dict({"model": {"params": {
+            "variant": "tiny-video", "hidden_size": 12, "attention_heads": 2, "num_layers": depth,
+            "num_experts": 2, "experts_per_token": 2, "shared_experts": 0,
+            "latent_channels": 1, "patch_size": 1,
+        }}})
+        model = LingBotVideoPipeline.from_training_config(cfg)
+        model.set_adapter_config(cfg.adapter)
+        model(*inputs)
+        expected = model._last_diagnostics
+        model._routing_step0_snapshot = None
+        calls = []
+        with monkeypatch.context() as spy:
+            for name in ("cpu", "item"):
+                original = getattr(torch.Tensor, name)
+
+                def track(value, *args, fn=original, op=name, log=calls, **kwargs):
+                    log.append(op)
+                    return fn(value, *args, **kwargs)
+
+                spy.setattr(torch.Tensor, name, track)
+            model(*inputs)
+        assert model._last_diagnostics == expected
+        assert expected["moe_routing"]["diffusion_timestep_buckets"]
+        transfers.append((calls.count("cpu"), calls.count("item")))
+    assert transfers[1] == transfers[0]

@@ -171,3 +171,49 @@ def test_safetensors_iterator_yields_complete_roundtrip(tmp_path: Path) -> None:
     restored = dict(iter_agnes_safetensors(index_path))
 
     assert set(restored) == {"blocks.0.weight", "router.bias"}
+
+
+def test_grouped_inference_weights_lifetime(monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.models.agnes_video.pipeline import AgnesVideoPipeline
+    from mirai.vendors.agnes_video.dit import AgnesDiT, AgnesDiTConfig
+
+    cfg = AgnesDiTConfig(num_layers=2, hidden_size=16, head_dim=8, num_query_groups=1,
+                         sparse_moe_layers=(1,), mm_layers=(0,), gelu7_layers=(0,))
+    pipeline = AgnesVideoPipeline(SimpleNamespace(params=SimpleNamespace(family_params={})),
+                                  transformer=AgnesDiT(cfg)).eval().requires_grad_(False)
+    moe = pipeline.transformer.block.layers[1].mlp
+    pipeline.prepare_inference_runtime()
+    x = torch.linspace(-1, 1, 48).reshape(3, 16).bfloat16()
+    ids = torch.tensor([[0], [1], [0]])
+    gates = torch.ones(3, 1)
+    expected = torch.cat([moe.experts[i](row[None]) for i, row in zip((0, 1, 0), x)])
+    with monkeypatch.context() as spy, torch.no_grad():
+        def forbid(*args, **kwargs):
+            raise AssertionError("unexpected weight stack or count transfer")
+        spy.setattr(torch, "stack", forbid)
+        spy.setattr(torch.Tensor, "tolist", forbid)
+        for _ in range(2):
+            assert torch.equal(moe._inference_bmm(x, ids, gates), expected)
+    with torch.no_grad():
+        weight = moe.experts[0].down_proj.weight
+        original = weight.clone()
+        weight.zero_()
+        assert not moe._inference_bmm(x, ids, gates)[0].any()
+        weight.copy_(original)
+        assert torch.equal(moe._inference_bmm(x, ids, gates), expected)
+        from mirai.core.models.agnes_video.lora import AgnesLoRALinear
+
+        expert = moe.experts[0]
+        expert.down_proj.weight = torch.nn.Parameter(original.clone(), requires_grad=False)
+        expert.down_proj = AgnesLoRALinear(expert.down_proj, rank=2, alpha=2).eval()
+        expert.down_proj.lora_b.fill_(0.25)
+        adapted = moe._inference_bmm(x, ids, gates)
+        assert not torch.equal(adapted, expected)
+        torch.testing.assert_close(adapted[:1], expert(x[:1]))
+        expert.down_proj.set_lora_scale(0)
+        with monkeypatch.context() as spy:
+            spy.setattr(torch.Tensor, "tolist", forbid)
+            assert torch.equal(moe._inference_bmm(x, ids, gates), expected)
+    pipeline.release_inference_runtime()
+    assert moe._grouped_weights is None

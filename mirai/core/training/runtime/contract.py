@@ -1459,11 +1459,14 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "optimizer.selected_expert_ids; select esft_gate/esft_token to calibrate "
         "a per-layer plan automatically.",
     )
+    selected_ids = config.optimizer.selected_expert_ids
     _check(
-        all(int(value) >= 0 for value in config.optimizer.selected_expert_ids)
-        and len(set(config.optimizer.selected_expert_ids))
-        == len(config.optimizer.selected_expert_ids),
-        "optimizer.selected_expert_ids must contain unique non-negative ids.",
+        isinstance(selected_ids, list)
+        and all(type(value) is int and 0 <= value < config.model.params.num_experts
+                for value in selected_ids)
+        and len(set(selected_ids)) == len(selected_ids),
+        "optimizer.selected_expert_ids must contain unique non-negative integer ids "
+        "below model.params.num_experts.",
     )
     esft_provider = get_model_family_provider(config.model.type) if esft_selection else None
     lora_esft_selection = bool(

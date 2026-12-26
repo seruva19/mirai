@@ -59,9 +59,11 @@ def _resolve_defaults_path(
     return config_dir / "defaults" / "moe.toml"
 
 
-def load_config(path: str | Path) -> TrainingConfig:
+def load_config(path: str | Path, *, inference_overrides: dict[str, bool] | None = None) -> TrainingConfig:
     config_path = Path(path)
     user_data = _load_toml(config_path)
+    if inference_overrides:
+        user_data = _deep_merge(user_data, {"inference": inference_overrides})
     preset_name = user_data.get("preset")
     if not preset_name:
         config_dir = Path(__file__).resolve().parent

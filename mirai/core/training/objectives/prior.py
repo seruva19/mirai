@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 try:
     import torch
 except ModuleNotFoundError as exc:  # pragma: no cover
@@ -11,18 +13,19 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 def prior_preservation_loss(
     *,
     pipeline,
-    noisy_latents,
-    timesteps,
-    text_embeds,
-) -> torch.Tensor:
-    """Compute adapter-vs-base regularization loss with adapter temporarily disabled."""
+    predict: Callable[[], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the adapted prediction and per-sample squared distance to the base."""
     original_scale = float(pipeline.get_lora_scale())
-    pipeline.set_lora_scale(0.0)
-    with torch.no_grad():
-        base_pred = pipeline.forward(noisy_latents, timesteps, text_embeds)
-    pipeline.set_lora_scale(original_scale)
-    adapter_pred = pipeline.forward(noisy_latents, timesteps, text_embeds)
-    return ((adapter_pred - base_pred.detach()) ** 2).mean()
+    try:
+        pipeline.set_lora_scale(0.0)
+        with torch.no_grad():
+            base_pred = predict().detach()
+    finally:
+        pipeline.set_lora_scale(original_scale)
+    adapted = predict()
+    distance = (adapted - base_pred).square()
+    return adapted, distance.reshape(distance.shape[0], -1).mean(dim=1)
 
 
 def build_window_source_schedule(

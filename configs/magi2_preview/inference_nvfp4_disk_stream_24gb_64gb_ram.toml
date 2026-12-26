@@ -7,6 +7,9 @@ attention_backend = "flex"
 hash_snapshot_contents = false
 
 [model.params.family_params]
+# Requires a packed checkpoint with the native NVFP4 schema.
+expert_fused_fp4 = true
+expert_nvfp4_native_layout = true
 refiner_config_path = ""
 refiner_subfolder = "refiner"
 refiner_attention_backend = "auto"

@@ -1586,6 +1586,11 @@ class TrainingConfig:
                 "inference.stage_text_encoder_before_denoiser=true is incompatible "
                 "with inference.keep_text_encoder_resident=true."
             )
+        if inference_table.get("stage_vae_after_denoiser") and inference_table.get("keep_vae_resident"):
+            raise ConfigError(
+                "inference.stage_vae_after_denoiser=true is incompatible "
+                "with inference.keep_vae_resident=true."
+            )
         if inference_blocks_to_swap < 0:
             raise ConfigError("inference.blocks_to_swap must be >= 0.")
         if inference_refiner_blocks_to_swap < 0:
@@ -4566,6 +4571,9 @@ class TrainingConfig:
             raise ConfigError(
                 "training.activation_compression_block_size must be 64, 128, or 256."
             )
+        selected_ids = optimizer_table.get("selected_expert_ids", [])
+        if not isinstance(selected_ids, list) or any(type(v) is not int for v in selected_ids):
+            raise ConfigError("optimizer.selected_expert_ids must be a list of integers.")
         optimizer = OptimizerConfig(
             type=str(optimizer_table.get("type", "adamw")),
             lr=float(optimizer_table.get("lr", 1e-3)),
@@ -4616,10 +4624,7 @@ class TrainingConfig:
             scheduler_num_cycles=float(optimizer_table.get("scheduler_num_cycles", 1.0)),
             scheduler_power=float(optimizer_table.get("scheduler_power", 1.0)),
             min_lr_ratio=float(optimizer_table.get("min_lr_ratio", 0.0)),
-            selected_expert_ids=[
-                int(value)
-                for value in optimizer_table.get("selected_expert_ids", [])
-            ],
+            selected_expert_ids=selected_ids.copy(),
             in_backward_expert_step=optimizer_table.get("in_backward_expert_step", False),
         )
         if not (

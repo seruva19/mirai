@@ -21,7 +21,7 @@ import math
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from functools import partial
 from typing import Callable, List, Literal, Optional, Tuple, TypeAlias, Union
@@ -2274,6 +2274,7 @@ class VarlenHandler:
     cu_seqlens_k: torch.Tensor
     max_seqlen_q: int
     max_seqlen_k: int
+    host_offsets: tuple[int, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -2589,6 +2590,12 @@ def flash_attn_with_sink(
     # kernel has no backward and therefore yields to the torch reference
     # whenever autograd is recording.
     if attention_backend is not None:
+        metadata = {}
+        if getattr(attention_backend, "supports_host_offsets", False):
+            if isinstance(varlen_handler, _PreparedVarlenHandler):
+                metadata = dict(q_offsets=varlen_handler.q_offsets, k_offsets=varlen_handler.k_offsets)
+            elif varlen_handler.host_offsets is not None:
+                metadata = dict(q_offsets=varlen_handler.host_offsets, k_offsets=varlen_handler.host_offsets)
         return attention_backend.execute(
             q,
             k,
@@ -2597,6 +2604,7 @@ def flash_attn_with_sink(
             cu_seqlens_k=varlen_handler.cu_seqlens_k,
             softcap=attn_softcap,
             sink=attn_sinks,
+            **metadata,
         )
     if (
         _use_training_math()

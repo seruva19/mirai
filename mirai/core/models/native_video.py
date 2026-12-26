@@ -197,6 +197,9 @@ class NativeVideoPipeline(BasePipeline):
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 
+    def release_inference_runtime(self) -> None:
+        """Release family-owned inference resources at session close."""
+
     def validate_inference_compile(self, *, enabled: bool) -> None:
         """Reject incompatible family-owned inference policies before compilation."""
 

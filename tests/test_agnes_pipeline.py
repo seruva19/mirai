@@ -496,3 +496,18 @@ def test_five_second_request_preserves_source_geometry_and_export():
     assert torch.equal(decoded.frames[-2], decoded_frames[-1])
     assert decoded.audio.shape == (240_000,)
     assert torch.all(decoded.audio[239_000:] == 0)
+
+
+def test_native_block_compilation_regions():
+    from mirai.core.models.vidu_s3.pipeline import ViduS3Pipeline
+
+    agnes = pipeline()
+    vidu = ViduS3Pipeline.__new__(ViduS3Pipeline)
+    vidu.transformer = torch.nn.Module()
+    vidu.transformer.vidu_blocks = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+    for model in (agnes, vidu):
+        regions = model.get_compilation_regions()
+        assert len(regions) == 2
+        assert [region.owner for region in regions] == [block for _, block in model.get_block_swap_units()]
+        assert all(model.transformer.get_submodule(region.name.removeprefix("transformer.")) is region.owner
+                   for region in regions)

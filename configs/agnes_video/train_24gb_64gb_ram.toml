@@ -8,7 +8,7 @@ batch_size = 1
 max_steps = 1000
 gradient_checkpointing = "standard"
 blocks_to_swap = 40
-block_swap_mode = "sync"
+block_swap_mode = "async"
 
 [adapter]
 type = "lora"
@@ -25,10 +25,11 @@ frame_buckets = [17]
 bucket_resolutions = ["256x448"]
 
 [memory]
+block_swap_transfer_strategy = "flat_ring"
 frozen_weight_quantization = "none"
 weight_residency_strategy = "block_swap"
 minimum_system_memory_gib = 8.0
-max_pinned_host_gib = 4.0
+max_pinned_host_gib = 8.0
 
 [logging]
 output_dir = "./outputs/agnes_video_lora_24gb"

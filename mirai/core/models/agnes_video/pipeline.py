@@ -157,10 +157,31 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
             layer.attention.released_inference_attention = True
             if isinstance(layer.mlp, SparseMoEMLP):
                 layer.mlp.released_inference_grouped = True
+                layer.mlp.prepare_grouped_weights(self._compute_dtype, resident=self._block_swap_manager is None)
+
+    def _clear_grouped_weights(self):
+        for _, layer in self.get_block_swap_units():
+            if isinstance(layer.mlp, SparseMoEMLP):
+                layer.mlp.clear_grouped_weights()
+
+    def release_inference_runtime(self):
+        self._clear_grouped_weights()
+        for _, layer in self.get_block_swap_units():
+            layer.attention.released_inference_attention = False
+            if isinstance(layer.mlp, SparseMoEMLP):
+                layer.mlp.released_inference_grouped = False
 
     def get_memory_feature_capabilities(self):
         return MemoryFeatureCapabilities(block_swap=True, weight_residency_strategy=True,
                                          runtime_offload_flush=True)
+
+    def get_compilation_regions(self):
+        from mirai.core.training.runtime.compilation import CompilationRegion
+
+        return [
+            CompilationRegion(name=f"transformer.block.layers.{index}", owner=block)
+            for index, block in self.get_block_swap_units()
+        ]
 
     def get_block_swap_units(self):
         return list(enumerate(self.transformer.block.layers))
@@ -195,6 +216,7 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
         self._block_hook_handles.clear()
         if self._block_swap_manager is not None:
             self._block_swap_manager.release_device()
+        self._clear_grouped_weights()
         self._block_swap_manager = manager
         self._weight_residency_execution_mode = phase
 
@@ -229,11 +251,22 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
         self._block_hook_handles.clear()
         if manager is None:
             self.transformer.to(device)
+            for _, layer in units:
+                if isinstance(layer.mlp, SparseMoEMLP) and layer.mlp.released_inference_grouped:
+                    layer.mlp.prepare_grouped_weights(self._compute_dtype)
             return
         manager.bind(units, device=device, routed_units=routed)
+
+        def before_layer(layer, args, index):
+            manager.before_block(index)
+            if inference and isinstance(layer.mlp, SparseMoEMLP) and index not in manager.plan.resident_blocks:
+                layer.mlp.prepare_grouped_weights(self._compute_dtype, resident=False)
+
         for index, layer in units:
+            if inference and isinstance(layer.mlp, SparseMoEMLP) and index in manager.plan.resident_blocks:
+                layer.mlp.prepare_grouped_weights(self._compute_dtype)
             self._block_hook_handles.append(layer.register_forward_pre_hook(
-                lambda _module, _args, idx=index: manager.before_block(idx)))
+                lambda module, args, idx=index: before_layer(module, args, idx)))
             self._block_hook_handles.append(layer.register_forward_hook(
                 lambda _module, _args, output, idx=index: (manager.after_block(idx), output)[1]))
 
@@ -245,6 +278,7 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
         self.flush_runtime_offloads()
 
     def release_base_transformer(self) -> None:
+        self._clear_grouped_weights()
         for handle in self._block_hook_handles:
             handle.remove()
         self._block_hook_handles.clear()
@@ -511,6 +545,7 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
                                           adapter_type_controls=True)
 
     def set_adapter_config(self, config):
+        self._clear_grouped_weights()
         if config.type != "lora":
             raise ValueError("Agnes supports LoRA adapters.")
         if (str(getattr(config, "timestep_rank_schedule", "none")).lower() != "none"
@@ -733,6 +768,7 @@ class AgnesVideoPipeline(VideoMasking, nn.Module, NativeVideoPipeline):
 
     def load_adapter_state(self, state):
         self.validate_adapter_payload(state)
+        self._clear_grouped_weights()
         state = state.get("adapter_state", state)
         expected = self.state_dict()
         if set(state) != set(expected):

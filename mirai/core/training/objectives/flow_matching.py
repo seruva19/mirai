@@ -51,27 +51,26 @@ class FlowMatchingObjective(TrainingObjective):
         )
 
     def state_dict(self):
-        if self._adaptive_weighting is None:
-            return super().state_dict()
-        return {
-            "adaptive_weighting": self._adaptive_weighting.state_dict(),
-        }
+        state = super().state_dict()
+        if self._adaptive_weighting is not None:
+            state["adaptive_weighting"] = self._adaptive_weighting.state_dict()
+        return state
 
     def load_state_dict(self, state):
-        if self.bucket_ema is not None:
-            return super().load_state_dict(state)
+        state = dict(state)
         if self._adaptive_weighting is None:
-            if state:
+            if "adaptive_weighting" in state:
                 raise ValueError(
                     "Checkpoint contains adaptive uncertainty state but "
                     "training.loss_weighting is not 'adaptive_uncertainty'."
                 )
-            return
-        adaptive_state = state.get("adaptive_weighting")
+            return super().load_state_dict(state)
+        adaptive_state = state.pop("adaptive_weighting", None)
         if not isinstance(adaptive_state, dict):
             raise ValueError(
                 "Checkpoint is missing adaptive uncertainty weighting state."
             )
+        super().load_state_dict(state)
         self._adaptive_weighting.load_state_dict(
             adaptive_state,
             strict=True,

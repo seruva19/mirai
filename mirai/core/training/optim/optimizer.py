@@ -50,6 +50,7 @@ class _OptimizerBuildContext:
     weight_decay: float
     has_param_groups: bool
     allow_fallback: bool
+    seed: int = 0
     selected_expert_ids: tuple[int, ...] = ()
     selected_expert_plan: dict[str, tuple[int, ...]] | None = None
     selected_expert_named_params: tuple[tuple[str, Any], ...] = ()
@@ -390,6 +391,7 @@ def build_optimizer(
     loraplus_lr_ratio: float = 1.0,
     module_lr_multipliers: dict[str, float] | None = None,
     allow_fallback: bool,
+    seed: int = 0,
     selected_expert_ids: Any = (),
     selected_expert_plan: dict[str, tuple[int, ...]] | None = None,
     selected_expert_parameter_roles: dict[str, str] | None = None,
@@ -446,6 +448,7 @@ def build_optimizer(
         weight_decay=weight_decay,
         has_param_groups=param_groups is not None,
         allow_fallback=allow_fallback,
+        seed=seed,
         selected_expert_ids=tuple(int(value) for value in selected_expert_ids),
         selected_expert_plan={
             str(name): tuple(int(value) for value in ids)
@@ -575,6 +578,7 @@ def _build_adamw_8bit_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
 
     optimizer = AdamW8BitSR(
         ctx.opt_params,
+        seed=ctx.seed,
         named_params=ctx.selected_expert_named_params or None,
         lr=ctx.lr,
         weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
@@ -765,7 +769,6 @@ def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: 
 
     cls = SelectedExpertMESH if hidden else SelectedExpertMESHFull if mesh_full else SelectedExpertSkewAdam
     name = "selected_expert_mesh" if hidden else "selected_expert_mesh_full" if mesh_full else "selected_expert_skew_adam"
-    effective_wd = ctx.moe_weight_decay if ctx.moe_weight_decay is not None else ctx.weight_decay
     optimizer = cls(
         ctx.opt_params,
         expert_ids=ctx.selected_expert_ids,
@@ -773,7 +776,8 @@ def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: 
         expert_ids_by_name=ctx.selected_expert_plan,
         parameter_roles=ctx.selected_expert_parameter_roles,
         lr=ctx.lr,
-        weight_decay=effective_wd,
+        weight_decay=ctx.weight_decay,
+        moe_weight_decay=ctx.moe_weight_decay,
         stochastic_rounding=ctx.stochastic_rounding,
     )
     return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)

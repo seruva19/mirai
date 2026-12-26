@@ -49,7 +49,10 @@ Attribution: SandAI MAGI-2-preview, Apache-2.0
 
 from __future__ import annotations
 
+import gc
+
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import MethodType
@@ -198,7 +201,26 @@ def _refiner_mlp_forward(
     ).to(torch.float32)
 
 
+_projection_weights: ContextVar[dict | None] = ContextVar("refiner_projection_weights", default=None)
+
+
+@contextmanager
+def _projection_cache():
+    """Share materializations across nested chunk loops within one layer."""
+    if _projection_weights.get() is not None:
+        yield
+        return
+    weights = {}
+    token = _projection_weights.set(weights)
+    try:
+        yield
+    finally:
+        weights.clear()
+        _projection_weights.reset(token)
+
+
 @torch.compiler.disable
+@_projection_cache()
 def _chunked_refiner_mlp_forward(
     module: Any, value: torch.Tensor, modality_dispatcher: Any
 ) -> torch.Tensor:
@@ -258,6 +280,7 @@ def attach_refiner_mlp_chunking(
 
 
 @torch.compiler.disable
+@_projection_cache()
 def _chunked_refiner_attention_forward(
     module: Any,
     hidden_states: torch.Tensor,
@@ -713,7 +736,13 @@ class _CompressedRefinerLinear(torch.nn.Module):
             if rows.numel() == 0:
                 outputs.append(rows.new_empty((*rows.shape[:-1], self.out_features), dtype=dtype))
                 continue
-            weight = projection._materialize_weight(dtype=torch.bfloat16, device=rows.device)
+            cache = _projection_weights.get()
+            key = (projection, rows.device)
+            weight = None if cache is None else cache.get(key)
+            if weight is None:
+                weight = projection._materialize_weight(dtype=torch.bfloat16, device=rows.device)
+                if cache is not None:
+                    cache[key] = weight
             outputs.append(_bf16_compute_linear(rows, weight, bias, dtype))
             del weight
         return outputs[0] if self.num_experts == 1 else modality_dispatcher.undispatch(*outputs)
@@ -1011,28 +1040,29 @@ class Magi2Refiner:
                 for index, layer in enumerate(transformer.block.layers):
                     if manager is not None:
                         manager.before_block(index)
-                    for branch in branches:
-                        x_in = (
-                            branch.x.to(device=compute_device)
-                            if stage_x_on_cpu
-                            else branch.x
-                        )
-                        x_out = layer(
-                            x_in,
-                            branch.rope,
-                            permute_mapping=branch.permute_mapping,
-                            inv_permute_mapping=branch.inv_permute_mapping,
-                            varlen_handler=branch.varlen_handler,
-                            local_attn_handler=branch.local_attn_handler,
-                            modality_dispatcher=branch.modality_dispatcher,
-                            cp_split_sizes=branch.cp_split_sizes,
-                        )
-                        del x_in
-                        if stage_x_on_cpu:
-                            branch.x = x_out.to(device="cpu")
-                            del x_out
-                        else:
-                            branch.x = x_out
+                    with _projection_cache():
+                        for branch in branches:
+                            x_in = (
+                                branch.x.to(device=compute_device)
+                                if stage_x_on_cpu
+                                else branch.x
+                            )
+                            x_out = layer(
+                                x_in,
+                                branch.rope,
+                                permute_mapping=branch.permute_mapping,
+                                inv_permute_mapping=branch.inv_permute_mapping,
+                                varlen_handler=branch.varlen_handler,
+                                local_attn_handler=branch.local_attn_handler,
+                                modality_dispatcher=branch.modality_dispatcher,
+                                cp_split_sizes=branch.cp_split_sizes,
+                            )
+                            del x_in
+                            if stage_x_on_cpu:
+                                branch.x = x_out.to(device="cpu")
+                                del x_out
+                            else:
+                                branch.x = x_out
                     if manager is not None:
                         manager.after_block(index)
             finally:
@@ -1276,11 +1306,11 @@ class Magi2Refiner:
             manager.release_device()
         self._block_swap_manager = None
         self._fixed_attention_owner = None
-        if self._transformer is not None:
-            self._transformer.to(device=torch.device("cpu"))
-            self._transformer = None
+        del owner, manager
+        self._transformer = None
         self._data_proxy = None
         if torch.cuda.is_available():
+            gc.collect()
             torch.cuda.empty_cache()
         if close_error is not None:
             raise close_error

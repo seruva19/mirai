@@ -14,8 +14,10 @@ from mirai.config.runtime_policy import (
 )
 
 
-def load_runtime_config(config_path: str, *, entrypoint: str) -> tuple[Any, list[str]]:
-    cfg, notes = validate_runtime_config(config_path, entrypoint=entrypoint)
+def load_runtime_config(
+    config_path: str, *, entrypoint: str, inference_overrides: dict[str, bool] | None = None,
+) -> tuple[Any, list[str]]:
+    cfg, notes = validate_runtime_config(config_path, entrypoint=entrypoint, inference_overrides=inference_overrides)
     validate_native_backend_availability(cfg, entrypoint=entrypoint)
     return cfg, notes
 
@@ -24,8 +26,9 @@ def validate_runtime_config(
     config_path: str,
     *,
     entrypoint: str,
+    inference_overrides: dict[str, bool] | None = None,
 ) -> tuple[Any, list[str]]:
-    cfg = load_config(config_path)
+    cfg = load_config(config_path, inference_overrides=inference_overrides) if inference_overrides else load_config(config_path)
     validate_cli_model_contract(
         cfg,
         entrypoint=entrypoint,

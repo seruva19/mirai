@@ -473,6 +473,12 @@ class MaskDiTContractTests(unittest.TestCase):
         self.assertIsNotNone(latents.grad)
         self.assertTrue(bool(torch.isfinite(latents.grad).all()))
 
+        from mirai.vendors.magi2_preview.model.magi2_preview import VarlenHandler
+
+        with patch.dict(sys.modules, extra_modules), patch.object(sys.modules[__name__], "_FakeVarlenHandler", VarlenHandler):
+            pipe.forward(latents.detach(), timesteps, {})
+            self.assertEqual(pipe.transformer.last_packed[3].host_offsets, (0, 9, 18))
+
     def test_contract_validation_and_negative_gates(self) -> None:
         self.assertTrue(get_model_family_provider("magi2-preview").supports_token_masking())
         self.assertTrue(get_model_family_provider("lingbot-video").supports_token_masking())

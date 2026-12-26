@@ -17,6 +17,7 @@ blocks_to_swap = 0
 block_swap_mode = "sync"
 
 [inference]
+blocks_to_swap = 0
 task = "text_to_video"
 cfg_mode = "batched"
 stage_text_encoder_before_denoiser = true

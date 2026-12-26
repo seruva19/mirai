@@ -256,37 +256,42 @@ def create_training_session(
         )
     except ValueError as exc:
         raise SystemExit(str(exc))
-    try:
-        gora_report = maybe_initialize_gora(
-            trainer=trainer,
-            config=config,
-            prepared_data=prepared_data,
-            compute_device=compute_device,
-            compute_dtype=compute_dtype,
-            curriculum=curriculum,
-            rng=rng,
-            run_state=calibration_run_state,
+    requires_selection = getattr(trainer.pipeline, "requires_pre_optimizer_expert_selection", None)
+    compact = callable(requires_selection) and requires_selection()
+    gora_report = esft_report = checkpoint_payload = None
+    if resume_path:
+        gora = str(config.adapter.lora_init).strip().lower() == "gora"
+        direct_esft = (
+            str(config.adapter.type).strip().lower() == "selected_expert"
+            and str(config.adapter.expert_selection).strip().lower() in {"esft_gate", "esft_token"}
+        )
+        if compact or gora or direct_esft:
+            from mirai.core.persistence.checkpoints import load_checkpoint
+
+            checkpoint_payload = load_checkpoint(resume_path)
+            saved_trainer = checkpoint_payload.get("trainer_state")
+            saved_pipeline = saved_trainer.get("pipeline") if isinstance(saved_trainer, dict) else None
+            if not isinstance(saved_pipeline, dict):
+                raise ValueError("Adapter resume requires a saved pipeline state.")
+            if compact:
+                trainer.pipeline.prepare_compact_expert_lora(saved_pipeline)
+            if gora:
+                # The adapter loader resizes factors before EMA and optimizer binding.
+                trainer.pipeline.load_adapter_state(saved_pipeline)
+            if direct_esft:
+                from mirai.core.training.calibration.esft import restore_esft_selection
+
+                restore_esft_selection(trainer.pipeline, saved_pipeline)
+    else:
+        calibration = dict(
+            trainer=trainer, config=config, prepared_data=prepared_data,
+            compute_device=compute_device, compute_dtype=compute_dtype,
+            curriculum=curriculum, rng=rng, run_state=calibration_run_state,
             grad_accum=max(1, int(config.training.gradient_accumulation)),
         )
-    except (ValueError, RuntimeError) as exc:
-        raise SystemExit(str(exc))
-
-    requires_selection = getattr(trainer.pipeline, "requires_pre_optimizer_expert_selection", None)
-    compact_resume = bool(resume_path) and callable(requires_selection) and bool(requires_selection())
-    esft_report = None
-    if not compact_resume:
         try:
-            esft_report = maybe_initialize_esft(
-                trainer=trainer,
-                config=config,
-                prepared_data=prepared_data,
-                compute_device=compute_device,
-                compute_dtype=compute_dtype,
-                curriculum=curriculum,
-                rng=rng,
-                run_state=calibration_run_state,
-                grad_accum=max(1, int(config.training.gradient_accumulation)),
-            )
+            gora_report = maybe_initialize_gora(**calibration)
+            esft_report = maybe_initialize_esft(**calibration)
         except (ValueError, RuntimeError, TypeError) as exc:
             raise SystemExit(str(exc))
     if esft_report is not None:
@@ -302,37 +307,23 @@ def create_training_session(
             file=sys.stderr,
         )
 
-    run_state = init_training_run_state(trainer=trainer, config=config)
-    checkpoint_payload = None
     expert_selection_report = None
-    if callable(requires_selection) and requires_selection():
-        if resume_path:
-            from mirai.core.persistence.checkpoints import load_checkpoint
-
-            checkpoint_payload = load_checkpoint(resume_path)
-            saved_trainer = checkpoint_payload.get("trainer_state")
-            saved_pipeline = saved_trainer.get("pipeline") if isinstance(saved_trainer, dict) else None
-            if not isinstance(saved_pipeline, dict):
-                raise ValueError("Compact expert LoRA resume requires a saved pipeline state.")
-            trainer.pipeline.prepare_compact_expert_lora(saved_pipeline)
-        else:
-            if esft_report is not None:
-                trainer.pipeline.prepare_compact_expert_lora()
-            else:
-                from mirai.core.training.calibration.expert_selection import maybe_calibrate_expert_selection
-
-                expert_selection_report = maybe_calibrate_expert_selection(SimpleNamespace(
-                    config=config, trainer=trainer, curriculum=curriculum,
-                    train_records=prepared_data.train_records,
-                    temporal_base_ids=prepared_data.temporal_base_ids,
-                    temporal_groups=prepared_data.temporal_groups,
-                    compute_device=compute_device, compute_dtype=compute_dtype,
-                    grad_accum=max(1, int(config.training.gradient_accumulation)),
-                    rng=rng, run_state=run_state,
-                ))
-                if expert_selection_report is None:
-                    raise ValueError("Pre-optimizer expert selection did not produce a routing plan.")
-                trainer.pipeline.prepare_compact_expert_lora()
+    if compact and not resume_path:
+        if esft_report is None:
+            from mirai.core.training.calibration.expert_selection import maybe_calibrate_expert_selection
+            expert_selection_report = maybe_calibrate_expert_selection(SimpleNamespace(
+                config=config, trainer=trainer, curriculum=curriculum,
+                train_records=prepared_data.train_records,
+                temporal_base_ids=prepared_data.temporal_base_ids,
+                temporal_groups=prepared_data.temporal_groups,
+                compute_device=compute_device, compute_dtype=compute_dtype,
+                grad_accum=max(1, int(config.training.gradient_accumulation)),
+                rng=rng, run_state=calibration_run_state,
+            ))
+            if expert_selection_report is None:
+                raise ValueError("Pre-optimizer expert selection did not produce a routing plan.")
+        trainer.pipeline.prepare_compact_expert_lora()
+    run_state = init_training_run_state(trainer=trainer, config=config)
     try:
         components = build_training_runtime_components(
             trainer=trainer,

@@ -55,9 +55,15 @@ def apply_resume_checkpoint(
         pipeline_state = trainer_state.get("pipeline", {}) if isinstance(trainer_state, dict) else {}
         validate_attention_step(pipeline_state, int(payload.get("global_step", 0)))
     trainer.load_state_dict(payload.get("trainer_state", {}))
-    optimizer.load_state_dict(payload.get("optimizer_state", {}))
+    optimizer_state = payload.get("optimizer_state", {})
+    optimizer.load_state_dict(optimizer_state)
     scheduler_state = payload.get("scheduler_state")
     if isinstance(scheduler_state, dict):
+        if isinstance(optimizer_state, dict) and "mirai_adamw_8bit_sr" in optimizer_state:
+            from mirai.core.training.optim.adamw_8bit_sr import AdamW8BitSR
+
+            if isinstance(optimizer, AdamW8BitSR):
+                scheduler_state = optimizer.remap_scheduler_state(scheduler_state)
         scheduler.load_state_dict(scheduler_state)
     restored_state = restore_training_run_state(
         state=run_state,

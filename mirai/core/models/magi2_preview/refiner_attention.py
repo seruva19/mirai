@@ -139,6 +139,11 @@ class Magi2RangeUnionMask:
     segment_has_keys: torch.Tensor
     boundaries: torch.Tensor
     key_tokens: int
+    has_empty_queries: bool
+    longest_query: int
+    host_boundaries: list[int]
+    host_starts: list[list[int]]
+    host_ends: list[list[int]]
 
     @property
     def allowed(self) -> torch.Tensor:
@@ -196,9 +201,9 @@ class Magi2RangeUnionMask:
         block_size = int(block_size)
         query_blocks = math.ceil(query_tokens / block_size)
         key_blocks_by_query: list[set[int]] = [set() for _ in range(query_blocks)]
-        boundaries = [int(value) for value in self.boundaries.detach().cpu().tolist()]
-        starts = self.interval_starts.detach().cpu().tolist()
-        ends = self.interval_ends.detach().cpu().tolist()
+        boundaries = self.host_boundaries
+        starts = self.host_starts
+        ends = self.host_ends
         for segment, (segment_start, segment_end) in enumerate(
             zip(boundaries[:-1], boundaries[1:], strict=True)
         ):
@@ -290,15 +295,16 @@ def build_range_union_mask(
     *,
     query_tokens: int,
     key_tokens: int,
+    device: torch.device | None = None,
 ) -> Magi2RangeUnionMask:
     """Build the per-segment key membership table of a paired range list.
 
     Empty ranges contribute nothing: a zero-width query range covers no segment
     and a zero-width key range adds and removes the same boundary.
     """
-    device = q_ranges.device
+    device = device or q_ranges.device
     q, k = _validated_ranges(
-        q_ranges, k_ranges, query_tokens=int(query_tokens), key_tokens=int(key_tokens)
+        q_ranges.detach().cpu(), k_ranges.detach().cpu(), query_tokens=int(query_tokens), key_tokens=int(key_tokens)
     )
     boundaries = torch.unique(q.reshape(-1), sorted=True)
     segments = max(int(boundaries.numel()) - 1, 0)
@@ -306,15 +312,15 @@ def build_range_union_mask(
     # Build boundary events on CPU. Range metadata is small relative to video
     # activations, and the event sweep avoids materializing one entry per
     # (range, covered-segment) pair on CUDA.
-    boundary_values = [int(value) for value in boundaries.detach().cpu().tolist()]
+    boundary_values = [int(value) for value in boundaries.tolist()]
     boundary_index = {value: index for index, value in enumerate(boundary_values)}
     starts: list[list[tuple[int, int]]] = [[] for _ in boundary_values]
     ends: list[list[tuple[int, int]]] = [[] for _ in boundary_values]
-    for q_pair, k_pair in zip(
-        q.detach().cpu().tolist(), k.detach().cpu().tolist(), strict=True
-    ):
+    longest_query = 0
+    for q_pair, k_pair in zip(q.tolist(), k.tolist(), strict=True):
         q_start, q_end = (int(q_pair[0]), int(q_pair[1]))
         k_start, k_end = (int(k_pair[0]), int(k_pair[1]))
+        longest_query = max(longest_query, q_end - q_start)
         if q_start == q_end or k_start == k_end:
             continue
         interval = (k_start, k_end)
@@ -356,6 +362,7 @@ def build_range_union_mask(
     )
     interval_ends = torch.tensor(padded_ends, dtype=torch.int64, device=device)
 
+    boundaries = boundaries.to(device)
     positions = torch.arange(int(query_tokens), device=device)
     # ``right=True`` yields the index i with boundaries[i-1] <= pos < boundaries[i],
     # so i - 1 is the segment. Positions below the first or at/after the last
@@ -371,6 +378,12 @@ def build_range_union_mask(
         segment_of=segment_of,
         segment_has_keys=(interval_starts < interval_ends).any(dim=1),
         boundaries=boundaries,
+        has_empty_queries=bool(query_tokens) and (
+            not boundary_values or boundary_values[0] != 0 or boundary_values[-1] != query_tokens
+            or not all(segment_intervals)
+        ),
+        longest_query=longest_query,
+        host_boundaries=boundary_values, host_starts=padded_starts, host_ends=padded_ends,
         key_tokens=int(key_tokens),
     )
 
@@ -461,15 +474,14 @@ def flex_range_attention(
     mask = range_mask
     if mask is None:
         mask = build_range_union_mask(
-            q_ranges.to(device=query.device), k_ranges.to(device=query.device),
-            query_tokens=query_tokens, key_tokens=key_tokens,
+            q_ranges, k_ranges, query_tokens=query_tokens, key_tokens=key_tokens, device=query.device,
         )
     elif int(mask.segment_of.numel()) != query_tokens or int(mask.key_tokens) != key_tokens:
         raise Magi2RefinerAttentionUnsupported(
             "Cached MAGI-2 range mask geometry does not match the attention input."
         )
     if max_seqlen_q is not None and int(max_seqlen_q) > 0:
-        longest = int((q_ranges[:, 1] - q_ranges[:, 0]).max()) if q_ranges.numel() else 0
+        longest = mask.longest_query
         if longest > int(max_seqlen_q):
             raise Magi2RefinerAttentionUnsupported(
                 "MAGI-2 refiner attention was given max_seqlen_q="
@@ -495,8 +507,7 @@ def flex_range_attention(
     flex = flex_attention_function(compiled=bool(compile_kernel))
     keys = key.transpose(0, 1).unsqueeze(0)
     values = value.transpose(0, 1).unsqueeze(0)
-    empty = ~mask.query_has_keys
-    has_empty = bool(empty.any())
+    empty = ~mask.query_has_keys if mask.has_empty_queries else None
     assembled = None
     if len(masks) > 1 and not torch.is_grad_enabled():
         assembled = (
@@ -517,7 +528,7 @@ def flex_range_attention(
         )
         out = attended.squeeze(0).transpose(0, 1)
         lse = log_sum_exp.squeeze(0).transpose(0, 1).float()
-        if has_empty:
+        if empty is not None:
             invalid = empty[start:stop]
             out = torch.where(invalid.reshape(-1, 1, 1), torch.zeros_like(out), out)
             lse = torch.where(invalid.reshape(-1, 1), torch.full_like(lse, float("-inf")), lse)
@@ -534,6 +545,20 @@ def flex_range_attention(
     return torch.cat(outputs), torch.cat(logs)
 
 
+@dataclass
+class _RangeEntry:
+    geometry: tuple[int, int, torch.device, int]
+    q_source: torch.Tensor
+    k_source: torch.Tensor
+    versions: tuple[int | None, int | None]
+    q_cpu: torch.Tensor
+    k_cpu: torch.Tensor
+    mask: Magi2RangeUnionMask
+    blocks: Any
+    validated_types: torch.Tensor | None = None
+    type_version: int | None = None
+
+
 @torch.compiler.disable
 def _resolve_cached_range_mask(
     backend: "Magi2RefinerFlexAttentionBackend",
@@ -545,42 +570,26 @@ def _resolve_cached_range_mask(
     device: torch.device,
 ) -> tuple[Magi2RangeUnionMask, Any]:
     """Reuse immutable geometry across refiner layers and denoise steps."""
-    versions = None if torch.is_inference(q_ranges) or torch.is_inference(k_ranges) else (
-        q_ranges._version, k_ranges._version
-    )
+    # Inference range metadata is immutable for a packed branch.
+    versions = (None if q_ranges.is_inference() else q_ranges._version,
+                None if k_ranges.is_inference() else k_ranges._version)
     geometry = (query_tokens, key_tokens, device, backend.query_chunk_size)
-    if (
-        backend._cached_q_source is q_ranges
-        and backend._cached_k_source is k_ranges
-        and versions is not None
-        and backend._cached_versions == versions
-        and backend._cached_geometry == geometry
-    ):
-        assert backend._cached_range_mask is not None
-        assert backend._cached_block_mask is not None
-        return backend._cached_range_mask, backend._cached_block_mask
+    cache = backend._range_cache
+    for index, entry in enumerate(cache):
+        if (entry.geometry == geometry and entry.q_source is q_ranges
+                and entry.k_source is k_ranges and entry.versions == versions):
+            cache.append(cache.pop(index))
+            return entry.mask, entry.blocks
     q_cpu = q_ranges.detach().to(device="cpu", dtype=torch.int64)
     k_cpu = k_ranges.detach().to(device="cpu", dtype=torch.int64)
-    cache_matches = (
-        backend._cached_q_ranges is not None
-        and backend._cached_k_ranges is not None
-        and backend._cached_geometry == geometry
-        and torch.equal(backend._cached_q_ranges, q_cpu)
-        and torch.equal(backend._cached_k_ranges, k_cpu)
-    )
-    if cache_matches:
-        backend._cached_q_source = q_ranges
-        backend._cached_k_source = k_ranges
-        backend._cached_versions = versions
-        assert backend._cached_range_mask is not None
-        assert backend._cached_block_mask is not None
-        return backend._cached_range_mask, backend._cached_block_mask
-
+    for index, entry in enumerate(cache):
+        if (entry.geometry == geometry and torch.equal(entry.q_cpu, q_cpu)
+                and torch.equal(entry.k_cpu, k_cpu)):
+            entry.q_source, entry.k_source, entry.versions = q_ranges, k_ranges, versions
+            cache.append(cache.pop(index))
+            return entry.mask, entry.blocks
     mask = build_range_union_mask(
-        q_cpu.to(device=device),
-        k_cpu.to(device=device),
-        query_tokens=int(query_tokens),
-        key_tokens=int(key_tokens),
+        q_cpu, k_cpu, query_tokens=query_tokens, key_tokens=key_tokens, device=device,
     )
     size = backend.query_chunk_size
     block_mask = (
@@ -588,14 +597,9 @@ def _resolve_cached_range_mask(
         if 0 < size < query_tokens
         else mask.block_mask(query_tokens=int(query_tokens))
     )
-    object.__setattr__(backend, "_cached_q_ranges", q_cpu.clone())
-    object.__setattr__(backend, "_cached_k_ranges", k_cpu.clone())
-    object.__setattr__(backend, "_cached_q_source", q_ranges)
-    object.__setattr__(backend, "_cached_k_source", k_ranges)
-    backend._cached_versions = versions
-    backend._cached_geometry = geometry
-    object.__setattr__(backend, "_cached_range_mask", mask)
-    object.__setattr__(backend, "_cached_block_mask", block_mask)
+    cache.append(_RangeEntry(geometry, q_ranges, k_ranges, versions, q_cpu.clone(), k_cpu.clone(),
+                             mask, block_mask))
+    del cache[:-2]
     return mask, block_mask
 
 
@@ -613,16 +617,15 @@ class Magi2RefinerFlexAttentionBackend:
     compile_kernel: bool | None = None
     compile_block_mask: bool | None = None
     query_chunk_size: int = 0
-    _cached_q_ranges: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _cached_k_ranges: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _cached_q_source: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _cached_k_source: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _cached_geometry: tuple[int, int, torch.device, int] | None = field(default=None, init=False, repr=False)
-    _cached_versions: tuple[int, int] | None = field(default=None, init=False, repr=False)
-    _cached_range_mask: Magi2RangeUnionMask | None = field(
-        default=None, init=False, repr=False
-    )
-    _cached_block_mask: Any | None = field(default=None, init=False, repr=False)
+    _range_cache: list[_RangeEntry] = field(default_factory=list, init=False, repr=False)
+
+    @property
+    def _cached_range_mask(self):
+        return self._range_cache[-1].mask if self._range_cache else None
+
+    @property
+    def _cached_block_mask(self):
+        return self._range_cache[-1].blocks if self._range_cache else None
 
     def execute(
         self,
@@ -643,13 +646,20 @@ class Magi2RefinerFlexAttentionBackend:
             key_tokens=int(key.shape[0]),
             device=query.device,
         )
+        if attn_type_map is not None:
+            entry = self._range_cache[-1]
+            version = None if attn_type_map.is_inference() else attn_type_map._version
+            if entry.validated_types is not attn_type_map or entry.type_version != version:
+                _validate_attn_type_map(attn_type_map, ranges=int(q_ranges.shape[0]))
+                entry.validated_types = attn_type_map
+                entry.type_version = version
         return flex_range_attention(
             query,
             key,
             value,
             q_ranges,
             k_ranges,
-            attn_type_map,
+            None,
             max_seqlen_q,
             compile_kernel=self.compile_kernel,
             compile_block_mask=self.compile_block_mask,

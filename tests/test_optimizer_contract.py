@@ -2172,3 +2172,165 @@ def test_eva_refreshes_cpu_masters_and_ema():
         assert torch.equal(master, live[key])
         assert torch.equal(state.ema_state[key], live[key])
     assert torch.equal(state.ema_state["m.topology"], live["m.topology"])
+
+
+def test_packed_moments_lazy_resume_and_device_levels():
+    from mirai.core.training.optim import low_bit_state as low
+
+    params = [torch.nn.Parameter(torch.ones(2, 4, 4)) for _ in range(2)]
+
+    def create():
+        return SelectedExpertAdamW(params, expert_ids=[1], betas=SOLO_4_2_BETAS,
+                                   state_format=SOLO_4_2_STATE_FORMAT)
+
+    opt = create()
+    opt.load_state_dict(create().state_dict())
+    params[0].grad = torch.ones_like(params[0])
+    opt.step()
+    restored = create()
+    restored.load_state_dict(opt.state_dict())
+    assert not restored.state.get(params[1])
+    with patch.object(low.PackedMomentState, "validate", side_effect=AssertionError):
+        restored.step()
+    device = params[0].device
+    assert low._de4_levels(device, torch.float32) is low._de4_levels(device, torch.float32)
+    assert low._de4_levels(device, torch.float64).dtype == torch.float64
+    second = encode_unsigned_qema_2bit(torch.tensor([0.] * 128 + [1.e-40, 1.]))
+    assert torch.isfinite(second.bases).all() and second.bases[1] > 0
+    restored.state[params[0]]["exp_avg"]["scales"].fill_(float("nan"))
+    with unittest.TestCase().assertRaises(ValueError):
+        restored.state_dict()
+
+
+def test_dense_stochastic_optimizer_keeps_global_decay():
+    from unittest.mock import MagicMock
+    from mirai.core.training.lifecycle.session_components import build_training_runtime_components
+
+    cfg = TrainingConfig()
+    cfg.training.optimizer_cpu_offload = False
+    cfg.optimizer.type = "adamw_8bit_sr"
+    cfg.optimizer.weight_decay = 0.1
+    cfg.model.params.num_experts = 0
+    param = torch.nn.Parameter(torch.ones(8, 8))
+    trainer = MagicMock()
+    trainer.get_trainable_parameters.return_value = [param]
+    trainer.get_named_trainable_parameters.return_value = [("attention.weight", param)]
+    opt = build_training_runtime_components(trainer=trainer, config=cfg).optimizer_result.optimizer
+    assert opt.param_groups[0]["weight_decay"] == 0.1
+
+
+def test_stochastic_optimizer_regroups_moments_by_name():
+    import pytest
+    from mirai.core.training.optim.adamw_8bit_sr import AdamW8BitSR
+
+    a, b = [torch.nn.Parameter(torch.ones(8)) for _ in range(2)]
+    named = [("attention", a), ("expert", b)]
+    old = AdamW8BitSR([a, b], named_params=named, lr=.04, eps=1e-6, betas=(.8, .95))
+    a.grad, b.grad = torch.ones_like(a), -2 * torch.ones_like(b)
+    old.step()
+    a.grad = None
+    old.step()
+    saved = old.state_dict()
+    new = AdamW8BitSR([{"params": [b], "weight_decay": .025}, {"params": [a], "weight_decay": .1}],
+                      named_params=named)
+    new.load_state_dict(saved)
+    assert [g["weight_decay"] for g in new.param_groups] == [.025, .1]
+    for group in new.param_groups:
+        assert (group["lr"], group["eps"], group["betas"]) == (.04, 1e-6, (.8, .95))
+    for param in (a, b):
+        assert new.state[param]["step"] == old.state[param]["step"]
+        for key in ("m_codes", "v_codes", "m_absmax", "v_absmax"):
+            torch.testing.assert_close(new.state[param][key], old.state[param][key], rtol=0, atol=0)
+    for field, value in (("names", [["attention", "attention"]]), ("names", [["attention", "other"]]),
+                         ("version", 2), ("block_size", old.block_size * 2)):
+        broken = copy.deepcopy(saved)
+        broken["mirai_adamw_8bit_sr"][field] = value
+        with pytest.raises(ValueError):
+            new.load_state_dict(broken)
+    broken = copy.deepcopy(saved)
+    broken["state"][0]["m_codes"] = torch.zeros(7, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="moment shapes"):
+        new.load_state_dict(broken)
+
+
+def test_stochastic_optimizer_seed_decay_and_version(monkeypatch):
+    from unittest.mock import MagicMock
+    from mirai.core.training.lifecycle.session_components import build_training_runtime_components
+    from mirai.core.training.optim import adamw_8bit_sr as sr
+
+    cfg = TrainingConfig()
+    cfg.training.seed = 89
+    cfg.training.optimizer_cpu_offload = False
+    cfg.optimizer.type = "adamw_8bit_sr"
+    cfg.optimizer.weight_decay = 0.1
+    cfg.model.params.num_experts = 8
+    cfg.model.params.experts_per_token = 2
+    param = torch.nn.Parameter(torch.ones(32))
+    trainer = MagicMock()
+    trainer.get_trainable_parameters.return_value = [param]
+    name = "blocks.0.moe.experts.0.w1.lora_a"
+    trainer.get_named_trainable_parameters.return_value = [(name, param)]
+    opt = build_training_runtime_components(trainer=trainer, config=cfg).optimizer_result.optimizer
+    assert opt.seed == 89
+    assert opt.param_groups[0]["weight_decay"] == 0.025
+    param.grad = torch.ones_like(param)
+    version = param._version
+    with patch.object(sr, "_seed_name_key", wraps=sr._seed_name_key) as key:
+        opt.step()
+        opt.step()
+        assert param._version > version
+        key.assert_called_once_with(89, name)
+        saved = copy.deepcopy(opt.state_dict())
+        saved["mirai_adamw_8bit_sr"]["seed"] = 91
+        opt.load_state_dict(saved)
+        opt.step()
+        assert key.call_count == 2
+        key.assert_called_with(91, name)
+    monkeypatch.setattr(sr, "triton", SimpleNamespace(cdiv=lambda *_: 1))
+    kernel = MagicMock()
+    monkeypatch.setattr(sr, "_adamw_8bit_sr_kernel", kernel, raising=False)
+    monkeypatch.setattr(torch.nn.Parameter, "is_cuda", property(lambda _: True))
+    opt.use_triton = True
+    version = param._version
+    with patch.object(torch.autograd.graph, "increment_version",
+                      wraps=torch.autograd.graph.increment_version) as increment:
+        opt.step()
+        kernel.__getitem__.return_value.assert_called_once()
+        increment.assert_called_once_with(param)
+    assert param._version == version + 1
+
+
+def test_mixed_role_decay_roundtrip():
+    for kind in ("selected_expert_skew_adam", "selected_expert_mesh_full", "selected_expert_mesh"):
+        named = [(role, torch.nn.Parameter(torch.ones(shape))) for role, shape in
+                 (("expert", (2, 3, 3)), ("router", (2, 3)), ("backbone", (3, 3)))]
+        params = [p for _, p in named]
+
+        def build(params=params, named=named, kind=kind):
+            return build_optimizer(
+                params=params, named_params=named, optimizer_type=kind,
+                selected_expert_parameter_roles={role: role for role, _ in named},
+                selected_expert_ids=[0], lr=0.1, weight_decay=0.1,
+                moe_weight_decay=0.0, allow_fallback=False,
+            ).optimizer
+
+        opt = build()
+        buffer = getattr(opt, "gradient_buffer", None)
+        if buffer is not None:
+            buffer.prepare_backward()
+        sum(p.sum() * 0 for p in params).backward()
+        if buffer is not None:
+            buffer.finish_backward()
+        opt.step()
+        for p, expected in zip(params, (1., 1., 0.99)):
+            torch.testing.assert_close(p, torch.full_like(p, expected))
+        restored = build()
+        restored.load_state_dict(opt.state_dict())
+        assert restored.param_groups[0]["weight_decay"] == 0.1
+        assert restored.param_groups[0]["moe_weight_decay"] == 0.
+        legacy = copy.deepcopy(opt.state_dict())
+        group = legacy["param_groups"][0]
+        group["weight_decay"] = group.pop("moe_weight_decay")
+        restored.load_state_dict(legacy)
+        assert restored.param_groups[0]["weight_decay"] == 0.1
+        assert restored.param_groups[0]["moe_weight_decay"] == 0.

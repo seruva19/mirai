@@ -20,10 +20,12 @@ class AgnesLoRALinear(LoRALinear):
             raise RuntimeError("Grouped Agnes projection requires plain inference LoRA.")
         a = self.lora_a.to(device=x.device, dtype=x.dtype)
         b = self.lora_b.to(device=x.device, dtype=x.dtype)
-        delta = F.linear(F.linear(x, a), b)
+        down = F.linear(x, a)
         scale = (self._alpha() / (self.rank ** 0.5 if self.use_rslora else self.rank)
                  * self._lora_scale * self._rank_schedule_scale)
-        return base_output + delta * scale
+        if base_output.dtype == down.dtype:
+            return torch.addmm(base_output, down, b.to(down.dtype).t(), alpha=scale)
+        return base_output + F.linear(down, b) * scale
 
 
 class ModalityLoRALinear(nn.Module):

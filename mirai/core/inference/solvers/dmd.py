@@ -130,10 +130,9 @@ class DMDStudentSolver:
         grid = effective_shift * grid / (1.0 + (effective_shift - 1.0) * grid)
         if torch.abs(grid[0] - 1.0) < 1.0e-6:
             grid[0] -= 1.0e-6
-        sigmas = torch.cat((grid, grid.new_zeros((1,)))).to(
-            device=device,
-            dtype=torch.float32,
-        )
+        host = torch.cat((grid, grid.new_zeros((1,)))).float()
+        self._high_noise = tuple(s >= self.HIGH_NOISE_THRESHOLD for s in host[:-1].tolist())
+        sigmas = host.to(device=device)
         self._sigmas = sigmas
         self.timesteps = sigmas[:-1]
         self._step_index = 0
@@ -158,7 +157,7 @@ class DMDStudentSolver:
         sigma = self._sigmas[self._step_index].to(device=latent.device)
         sigma_next = self._sigmas[self._step_index + 1].to(device=latent.device)
 
-        if float(sigma) >= self.HIGH_NOISE_THRESHOLD:
+        if self._high_noise[self._step_index]:
             std = _ddim_ancestral_std(
                 sigma,
                 sigma_next,

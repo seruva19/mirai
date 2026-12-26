@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, fields, replace
+from itertools import accumulate
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -1493,6 +1494,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def load_audio_vae(self) -> None:
         if getattr(self, "_audio_vae", None) is not None:
+            if getattr(self, "_audio_restore_device", None) is not None:
+                self._audio_vae.to(self._audio_restore_device)
+                self._audio_restore_device = None
             return
         path = getattr(self, "_audio_vae_path", "")
         root = Path(path).expanduser() if path else Path(self.model_config.path).expanduser() / "audio_vae"
@@ -1505,6 +1509,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def unload_audio_vae(self) -> None:
         self._audio_vae = None
+        self._audio_restore_device = None
 
     @torch.inference_mode()
     def decode_audio_latents(self, audio_latents: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -1539,6 +1544,18 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if isinstance(latents, JointMediaLatents):
             return self.decode_media_native(latents)
         return self.decode_latents_native(latents if isinstance(latents, list) else [latents])
+
+    def configure_vae_tiling(self, *, enabled: bool, tile_size: int, tile_stride: int) -> None:
+        size = overlap = 0
+        if enabled:
+            factor = self.get_video_latent_layout().spatial_downsample
+            if tile_size % factor or tile_stride % factor:
+                raise ValueError(f"MAGI-2 VAE tile size and stride must be multiples of {factor}.")
+            size = tile_size // factor
+            overlap = size - tile_stride // factor
+            if not 0 <= overlap < size:
+                raise ValueError("MAGI-2 VAE requires 0 <= overlap < tile size.")
+        self.options = replace(self.options, vae_decode_tile_size=size, vae_decode_tile_overlap=overlap)
 
     def decode_latents_native(self, latents: list[Any] | JointMediaLatents) -> Any:
         if isinstance(latents, JointMediaLatents):
@@ -1583,12 +1600,18 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             self._vae.step_size = released_step
         if isinstance(decoded, list):
             decoded = torch.cat(decoded, dim=0)
-        frames = decoded[0].detach().float().mul(0.5).add(0.5).clamp(0.0, 1.0)
-        return frames.permute(1, 0, 2, 3).contiguous().cpu()
+        frames = decoded[0].detach().permute(1, 0, 2, 3).to(
+            device="cpu", dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
+        )
+        return frames.mul_(0.5).add_(0.5).clamp_(0.0, 1.0)
 
     def offload_vae(self) -> None:
         if self._vae is not None:
             self._vae.to("cpu")
+        if getattr(self, "_audio_vae", None) is not None:
+            if getattr(self, "_audio_restore_device", None) is None:
+                self._audio_restore_device = self._audio_vae.device
+            self._audio_vae.to("cpu")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -3375,8 +3398,6 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         plan: Any,
         data_proxy: Any,
     ) -> tuple[tuple[Any, ...], list[int], int]:
-        import torch.nn.functional as F
-
         token_sequence, coords_mapping, modality_mapping, varlen_handler, time_token_sequence = packed
         if pad_size > 0:
             token_sequence = token_sequence[:-pad_size]
@@ -3409,11 +3430,12 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         masked_modality = modality_mapping.index_select(0, all_keep)
         masked_time = time_token_sequence.index_select(0, all_keep)
 
-        lens_tensor = torch.tensor(new_lens, dtype=torch.int32, device=device)
-        cu_seqlens = F.pad(torch.cumsum(lens_tensor, dim=0, dtype=torch.int32), (1, 0))
+        offsets = tuple(accumulate(new_lens, initial=0))
+        cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=device)
         max_seqlen = max(new_lens)
         varlen_cls = type(varlen_handler)
         masked_varlen = varlen_cls(
+            **({"host_offsets": offsets} if hasattr(varlen_handler, "host_offsets") else {}),
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
@@ -3829,6 +3851,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 block_sparse_run, first_proxy, second_proxy
             )
         if diffusion_cache is not None and replay is None:
+            diffusion_cache.set_schedule(int(denoise_steps))
             sampler.forward = self._cached_preview_prediction(diffusion_cache, sampler.forward)
         schedule_enabled = cfg_schedule is not None and cfg_schedule.enabled
         if schedule_enabled and getattr(self, "_expert_feature_cache", None) is not None:
@@ -4896,8 +4919,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         overlap = params.get("vae_decode_tile_overlap", 4)
         if type(tile) is not int or tile < 0:
             errors.append("MAGI-2 family_params.vae_decode_tile_size must be a nonnegative integer.")
-        elif type(overlap) is not int or overlap < 1 or (tile and overlap >= tile):
-            errors.append("MAGI-2 VAE tile overlap must be positive and smaller than an enabled tile size.")
+        elif type(overlap) is not int or overlap < 0 or (tile and overlap >= tile):
+            errors.append("MAGI-2 VAE tile overlap must be nonnegative and smaller than an enabled tile size.")
         if vae_chunk is not None and (
             isinstance(vae_chunk, bool)
             or not isinstance(vae_chunk, int)

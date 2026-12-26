@@ -1440,6 +1440,7 @@ def execute_layerwise_microbatches(
     reconstructed_calls = 0
     last_metrics: dict[str, Any] = {}
     all_step_losses: list[float] = []
+    all_step_raw_losses: list[float] = []
     all_step_timesteps: list[float] = []
     all_step_loss_weights: list[float] = []
     all_step_microbatch_sizes: list[int] = []
@@ -1876,6 +1877,7 @@ def execute_layerwise_microbatches(
                     "diagnostics": json_fn({**(diagnostics or {}), **(diagnostic_additions or {})}),
                 }
                 all_step_losses.append(float(loss_value))
+                all_step_raw_losses.append(float(loss_pre_accum))
                 timesteps_seq = list(timesteps_list or ())
                 loss_weights_seq = list(loss_weights_list or ())
                 all_step_timesteps.extend(timesteps_seq)
@@ -2208,8 +2210,8 @@ def execute_layerwise_microbatches(
             last_metrics["loss_values"] = list(all_step_losses)
             last_metrics["loss_step_mean"] = float(
                 sum(
-                    loss * size
-                    for loss, size in zip(all_step_losses, all_step_microbatch_sizes, strict=True)
+                    raw * size
+                    for raw, size in zip(all_step_raw_losses, all_step_microbatch_sizes, strict=True)
                 )
                 / max(1.0, total_weight)
             )

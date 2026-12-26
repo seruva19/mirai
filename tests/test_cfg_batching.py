@@ -35,7 +35,7 @@ class CfgBatchingContractTests(unittest.TestCase):
                                         steps=6, max_reuse=4)
         hits = []
         for i in range(6):
-            inputs = (torch.ones(2), torch.tensor([.9**i]))
+            inputs = (torch.full((2,), .9**i), torch.tensor([.9**i]))
             prediction = cache.lookup(inputs)
             hits.append(prediction is not None)
             if prediction is None:

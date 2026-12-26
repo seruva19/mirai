@@ -114,6 +114,15 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 )
 
     def state_dict(self) -> dict[str, Any]:
+        for group in self.param_groups:
+            for param in group["params"]:
+                state = self.state.get(param)
+                if state:
+                    if self._low_bit_state:
+                        self._validate_low_bit_state(param, state)
+                    self._binding.validate_state(
+                        param, state, tensor_keys=() if self._low_bit_state else ("exp_avg", "exp_avg_sq"),
+                    )
         payload = super().state_dict()
         payload["mirai_selected_expert_adamw"] = {
             "version": 1,
@@ -159,6 +168,10 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
             saved_state = payload.get("state", {})
             for position, parameter in enumerate(current_parameters):
                 parameter_state = saved_state.get(saved_parameter_ids[position], {})
+                if not isinstance(parameter_state, Mapping):
+                    raise ValueError("Invalid selected-expert optimizer state.")
+                if not parameter_state:
+                    continue
                 first = parameter_state.get("exp_avg")
                 second = parameter_state.get("exp_avg_sq")
                 if not isinstance(first, Mapping) or not isinstance(second, Mapping):
@@ -176,7 +189,7 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 if not state:
                     continue
                 tensor_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq")
-                if self._low_bit_state:
+                if id(param) in exact_packed:
                     first, second = exact_packed[id(param)]
                     state["exp_avg"] = PackedMomentState.from_state_dict(
                         first,
@@ -206,33 +219,19 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
         beta1, beta2 = group["betas"]
         state = self.state[param]
         if not state:
-            state["step"] = torch.tensor(0, dtype=torch.int64)
-            first = torch.zeros_like(grad)
-            second = torch.zeros_like(grad)
-            if self._low_bit_state:
-                state["exp_avg"], state["exp_avg_sq"] = (
-                    encode_solo_4_2_moments(first, second)
-                )
-            else:
-                state["exp_avg"] = first
-                state["exp_avg_sq"] = second
+            state["step"] = torch.tensor(0, dtype=torch.int64, device="cpu")
+            exp_avg = torch.zeros_like(grad, dtype=torch.float32 if self._low_bit_state else grad.dtype)
+            exp_avg_sq = torch.zeros_like(exp_avg)
+            if not self._low_bit_state:
+                state["exp_avg"] = exp_avg
+                state["exp_avg_sq"] = exp_avg_sq
             self._binding.initialize_state_metadata(param, state)
-        tensor_keys: tuple[str, ...] = ("exp_avg", "exp_avg_sq")
-        if self._low_bit_state:
-            self._validate_low_bit_state(param, state)
-            tensor_keys = ()
-        self._binding.validate_state(
-            param,
-            state,
-            tensor_keys=tensor_keys,
-        )
+        elif self._low_bit_state:
+            exp_avg, exp_avg_sq = decode_solo_4_2_moments(
+                state["exp_avg"], state["exp_avg_sq"], device=param.device, validate=False,
+            )
         state["step"].add_(1)
         if self._low_bit_state:
-            exp_avg, exp_avg_sq = decode_solo_4_2_moments(
-                state["exp_avg"],
-                state["exp_avg_sq"],
-                device=param.device,
-            )
             grad_for_state = grad.float()
             exp_avg = exp_avg.lerp(grad_for_state, 1.0 - beta1)
             exp_avg_sq = exp_avg_sq.lerp(
@@ -240,7 +239,7 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 1.0 - beta2,
             )
             state["exp_avg"], state["exp_avg_sq"] = (
-                encode_solo_4_2_moments(exp_avg, exp_avg_sq)
+                encode_solo_4_2_moments(exp_avg, exp_avg_sq, validate=False)
             )
         else:
             exp_avg = state["exp_avg"]

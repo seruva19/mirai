@@ -436,6 +436,71 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def test_resume_stochastic_optimizer_split_decay_groups():
+    import random
+    from unittest.mock import Mock
+    import pytest
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.training.control.live_control_actions import build_training_runtime_overrides
+    from mirai.core.training.lifecycle.session_resume import apply_resume_checkpoint
+    from mirai.core.training.lifecycle.session_state import build_checkpoint_payload, init_training_run_state
+    from mirai.core.training.optim.adamw_8bit_sr import routed_expert_decay
+    from mirai.core.training.optim.optimizer import build_optimizer
+
+    config = TrainingConfig()
+    config.optimizer.type = "adamw_8bit_sr"
+    config.optimizer.weight_decay = .1
+    config.model.params.num_experts = 8
+    config.model.params.experts_per_token = 2
+    trainer = Mock(training_policies=None)
+    trainer.state_dict.return_value = {}
+    trainer.strategy.get_checkpoint_metadata.return_value = {}
+    rng = random.Random(7)
+    state = init_training_run_state(trainer=trainer, config=config)
+    named = [(name, torch.nn.Parameter(torch.ones(8, 8))) for name in
+             ("blocks.0.attn.q.lora_a", "blocks.0.moe.experts.0.w1.lora_a")]
+
+    def build(decay, lr):
+        result = build_optimizer(params=[p for _, p in named], named_params=named,
+                                 optimizer_type=config.optimizer.type, lr=lr, weight_decay=.1,
+                                 moe_weight_decay=decay, allow_fallback=False)
+        return result, torch.optim.lr_scheduler.LambdaLR(result.optimizer, lambda step: .5 ** step)
+
+    old, schedule = build(None, .04)
+    assert len(old.optimizer.param_groups) == 1
+    for _, param in named:
+        param.grad = torch.ones_like(param)
+    old.optimizer.step()
+    schedule.step()
+    payload = build_checkpoint_payload(
+        step=1, trainer=trainer, optimizer=old.optimizer, scheduler=schedule, rng=rng,
+        state=state, config=config, manifest_sha256="", optimizer_result=old,
+        runtime_overrides=build_training_runtime_overrides(),
+    )
+    current, scheduler = build(routed_expert_decay(.1, top_k=2, num_experts=8), .001)
+    optimizer = current.optimizer
+
+    def resume():
+        return apply_resume_checkpoint(
+            resume_path="legacy.pt", config=config, trainer=trainer, optimizer=optimizer,
+            scheduler=scheduler, rng=rng, run_state=state, dataset_snapshot_id="",
+            cache_snapshot_id="", model_snapshot_id="", optimizer_result=current,
+            checkpoint_payload=payload,
+        )
+
+    assert resume().run_state.global_step == 1
+    assert [g["weight_decay"] for g in optimizer.param_groups] == [.025, .1]
+    assert scheduler.base_lrs == [.04, .04]
+    assert scheduler.get_last_lr() == [.02, .02]
+    assert len(scheduler.lr_lambdas) == 2
+    optimizer.step()
+    scheduler.step()
+    assert [g["lr"] for g in optimizer.param_groups] == [.01, .01]
+    payload["scheduler_state"]["base_lrs"] = [.04, .04]
+    with pytest.raises(ValueError, match="base_lrs"):
+        resume()
+
+
 def test_lora_ga_resume_export_and_replacement(tmp_path):
     from mirai.core.models.adapters.lora import LoRALinear, load_lora_state_dict, lora_state_dict
     from mirai.core.persistence.checkpoints import load_checkpoint, save_checkpoint
@@ -574,3 +639,108 @@ def test_lora_ga_rejects_compressed_and_incomplete_state():
     with pytest.raises(ValueError, match="LoRA-GA"):
         load_lora_state_dict(source, state)
     assert torch.equal(base.weight, before)
+
+
+def test_joint_adaptive_and_bucket_checkpoint():
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.training.objectives.flow_matching import FlowMatchingObjective
+
+    cfg = TrainingConfig()
+    cfg.training.loss_weighting = "adaptive_uncertainty"
+    cfg.training.loss_bucket_normalization = "per_bucket_mean"
+    source, target = FlowMatchingObjective(), FlowMatchingObjective()
+    for objective in (source, target):
+        objective.configure(cfg)
+    source.bucket_ema["wide"] = 2.5
+    with torch.no_grad():
+        source.get_named_trainable_parameters()[0][1].fill_(3.)
+    state = source.state_dict()
+    target.load_state_dict(state)
+    assert target.bucket_ema == {"wide": 2.5}
+    for (_, a), (_, b) in zip(source.get_named_trainable_parameters(), target.get_named_trainable_parameters()):
+        torch.testing.assert_close(a, b)
+    target.load_state_dict({"adaptive_weighting": state["adaptive_weighting"]})
+    assert target.bucket_ema == {}
+
+
+def test_session_topology_before_optimizer_and_ema(monkeypatch, tmp_path):
+    import pytest
+    from unittest.mock import MagicMock
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.models.adapters.lora import LoRALinear, lora_state_dict, load_lora_state_dict
+    from mirai.core.training.lifecycle import training_session as session
+    from mirai.core.training.optim.ema import update_ema_state
+
+    class Built(Exception):
+        pass
+
+    def model(ranks):
+        return torch.nn.Sequential(*(LoRALinear(torch.nn.Linear(4, 4), rank=r, alpha=3.,
+                                               init="gora", use_rslora=True) for r in ranks))
+
+    for name in ("ensure_cache_artifacts_for_training", "build_session_artifact_context",
+                 "place_pipeline_on_device", "resolve_training_batch_schema",
+                 "load_prepared_training_data", "resolve_compute_device", "resolve_compute_dtype",
+                 "get_model_family_provider", "load_configured_model_provider_module"):
+        monkeypatch.setattr(session, name, MagicMock())
+    trainer = MagicMock()
+    trainer.training_policies.validation_errors.return_value = []
+    pipeline = trainer.pipeline
+    monkeypatch.setattr(session, "Trainer", lambda _: trainer)
+    calibrate = MagicMock(side_effect=AssertionError("unexpected calibration"))
+    monkeypatch.setattr(session, "maybe_initialize_gora", calibrate)
+    monkeypatch.setattr(session, "maybe_initialize_esft", calibrate)
+    cfg = TrainingConfig()
+    cfg.training.ema_enabled = True
+    states = []
+    init = session.init_training_run_state
+
+    def initialize(**kwargs):
+        states.append(init(**kwargs))
+        return states[-1]
+
+    monkeypatch.setattr(session, "init_training_run_state", initialize)
+    monkeypatch.setattr(session, "build_training_runtime_components", MagicMock(side_effect=Built))
+
+    def run(resume):
+        with pytest.raises(Built):
+            session.create_training_session(config=cfg, config_path="", runtime_policy_notes=[],
+                                            output_dir=tmp_path, resume_path=resume)
+
+    root = model([3, 3])
+    pipeline.get_adapter_calibration_root.return_value = root
+    pipeline.load_adapter_state.side_effect = lambda state: load_lora_state_dict(root, state)
+    pipeline.state_dict.side_effect = lambda: lora_state_dict(root)
+    pipeline.requires_pre_optimizer_expert_selection.return_value = False
+    saved = lora_state_dict(model([1, 2]))
+    monkeypatch.setattr("mirai.core.persistence.checkpoints.load_checkpoint",
+                        lambda _: {"trainer_state": {"pipeline": saved}})
+    cfg.adapter.lora_init = "gora"
+    run("resume")
+    assert [module.rank for module in root] == [1, 2]
+    assert states[-1].ema_state["0.lora_a"].shape == saved["0.lora_a"].shape
+
+    cfg.adapter.lora_init = "kaiming"
+    cfg.adapter.type = "selected_expert"
+    cfg.adapter.expert_selection = "esft_gate"
+    saved = {"selected_expert_plan": {"layer": torch.tensor([1, 2])}}
+    run("resume")
+    pipeline.set_selected_expert_plan.assert_called_once_with({"layer": (1, 2)})
+    calibrate.assert_not_called()
+
+    cfg.adapter.type = "lora"
+    pipeline.requires_pre_optimizer_expert_selection.return_value = True
+    pipeline.state_dict.side_effect = None
+    pipeline.state_dict.return_value = {"rows": torch.ones(4, 3)}
+
+    def compact():
+        pipeline.state_dict.return_value = {"rows": torch.ones(2, 3)}
+
+    pipeline.prepare_compact_expert_lora.side_effect = compact
+    monkeypatch.setattr(session, "maybe_initialize_gora", lambda **_: None)
+    report = MagicMock()
+    report.plan.selected_experts = {"layer": (1, 2)}
+    monkeypatch.setattr(session, "maybe_initialize_esft", lambda **_: report)
+    run("")
+    updated = update_ema_state(states[-1].ema_state, pipeline.state_dict(), decay=0.9)
+    assert updated["rows"].shape == (2, 3)

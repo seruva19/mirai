@@ -69,6 +69,17 @@ def _validate_targets(
     return targets
 
 
+def restore_esft_selection(pipeline: Any, state: dict[str, Any]) -> None:
+    """Bind the saved direct-tuning rows before the optimizer captures its plan."""
+    plan = state.get("selected_expert_plan")
+    if not isinstance(plan, dict) or not plan:
+        raise ValueError("ESFT resume requires a saved per-layer expert plan.")
+    if any(not isinstance(ids, torch.Tensor) or ids.ndim != 1 or ids.dtype != torch.long
+           for ids in plan.values()):
+        raise ValueError("ESFT checkpoint expert ids must be int64 vectors.")
+    pipeline.set_selected_expert_plan({name: tuple(ids.tolist()) for name, ids in plan.items()})
+
+
 def maybe_initialize_esft(
     *,
     trainer: Any,

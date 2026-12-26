@@ -37,7 +37,9 @@ except ModuleNotFoundError:  # pragma: no cover
     nn = object  # type: ignore[assignment]
 
 
-def _routing_stats(model: nn.Module, *, loads: dict[str, Any] | None = None) -> list[RoutingStats]:
+def _routing_stats(
+    model: nn.Module, *, loads: dict[str, Any] | None = None, sample_loads: list[Any] | None = None,
+) -> list[RoutingStats]:
     stats: list[RoutingStats] = []
     rows = []
     for name, module in model.named_modules():
@@ -50,18 +52,26 @@ def _routing_stats(model: nn.Module, *, loads: dict[str, Any] | None = None) -> 
             continue
         num_experts = int(module.num_experts)
         active_mask = getattr(module, "last_route_active_mask", None)
-        counts = active_assignment_counts(top_indices, num_experts, active_mask)[0]
+        batch = int(getattr(module, "training_batch_size", 0)) if sample_loads is not None else 0
+        if not getattr(module, "training_tokens_per_sample", 0):
+            batch = 0
+        samples = active_assignment_counts(top_indices, num_experts, active_mask, batch_size=batch or 1)
+        counts = samples.sum(0) if batch > 1 else samples[0]
         total = max(1, top_indices.numel()) if active_mask is None else counts.sum().clamp_min(1)
         fractions = counts.float() / total
         probabilities = scores.detach().float().mean(dim=0)
-        rows.append((name, int(top_indices.shape[0]), counts, fractions, probabilities))
+        rows.append((name, int(top_indices.shape[0]), samples, batch, fractions, probabilities))
     if not rows:
         return stats
     # Transfer compact statistics together, retaining exact integer counts for canaries.
-    host_counts = torch.cat([row[2] for row in rows]).cpu().split([row[2].numel() for row in rows])
-    vectors = [vector for row in rows for vector in row[3:]]
+    host_counts = torch.cat([row[2].flatten() for row in rows]).cpu().split([row[2].numel() for row in rows])
+    vectors = [vector for row in rows for vector in row[4:]]
     host_vectors = iter(torch.cat(vectors).cpu().split([vector.numel() for vector in vectors]))
-    for (name, tokens, *_), counts in zip(rows, host_counts, strict=True):
+    for (name, tokens, samples, batch, *_), flat in zip(rows, host_counts, strict=True):
+        host = flat.view_as(samples)
+        if batch and sample_loads is not None:
+            sample_loads.append(host)
+        counts = host.sum(0) if batch > 1 else host[0]
         if loads is not None:
             loads[name] = counts
         selected_tokens = int(counts.sum())
@@ -74,7 +84,7 @@ def _routing_stats(model: nn.Module, *, loads: dict[str, Any] | None = None) -> 
                 selected_tokens=selected_tokens,
                 expert_fraction=expert_fraction,
                 mean_router_probability=mean_prob,
-                dead_experts=int((counts == 0).sum().item()),
+                dead_experts=int((counts == 0).sum()),
                 routing_entropy=assignment_distribution_entropy(expert_fraction),
             )
         )
@@ -431,15 +441,22 @@ def _spatiotemporal_routing_terms(
     return terms
 
 
-def _router_assignment_counts(model: nn.Module) -> dict[str, Any]:
+def _router_assignment_counts(model: nn.Module, loads: dict[str, Any] | None = None) -> dict[str, Any]:
     counts: dict[str, Any] = {}
+    pending = {}
     for name, module in model.named_modules():
         if not isinstance(module, LingBotVideoRouter):
             continue
         indices = getattr(module, "training_top_indices", None)
         if indices is None:
             continue
-        counts[name] = torch.bincount(
-            indices.detach().reshape(-1), minlength=int(module.num_experts)
-        ).to(device="cpu", dtype=torch.float64)
+        last = getattr(module, "last_top_indices", None)
+        if (loads is not None and name in loads and getattr(module, "last_route_active_mask", None) is None
+                and last is not None and indices.is_set_to(last)):
+            counts[name] = loads[name].double()
+        else:
+            pending[name] = active_assignment_counts(indices, int(module.num_experts), None)[0]
+    if pending:
+        host = torch.cat(list(pending.values())).cpu().double()
+        counts.update(zip(pending, host.split([v.numel() for v in pending.values()]), strict=True))
     return counts

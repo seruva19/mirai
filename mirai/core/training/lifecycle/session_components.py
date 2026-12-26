@@ -95,6 +95,19 @@ def build_training_runtime_components(
             if (type(policy).before_optimizer_step is not TrainingPolicy.before_optimizer_step
                     or type(policy).after_optimizer_step is not TrainingPolicy.after_optimizer_step):
                 raise ValueError(f"Asynchronous CPU AdamW does not support optimizer hooks from {policy.name}.")
+    expert_decay = config.optimizer.moe_weight_decay
+    if (
+        optimizer_type_key == "adamw_8bit_sr" and expert_decay is None
+        and config.model.params.num_experts > 0
+        and 0 < config.model.params.experts_per_token <= config.model.params.num_experts
+    ):
+        from mirai.core.training.optim.adamw_8bit_sr import routed_expert_decay
+
+        expert_decay = routed_expert_decay(
+            config.optimizer.weight_decay,
+            top_k=config.model.params.experts_per_token,
+            num_experts=config.model.params.num_experts,
+        )
     optimizer_result = build_optimizer(
         params=params,
         named_params=named_params,
@@ -131,7 +144,8 @@ def build_training_runtime_components(
             config.optimizer.lora_muon_gauge_rebalance_alpha
         ),
         router_lr_scale=config.optimizer.router_lr_scale,
-        moe_weight_decay=config.optimizer.moe_weight_decay,
+        moe_weight_decay=expert_decay,
+        seed=config.training.seed,
     )
     if bool(config.training.optimizer_cpu_offload):
         optimizer_result = OptimizerBuildResult(

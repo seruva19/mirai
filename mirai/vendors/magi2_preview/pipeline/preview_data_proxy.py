@@ -577,6 +577,8 @@ class Magi2DataProxy:
                     torch.tensor([padded_size], device=x.device, dtype=torch.int32),
                 ]
             ),
+            host_offsets=(None if varlen_handler.host_offsets is None
+                          else (*varlen_handler.host_offsets, padded_size)),
             max_seqlen_q=max(varlen_handler.max_seqlen_q, pad_size),
             max_seqlen_k=max(varlen_handler.max_seqlen_k, pad_size),
         )
@@ -676,9 +678,12 @@ class Magi2DataProxy:
             )
 
         packed = SimplePackedData(items)
+        offsets = packed.cu_seqlen
+        cu = offsets.to(device=data.x_t.device, dtype=torch.int32)
         varlen_handler = VarlenHandler(
-            cu_seqlens_q=packed.cu_seqlen.to(device=data.x_t.device, dtype=torch.int32),
-            cu_seqlens_k=packed.cu_seqlen.to(device=data.x_t.device, dtype=torch.int32),
+            host_offsets=(0, packed.total_token_num) if offsets.numel() == 2 else tuple(offsets.tolist()),
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
             max_seqlen_q=packed.max_seqlen,
             max_seqlen_k=packed.max_seqlen,
         )

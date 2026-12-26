@@ -372,7 +372,7 @@ class LossSpikeGuardTests(unittest.TestCase):
                 return lambda idx: next(batch_iter)
 
             with patch(
-                "mirai.core.training.lifecycle.training_step_pre._build_training_batch_factory",
+                "mirai.core.training.lifecycle.training_step_pre._build_cpu_batch_factory",
                 side_effect=_factory,
             ):
                 # 2 warmup steps -> accepted into EMA.
@@ -422,6 +422,14 @@ class LossSpikeGuardTests(unittest.TestCase):
                 grad_accum=2,
                 spike_on_attempt_zero=False,
             )
+            placements = []
+
+            def place(batch, **kwargs):
+                tensor = batch["nested"]["tensor"]
+                self.assertEqual(tensor.device.type, "cpu")
+                placements.append(tensor.item())
+                return dict(batch, nested={"tensor": tensor.to("meta")})
+
             factory_calls = [0]
 
             def _factory(*, session, sampling_context):
@@ -429,17 +437,18 @@ class LossSpikeGuardTests(unittest.TestCase):
 
                 def _build(idx: int):
                     factory_calls[0] += 1
-                    return {"idx": idx, "val": 0.05 * idx}
+                    return {"idx": idx, "val": 0.05 * idx, "nested": {"tensor": torch.tensor(idx)}}
 
                 return _build
 
             with patch(
-                "mirai.core.training.lifecycle.training_step_pre._build_training_batch_factory",
+                "mirai.core.training.lifecycle.training_step_pre._build_cpu_batch_factory",
                 side_effect=_factory,
-            ):
+            ), patch("mirai.core.training.lifecycle.training_step_pre.move_batch_to_device", place):
                 for step in range(2):
                     session.run_state.global_step = step
                     run_pre_postprocessed_training_step(session, sampling_context=ctx)
+                placements.clear()
 
                 # Step 2: first attempt (2 microbatches) spikes, replay attempt (2 microbatches) is normal.
                 micro_calls.clear()
@@ -491,6 +500,7 @@ class LossSpikeGuardTests(unittest.TestCase):
                 self.assertEqual(opt.step_calls, opt_before + 1)
                 # Factory called only for the initial 2 microbatches; replay used cached microbatches.
                 self.assertEqual(factory_calls[0], 2)
+                self.assertEqual(placements, [0, 1, 0, 1])
                 self.assertEqual(len(micro_calls), 4)
                 # RNG noise and sampling counter rolled back identically between attempt 1 and replay.
                 self.assertEqual(micro_calls[0], micro_calls[2])
@@ -519,7 +529,7 @@ class LossSpikeGuardTests(unittest.TestCase):
                 return lambda idx: {"idx": idx, "val": 0.02 * idx}
 
             with patch(
-                "mirai.core.training.lifecycle.training_step_pre._build_training_batch_factory",
+                "mirai.core.training.lifecycle.training_step_pre._build_cpu_batch_factory",
                 side_effect=_factory,
             ):
                 for step in range(2):
