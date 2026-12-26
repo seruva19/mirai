@@ -372,10 +372,6 @@ class _MESHGradientBuffer:
                 if stored:
                     if any(value.device != p.device or value.dtype != p.dtype for value in stored.values()):
                         raise RuntimeError("MESH hidden buffers require resident parameters with unchanged dtype.")
-                    p.grad = torch.zeros_like(p)
-                    beta = self.optimizer.param_groups[0]["betas"][0]
-                    for row, value in stored.items():
-                        p.grad[row].copy_(value).mul_(beta)
 
                 def capture(gradient, region=region):
                     parameter = region.parameter
@@ -385,11 +381,9 @@ class _MESHGradientBuffer:
                         raise RuntimeError("MESH requires dense gradients.")
                     norm_dtype = torch.float64 if gradient.dtype == torch.float64 else torch.float32
                     self.norms[parameter] = torch.linalg.vector_norm(gradient.detach(), ord=2, dtype=norm_dtype)
-                    self.activity[parameter] = tuple(
-                        bool(value) for value in torch.stack(
-                            [torch.count_nonzero(gradient[row]) for row in region.expert_ids]
-                        ).to("cpu").tolist()
-                    )
+                    self.activity[parameter] = torch.stack(
+                        [torch.count_nonzero(gradient[row]) for row in region.expert_ids]
+                    ).ne(0)
                     return gradient
 
                 self.handles.append(p.register_hook(capture))
@@ -398,13 +392,18 @@ class _MESHGradientBuffer:
             self.discard()
             raise
 
+    @torch.no_grad()
     def finish_backward(self):
         if self.phase != "prepared":
             raise RuntimeError("MESH backward was not prepared.")
         self._remove_hooks()
         for region in self.regions:
             if region.parameter not in self.activity:
-                region.parameter.grad = None
+                continue
+            p = region.parameter
+            beta = self.optimizer.param_groups[0]["betas"][0]
+            for row, value in self.rows[p].items():
+                p.grad[row].add_(value.mul(beta))
         self.phase = "ready"
 
     def discard(self):
@@ -502,12 +501,27 @@ class SelectedExpertMESH(_SelectedRoleOptimizer):
         buffer = self._gradient_buffer
         if closure is not None or buffer.phase != "ready":
             raise RuntimeError("MESH requires one trainer-prepared backward and does not support closures.")
+        checks = {}
         for group in self.param_groups:
             _validate_hyperparameters(group["lr"], group["weight_decay"], group["betas"], group["eps"], group["sinkhorn_rounds"], group["sinkhorn_scale"])
             for p in group["params"]:
-                if p.grad is not None and (p.grad.is_sparse or not torch.isfinite(p.grad).all()):
+                if p.grad is None:
+                    continue
+                if p.grad.is_sparse:
                     buffer.discard()
                     raise RuntimeError("MESH requires finite dense gradients before step.")
+                checks.setdefault(p.device, []).append(torch.isfinite(p.grad).all().view(1))
+        activity = {}
+        for device, flags in checks.items():
+            masks = [(p, mask) for p, mask in buffer.activity.items() if p.device == device]
+            status = torch.cat([*flags, *(mask for _, mask in masks)]).cpu().tolist()
+            if not all(status[:len(flags)]):
+                buffer.discard()
+                raise RuntimeError("MESH requires finite dense gradients before step.")
+            offset = len(flags)
+            for p, mask in masks:
+                activity[p] = status[offset:offset + mask.numel()]
+                offset += mask.numel()
         new_rows = {p: dict(rows) for p, rows in buffer.rows.items()}
         try:
             for group in self.param_groups:
@@ -519,7 +533,7 @@ class SelectedExpertMESH(_SelectedRoleOptimizer):
                         p.copy_(self._update(p, p.grad.float(), self.state[p], role, group))
                         continue
                     ids = self._binding.ids_for(p)
-                    for row, active in zip(ids, buffer.activity.get(p, ())):
+                    for row, active in zip(ids, activity.get(p, ())):
                         if not active:
                             continue
                         hidden = p.grad[row]

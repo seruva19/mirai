@@ -504,6 +504,49 @@ if triton is not None:
             )
 
     @triton.jit
+    def _grouped_w4_dx_kernel(
+        DY, W, G, CHANNEL, SMOOTH, DX, OFFSETS, TILE_OFFSETS, TILE_SEGMENT, EXPERT_IDS,
+        NUM_SEGMENTS: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PADDED_K: tl.constexpr,
+        BF16: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        tile = tl.program_id(0)
+        segment = tl.load(TILE_SEGMENT + tile).to(tl.int64)
+        if segment >= NUM_SEGMENTS:
+            return
+        expert = segment
+        if EXPERT_IDS is not None:
+            expert = tl.load(EXPERT_IDS + segment).to(tl.int64)
+        start = tl.load(OFFSETS + segment).to(tl.int64)
+        end = tl.load(OFFSETS + segment + 1).to(tl.int64)
+        local = tile - tl.load(TILE_OFFSETS + segment).to(tl.int64)
+        rows = start + local * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+        # Each 128-column plane stores columns i and i+64 in one byte.
+        byte = (cols // 128) * 64 + cols % 64
+        shift = ((cols // 64) % 2) * 4
+        acc = tl.zeros((BLOCK_M, BLOCK_K), tl.float32)
+        for block in range(tl.cdiv(N, BLOCK_N)):
+            n = block * BLOCK_N + tl.arange(0, BLOCK_N)
+            dy = tl.load(DY + rows[:, None] * N + n[None, :],
+                         (rows[:, None] < end) & (n[None, :] < N), 0.0)
+            channels = expert * N + n
+            packed = tl.load(W + channels[:, None] * (PADDED_K // 2) + byte[None, :],
+                             n[:, None] < N, 0)
+            scale = tl.load(G + channels[:, None] * (PADDED_K // 16) + cols[None, :] // 16,
+                            n[:, None] < N, 0)
+            channel = tl.load(CHANNEL + channels, n < N, 0.0).to(tl.float32)
+            nibble = packed.to(tl.int32) >> shift[None, :]
+            signed = tl.where((nibble & 8) != 0, -(nibble & 7), nibble & 7)
+            weight = (signed * scale.to(tl.int32)).to(tl.float32) * channel[:, None]
+            if BF16:
+                acc = tl.dot(dy, weight.to(tl.bfloat16), acc)
+            else:
+                acc = tl.dot(dy, weight, acc, input_precision="ieee")
+        smooth = tl.load(SMOOTH + expert * K + cols, cols < K, 0.0).to(tl.float32)
+        tl.store(DX + rows[:, None] * K + cols[None, :], acc * smooth[None, :],
+                 (rows[:, None] < end) & (cols[None, :] < K))
+
+    @triton.jit
     def _quantized_dot_grouped_tp4_col(
         X,
         RS,
@@ -841,8 +884,29 @@ class _SignMagProjection(_FP32ScaleModule):
         return output if bias is None else output + bias.float()
 
 
-def _w4_input_grad(grad_output, packed, group_size):
+def _launch_grouped_w4_dx(grad, packed, offsets, tile_offsets, segments, expert_ids, output):
     qweight, group_scale, channel_scale, inv_smooth = packed
+    k = output.shape[1]
+    _grouped_w4_dx_kernel[(segments.numel(), triton.cdiv(k, 64))](
+        grad.contiguous(), qweight.contiguous(), group_scale.contiguous(),
+        channel_scale.contiguous(), inv_smooth.contiguous(), output,
+        offsets, tile_offsets, segments, expert_ids,
+        offsets.numel() - 1, grad.shape[1], k, qweight.shape[-1] * 2,
+        grad.dtype == torch.bfloat16, 16, 32, 64,
+    )
+
+
+def _w4_input_grad(grad_output, packed, group_size, *, schedule=None, input_dtype=None):
+    qweight, group_scale, channel_scale, inv_smooth = packed
+    if schedule is not None:
+        # TP row projections return FP32 for reduction even with BF16 activations.
+        dtype = torch.bfloat16 if input_dtype == torch.bfloat16 else torch.float32
+        grad_x = grad_output.new_empty(
+            (grad_output.shape[0], inv_smooth.shape[-1]), dtype=input_dtype
+        )
+        if grad_x.numel():
+            _launch_grouped_w4_dx(grad_output.to(dtype), packed, *schedule, grad_x)
+        return grad_x
     dtype = (
         torch.bfloat16
         if grad_output.is_cuda and grad_output.dtype == torch.bfloat16
@@ -875,14 +939,16 @@ class _SignMagW4A8LinearFn(torch.autograd.Function):
 
 class _GroupedSignMagW4A8Fn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, projection, expert_ids, offsets, project):
+    def forward(ctx, x, projection, expert_ids, offsets, project, tile_offsets, tile_segment):
         ctx.save_for_backward(
             projection.qweight,
             projection.group_scale,
             projection.channel_scale,
             projection.inv_smooth,
-            expert_ids,
             offsets,
+            tile_offsets,
+            tile_segment,
+            expert_ids,
         )
         ctx.group_size = projection.group_size
         ctx.input_dtype = x.dtype
@@ -891,19 +957,12 @@ class _GroupedSignMagW4A8Fn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        qweight, group_scale, channel_scale, inv_smooth, expert_ids, offsets = ctx.saved_tensors
-        bounds = offsets.tolist()
-        ids = range(len(bounds) - 1) if expert_ids is None else expert_ids.tolist()
-        grad_x = grad_output.new_empty(
-            (grad_output.shape[0], inv_smooth.shape[-1]), dtype=ctx.input_dtype
+        saved = ctx.saved_tensors
+        grad_x = _w4_input_grad(
+            grad_output, saved[:4], ctx.group_size,
+            schedule=saved[4:], input_dtype=ctx.input_dtype,
         )
-        for expert, start, stop in zip(ids, bounds, bounds[1:]):
-            if start < stop:
-                packed = (
-                    qweight[expert], group_scale[expert], channel_scale[expert], inv_smooth[expert]
-                )
-                grad_x[start:stop] = _w4_input_grad(grad_output[start:stop], packed, ctx.group_size)
-        return grad_x, None, None, None, None
+        return grad_x, None, None, None, None, None, None
 
 
 class _TP4ColumnW4A8LinearFn(torch.autograd.Function):
@@ -1101,20 +1160,6 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
         if any(not 0 <= expert < self.num_experts for expert in ids):
             raise IndexError("Expert ID out of range")
         enabled = self.use_triton if use_triton is None else use_triton
-        if torch.is_grad_enabled() and x_sorted.requires_grad:
-            dtype = output_dtype or x_sorted.dtype
-            if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
-                def project(x):
-                    return self._triton_grouped(x, expert_ids, offsets).to(dtype)
-            else:
-                project = partial(
-                    self._forward_grouped,
-                    ids=ids,
-                    bounds=bounds,
-                    use_triton=use_triton,
-                    output_dtype=output_dtype,
-                )
-            return _GroupedSignMagW4A8Fn.apply(x_sorted, self, expert_ids, offsets, project)
         if x_sorted.shape[0] and _triton_enabled(x_sorted, enabled):
             return self._triton_grouped(x_sorted, expert_ids, offsets).to(
                 output_dtype or x_sorted.dtype
@@ -1190,7 +1235,9 @@ class GroupedSignMagW4A8Linear(_SignMagProjection):
                 prequantized=prequantized,
                 output_dtype=output_dtype,
             )
-            return _GroupedSignMagW4A8Fn.apply(x, self, expert_ids, offsets, project)
+            return _GroupedSignMagW4A8Fn.apply(
+                x, self, expert_ids, offsets, project, tile_offsets, tile_segment
+            )
         if prequantized is None:
             prequantized = self._quantize(x, self.inv_smooth.index_select(0, row_experts))
         quantized, row_scale = prequantized

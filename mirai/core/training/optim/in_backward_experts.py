@@ -7,6 +7,7 @@ https://arxiv.org/abs/2611.03577. The existing optimizer owns all math and state
 from __future__ import annotations
 
 from bisect import bisect_right
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -17,6 +18,13 @@ from mirai.core.training.optim.selected_expert_muon import (
     SelectedExpertAdaMuon,
     SelectedExpertMuon,
 )
+
+
+@lru_cache(maxsize=256)
+def _saved_tensor_fields(node_type: type) -> tuple[str, ...]:
+    # Native autograd exposes a raw SavedTensor descriptor beside each
+    # unpacking descriptor. Scalar metadata has no raw counterpart.
+    return tuple(name[4:] for name in vars(node_type) if name.startswith("_raw_saved_"))
 
 
 def _storage_region(tensor: torch.Tensor) -> tuple[tuple[str, int | None], int, int]:
@@ -82,6 +90,9 @@ class InBackwardExpertStep:
         self.non_finite = False
         self.norms: list[float] = []
         self._updated: set[int] = set()
+        self._measurements: list[torch.Tensor] = []
+        self._enabled: torch.Tensor | None = None
+        self._initialized: set[torch.Tensor] = set()
         self._handles: list[Any] = []
         self._validate_aliases()
         self._step_guard = optimizer.register_step_pre_hook(self._guard_outer_step)
@@ -140,9 +151,7 @@ class InBackwardExpertStep:
                 parents.setdefault(child, []).append(node)
             pending.extend(child_nodes)
             aliases = 0
-            for name in dir(node):
-                if not name.startswith("_saved_"):
-                    continue
+            for name in _saved_tensor_fields(type(node)):
                 try:
                     value = getattr(node, name)
                 except RuntimeError as exc:
@@ -193,18 +202,18 @@ class InBackwardExpertStep:
         if gradient is None or gradient.is_sparse:
             raise RuntimeError("In-backward expert updates require a dense accumulated gradient.")
         try:
-            if not bool(torch.isfinite(gradient).all().item()):
-                self.non_finite = True
-                return
-            if self.non_finite:
-                return
+            finite = torch.isfinite(gradient).all()
+            self._enabled = finite if self._enabled is None else self._enabled.to(finite.device) & finite
             norm_input = gradient.detach()
             if norm_input.dtype == torch.float64:
                 norm_input = norm_input.float()
-            self.norms.append(float(torch.linalg.vector_norm(norm_input, dtype=torch.float32).item()))
+            norm = torch.linalg.vector_norm(norm_input, dtype=torch.float32)
+            self._measurements.append(torch.stack((finite.float(), norm)))
             self._dirty = True
             _parameter, group = self._groups[id(parameter)]
-            self.optimizer.step_parameter(parameter, group)
+            if not self.optimizer.state.get(parameter):
+                self._initialized.add(parameter)
+            self.optimizer.step_parameter(parameter, group, update_mask=self._enabled)
             self._updated.add(id(parameter))
         finally:
             parameter.grad = None
@@ -217,6 +226,9 @@ class InBackwardExpertStep:
         self.non_finite = False
         self.norms = []
         self._updated.clear()
+        self._measurements.clear()
+        self._enabled = None
+        self._initialized.clear()
         self._dirty = False
         self._phase = "backward"
         try:
@@ -236,6 +248,23 @@ class InBackwardExpertStep:
             for handle in self._handles:
                 handle.remove()
             self._handles.clear()
+        if self._measurements:
+            device = self._measurements[0].device
+            results = torch.stack([value.to(device) for value in self._measurements]).cpu().tolist()
+            for finite, norm in results:
+                if not finite:
+                    self.non_finite = True
+                    break
+                self.norms.append(norm)
+            self._dirty = bool(self.norms)
+            if self.non_finite and not self._dirty:
+                # The device mask rejected every write. Revert CPU bookkeeping.
+                for key in self._updated:
+                    parameter, _ = self._groups[key]
+                    if parameter in self._initialized:
+                        self.optimizer.state.pop(parameter, None)
+                    else:
+                        self.optimizer.state[parameter]["step"].sub_(1)
         if self.non_finite and self._dirty:
             self._poisoned = True
             self._phase = "idle"

@@ -138,7 +138,6 @@ if _has_pdl_api():
     def _gated_activation_derivative(
         gate_ptr,
         up_ptr,
-        silu_ptr,
         grad_output_ptr,
         grad_gate_ptr,
         grad_up_ptr,
@@ -171,7 +170,7 @@ if _has_pdl_api():
             grad_up = grad_output * activated_gate * up_derivative
         elif ACTIVATION == "silu":
             sigmoid = 1.0 / (1.0 + _tl.exp(-raw_gate))
-            silu = _tl.load(silu_ptr + offsets, mask=mask, other=0.0).to(_tl.float32)
+            silu = (raw_gate * sigmoid).to(gate_ptr.dtype.element_ty).to(_tl.float32)
             grad_silu = (grad_output * raw_up).to(gate_ptr.dtype.element_ty).to(_tl.float32)
             silu_derivative = sigmoid * (1.0 + raw_gate * (1.0 - sigmoid))
             grad_gate = grad_silu * silu_derivative
@@ -294,15 +293,14 @@ class _TritonGatedActivation(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, gate, up, activation, output_dtype):
-        silu = F.silu(gate) if activation == "silu" else gate
         ctx.activation = activation
-        ctx.save_for_backward(gate, up, silu)
+        ctx.save_for_backward(gate, up)
         return gated_activation(gate, up, activation, output_dtype=output_dtype)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        gate, up, silu = ctx.saved_tensors
+        gate, up = ctx.saved_tensors
         if grad_output is None:
             return torch.zeros_like(gate), torch.zeros_like(up), None, None
         if grad_output.shape != gate.shape or grad_output.device != gate.device:
@@ -315,7 +313,6 @@ class _TritonGatedActivation(torch.autograd.Function):
         _gated_activation_derivative[(_triton.cdiv(elements, 256),)](
             gate,
             up,
-            silu,
             grad_output.contiguous(),
             grad_gate,
             grad_up,
@@ -370,6 +367,7 @@ def gated_moe_triton_pdl(
     mask: torch.Tensor | None = None,
     loras: tuple[Any | None, Any | None, Any | None] = (None, None, None),
     widths: tuple[int, ...] | None = None,
+    _check_layout_values: bool = True,
 ) -> torch.Tensor:
     """Run Triton PDL inference or frozen-generation recompute with native activation gradients."""
     if tokens.device.type != "cuda":
@@ -381,7 +379,7 @@ def gated_moe_triton_pdl(
         raise RuntimeError("Triton PDL gated experts do not support expert LoRA")
     default_mask = torch.ones_like(scores, dtype=torch.bool)
     names, actual_widths, output_width = _validate(
-        tokens, scores, layout, default_mask, spec, source, loras, widths
+        tokens, scores, layout, default_mask, spec, source, loras, widths, check_values=_check_layout_values
     )
     if len(set(actual_widths)) > 1:
         raise RuntimeError("Triton PDL gated experts do not support ragged intermediate widths")
@@ -420,7 +418,7 @@ def gated_moe_triton_pdl(
                 raise RuntimeError("Triton PDL gated backward does not support CUDA graph capture")
         return gated_moe_recompute(
             tokens, scores, layout, spec, source, mask=default_mask, loras=loras, widths=widths,
-            _native_activation_backward=True,
+            _native_activation_backward=True, _check_layout_values=False,
         )
 
     TritonPDLGatedKernel.check_available()

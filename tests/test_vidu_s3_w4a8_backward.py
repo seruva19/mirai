@@ -1,5 +1,6 @@
 import copy
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -227,9 +228,85 @@ def test_grouped_linear_active_experts(path, monkeypatch):
     _assert_exact(actual, no_grad)
     assert not calls
     (dx,) = torch.autograd.grad(actual, x, upstream)
-    _assert_exact(dx, expected)
-    assert calls == active
+    if path == "triton":
+        torch.testing.assert_close(dx, expected, rtol=1e-5, atol=1e-7)
+        assert not calls
+    else:
+        _assert_exact(dx, expected)
+        assert calls == active
     _assert_packed_only(module, before)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_scheduled_grouped_transpose(monkeypatch, dtype):
+    rng = torch.Generator().manual_seed(411)
+    layer = ops.GroupedSignMagW4A8Linear(5, 23, 9)
+    _fill(layer, rng)
+    ids = torch.tensor([3, 4, 1, 3])
+    counts = torch.tensor([17, 0, 2, 1])
+    rows = ids.repeat_interleave(counts)
+    schedule = ops._build_grouped_tile_schedule(counts, len(ids), len(rows))
+    x = torch.randn(len(rows), 23, generator=rng, dtype=dtype, requires_grad=True)
+    dy = torch.randn(len(rows), 9, generator=rng)
+    compute = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
+    expected = torch.empty_like(x)
+    for expert, start, stop in [(3, 0, 17), (1, 17, 19), (3, 19, 20)]:
+        weight, smooth = _unpacked(layer, expert)
+        expected[start:stop] = (dy[start:stop].to(compute) @ weight.to(compute)).float() * smooth
+
+    calls = []
+
+    def launch(grad, packed, offsets, tile_offsets, segments, expert_ids, output):
+        calls.append(grad.dtype)
+        assert expert_ids is ids
+        assert all(a is b for a, b in zip((offsets, tile_offsets, segments), schedule))
+        weight = ops.unpack_signmag_w4_planar_k128(*packed[:3]).to(grad.dtype)
+        for tile, segment in enumerate(segments):
+            if segment >= len(ids):
+                continue
+            start = offsets[segment] + (tile - tile_offsets[segment]) * 16
+            sl = slice(start, min(start + 16, offsets[segment + 1]))
+            expert = expert_ids[segment]
+            output[sl] = (grad[sl] @ weight[expert, :, :23]).float() * packed[3][expert]
+
+    monkeypatch.setattr(ops, "_launch_grouped_w4_dx", launch, raising=False)
+    original = layer._triton_grouped_scheduled
+    monkeypatch.setattr(layer, "_triton_grouped_scheduled", lambda x, **kw: dy.clone())
+    y = original(x, rows, *schedule, expert_ids=ids)
+    assert y.dtype == torch.float32
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.Tensor, "tolist", lambda self: pytest.fail("host routing read"))
+        (dx,) = torch.autograd.grad(y, x, dy)
+    assert calls == [compute]
+    if dtype == torch.float32:
+        torch.testing.assert_close(dx, expected, rtol=1e-6, atol=1e-8)
+    else:
+        _assert_exact(dx, expected)
+
+
+def test_tp4_scheduled_fc2_reduces_in_fp32(monkeypatch):
+    model = ops.TP4EmulatedGroupedW4A8MLP(16, 32, 3)
+    monkeypatch.setattr(ops, "_triton_enabled", lambda *_: True)
+    monkeypatch.setattr(ops, "triton", SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b))
+
+    class Dot:
+        def __getitem__(self, grid):
+            return lambda x, w, g, dots, *args, **kw: dots.fill_(1)
+
+    monkeypatch.setattr(ops, "_quantized_dot_grouped_tiles", Dot(), raising=False)
+    scheduled = ops.GroupedSignMagW4A8Linear._triton_grouped_scheduled
+    outputs = []
+
+    def project(layer, x, *args, **kwargs):
+        result = scheduled(layer, x, *args, **kwargs)
+        if torch.is_grad_enabled() and layer in [part.fc2 for part in model.shards]:
+            outputs.append((x.dtype, result.dtype))
+        return result
+
+    monkeypatch.setattr(ops.GroupedSignMagW4A8Linear, "_triton_grouped_scheduled", project)
+    x = torch.ones(2, 16, dtype=torch.bfloat16, requires_grad=True)
+    model(x, torch.tensor([[2], [0]]), torch.ones(2, 1))
+    assert outputs == [(torch.bfloat16, torch.float32)] * 4
 
 
 def _continuous_mlp(model, x, ids, mix):
@@ -306,8 +383,17 @@ def test_grouped_mlp_input_and_mix_gradients(backend, monkeypatch):
     _assert_exact(actual, no_grad)
     _assert_exact(actual, reference)
     assert not calls
-    dx, dm = torch.autograd.grad(actual, (x, mix), upstream)
-    _assert_exact(dx, ref_dx)
+    with monkeypatch.context() as guard:
+        if device.type == "cuda":
+            guard.setattr(torch.Tensor, "tolist", lambda self: pytest.fail("host routing read"))
+        dx, dm = torch.autograd.grad(actual, (x, mix), upstream)
+    if device.type == "cpu":
+        _assert_exact(dx, ref_dx)
+        assert calls == active
+    else:
+        assert not calls
+        torch.testing.assert_close(dx, ref_dx, rtol=0.03 if dtype == torch.bfloat16 else 1e-5,
+                                   atol=3e-4 if dtype == torch.bfloat16 else 1e-7)
     _assert_exact(dm, ref_dm)
     if dtype == torch.bfloat16:
         # CPU and CUDA round the transpose at different points in BF16.
@@ -315,7 +401,6 @@ def test_grouped_mlp_input_and_mix_gradients(backend, monkeypatch):
     else:
         torch.testing.assert_close(dx.cpu(), oracle_dx, rtol=1e-5, atol=1e-7)
     torch.testing.assert_close(dm.cpu(), oracle_dm, rtol=1e-5, atol=1e-7)
-    assert calls == active
     _assert_packed_only(model, before)
 
 

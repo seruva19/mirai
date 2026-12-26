@@ -132,8 +132,7 @@ class Prodigy(torch.optim.Optimizer):
             bias_correction = 1.0
         dlr = d * lr * bias_correction
         d_numerator = float(reference["d_numerator"]) * beta3
-        delta_numerator = 0.0
-        d_denom = 0.0
+        statistics = None
         effective_gradients: dict[torch.Tensor, torch.Tensor] = {}
 
         for group in self.param_groups:
@@ -173,11 +172,11 @@ class Prodigy(torch.optim.Optimizer):
                 sampled_parameter = parameter.detach().reshape(-1)[::slice_p]
                 s = state["s"]
                 p0 = state["p0"]
-                delta_numerator += (
-                    (d / d0)
-                    * dlr
-                    * torch.dot(sampled_gradient, p0 - sampled_parameter).item()
-                )
+                if statistics is None:
+                    statistics = torch.zeros(2, dtype=torch.float64, device=parameter.device)
+                # Match Python float accumulation order and the original dot dtype.
+                dot = torch.dot(sampled_gradient, p0 - sampled_parameter)
+                statistics[0].add_(dot.to(statistics) * ((d / d0) * dlr))
                 if beta1 > 0.0:
                     state["exp_avg"].mul_(beta1).add_(
                         gradient, alpha=d * (1.0 - beta1)
@@ -189,7 +188,11 @@ class Prodigy(torch.optim.Optimizer):
                 )
                 s_scale = (d / d0) * (d if safeguard_warmup else dlr)
                 s.mul_(beta3).add_(sampled_gradient, alpha=s_scale)
-                d_denom += float(s.abs().sum().item())
+                statistics[1].add_(s.abs().sum().to(statistics))
+
+        if statistics is None:
+            return loss
+        delta_numerator, d_denom = statistics.cpu().tolist()
 
         if d_denom == 0.0:
             return loss

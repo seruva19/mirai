@@ -208,7 +208,7 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 )
 
     @torch.no_grad()
-    def step_parameter(self, param, group, indices=None):
+    def step_parameter(self, param, group, indices=None, *, update_mask=None):
         """Apply this optimizer's selected-row update to one whole tensor."""
         if indices is None:
             indices = {}
@@ -217,6 +217,8 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
         if grad is None:
             return
         beta1, beta2 = group["betas"]
+        if update_mask is not None:
+            grad = torch.where(update_mask, grad, 0.0)
         state = self.state[param]
         if not state:
             state["step"] = torch.tensor(0, dtype=torch.int64, device="cpu")
@@ -238,9 +240,13 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 grad_for_state.square(),
                 1.0 - beta2,
             )
-            state["exp_avg"], state["exp_avg_sq"] = (
-                encode_solo_4_2_moments(exp_avg, exp_avg_sq, validate=False)
-            )
+            packed = encode_solo_4_2_moments(exp_avg, exp_avg_sq, validate=False)
+            for key, payload in zip(("exp_avg", "exp_avg_sq"), packed):
+                if update_mask is not None and key in state:
+                    for field, value in payload.items():
+                        if torch.is_tensor(value):
+                            payload[field] = torch.where(update_mask, value, state[key][field])
+                state[key] = payload
         else:
             exp_avg = state["exp_avg"]
             exp_avg_sq = state["exp_avg_sq"]
@@ -248,6 +254,8 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                 self.stochastic_rounding
                 and param.dtype == torch.bfloat16
             )
+            if update_mask is not None:
+                exp_avg, exp_avg_sq = exp_avg.clone(), exp_avg_sq.clone()
             if stochastic_bf16:
                 stochastic_ema_bfloat16_(exp_avg, grad, beta=float(beta1))
                 stochastic_ema_bfloat16_(
@@ -263,7 +271,10 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
                     grad,
                     value=1.0 - beta2,
                 )
-        step = int(state["step"].item())
+            if update_mask is not None:
+                torch.where(update_mask, exp_avg, state["exp_avg"], out=state["exp_avg"])
+                torch.where(update_mask, exp_avg_sq, state["exp_avg_sq"], out=state["exp_avg_sq"])
+        step = int(state["step"])
         denom = exp_avg_sq.sqrt().div_((1.0 - beta2**step) ** 0.5).add_(group["eps"])
         current = param.index_select(0, index)
         stochastic_bf16 = (
@@ -286,6 +297,8 @@ class SelectedExpertAdamW(CompactExpertRegionMixin, torch.optim.Optimizer):
             current = stochastic_round_bfloat16(current)
         elif current.dtype != param.dtype:
             current = current.to(param.dtype)
+        if update_mask is not None:
+            current = torch.where(update_mask, current, param.index_select(0, index))
         param.index_copy_(0, index, current)
 
     @torch.no_grad()

@@ -231,6 +231,65 @@ def test_direct_residency_transfers_each_mmap_view_once(tmp_path, monkeypatch, t
     assert [value.data_ptr() for value in module.buffers()] == pointers
 
 
+@pytest.mark.parametrize("disk", [False, True])
+def test_staged_tp4_aliases_survive_swap_and_checkpoint(tmp_path, monkeypatch, disk):
+    from safetensors.torch import load_file
+
+    from mirai.core.models.vidu_s3 import ops
+    from mirai.core.persistence.checkpoints import load_checkpoint, save_checkpoint
+
+    module = ops.TP4EmulatedW4A8Linear(128, 16)
+    base = torch.arange(256, dtype=torch.float32)
+    module.frozen = torch.nn.Parameter(base[128:], requires_grad=False)
+    module.tied = module.frozen
+    for shard in module.shards:
+        shard.inv_smooth = base[:128]
+    for name, view in (
+        ("offset", base[1:129]), ("matrix", base[:128].view(8, 16)),
+        ("stride", base[::2]), ("bits", base[:128].view(torch.int32)),
+    ):
+        module.register_buffer(name, view)
+    expected = {key: value.clone() for key, value in module.state_dict().items()}
+    path = tmp_path / "weights.safetensors" if disk else None
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: tensor.clone())
+    monkeypatch.setattr(ops, "_triton_enabled", lambda *_: True)
+
+    def check():
+        assert module.frozen.data_ptr() == module.tied.data_ptr()
+        smooth = [shard.inv_smooth for shard in module.shards]
+        assert len({value.data_ptr() for value in smooth}) == 1
+        with monkeypatch.context() as guard:
+            guard.setattr(torch, "equal", lambda *_: pytest.fail("lost exact alias"))
+            assert ops._tensors_share_values(smooth, module, "_shared_inv_smooth_cache")
+            assert module._can_merge_tp4_triton(torch.ones(1, 128), True)
+        torch.testing.assert_close(module.state_dict(), expected, rtol=0, atol=0)
+
+    unit = ImmutableModuleResidency(module, disk_path=path, direct_mmap=False)
+    check()
+    if disk:
+        saved = load_file(str(path))
+        assert len(saved) == len(expected)
+        for index, value in enumerate(expected.values()):
+            torch.testing.assert_close(saved[f"tensor_{index:06d}"], value, rtol=0, atol=0)
+        unit._bind_disk_backing()
+        check()
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _: None))
+    for _ in range(2):
+        with monkeypatch.context() as guard:
+            guard.setattr(torch.Tensor, "to", lambda tensor, **kw: tensor.clone())
+            unit.load("cuda", stream=stream)
+        assert len(unit._device_tensors) == len(expected) - 4
+        check()
+        unit.offload()
+        check()
+    for threshold in (1, 10**9):
+        file = tmp_path / f"model-{threshold}.pt"
+        save_checkpoint(file, {"model": dict(module.state_dict())}, shard_threshold_bytes=threshold)
+        torch.testing.assert_close(load_checkpoint(file)["model"], expected, rtol=0, atol=0)
+
+
 def _config(strategy, direct_shards):
     return SimpleNamespace(
         inference=SimpleNamespace(blocks_to_swap=2),

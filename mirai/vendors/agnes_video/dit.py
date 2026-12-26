@@ -276,12 +276,15 @@ class Attention(nn.Module):
                 if function is not None:
                     output = function(q, k, v)
                     output = output[0] if isinstance(output, tuple) else output
-                else:
+                elif q.device.type == "cpu":
+                    # The released CPU reference requires the equal-head SDPA reduction order.
                     q, k, v = [tensor.transpose(1, 2).contiguous() for tensor in (q, k, v)]
                     factor = q.shape[1] // k.shape[1]
                     k, v = k.repeat_interleave(factor, 1), v.repeat_interleave(factor, 1)
                     output = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0,
                                                            is_causal=False).transpose(1, 2)
+                else:
+                    output = dispatch_attention(q, k, v, backend="auto")
                 outputs.append(output.squeeze(0))
             return torch.cat(outputs)
         if selected in {"flash3", "flash4", "flex", "sage", "sage2", "flashinfer_nvfp4_sm120", "vc_fp8", "mx_fp4", "mx_fp4_native_qk", "mx_fp4_sequence_v", "mx_fp4_sequence_v_native", "mx_fp4_sequence_v_triton_pnq", "mx_fp4_sequence_v_triton_fused", "mx_fp4_sequence_v_cuda", "vc_fp8_cuda", "mx_fp4_cuda", "nvfp4_vsqa", "nvfp4_vsqa_native_qk", "qk4v8_mpfa", "qk4v8_mpfa_native", "nvfp4_vsqa_cuda", "qk4v8_mpfa_cuda"}:
@@ -290,8 +293,9 @@ class Attention(nn.Module):
             return dispatch_varlen_attention(query, key, value,
                 cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
                 max_seqlen_q=maximum, max_seqlen_k=maximum, backend=selected, self_attention=True)
-        factor = query.shape[1] // key.shape[1]
-        key, value = key.repeat_interleave(factor, 1), value.repeat_interleave(factor, 1)
+        if query.device.type == "cpu":
+            factor = query.shape[1] // key.shape[1]
+            key, value = key.repeat_interleave(factor, 1), value.repeat_interleave(factor, 1)
         bounds = cu_seqlens.tolist()
         return torch.cat([dispatch_attention(query[start:end].unsqueeze(0),
             key[start:end].unsqueeze(0), value[start:end].unsqueeze(0), backend=selected).squeeze(0)

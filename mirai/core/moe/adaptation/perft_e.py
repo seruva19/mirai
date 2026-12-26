@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 import math
 
 import torch
@@ -10,6 +11,34 @@ from torch import nn
 from torch.nn import functional as F
 
 from mirai.core.moe.runtime.gemm import grouped_mm_op, probe_backend, run_grouped_mm
+
+
+@lru_cache(maxsize=32)
+def _grouped_available(device: torch.device) -> bool:
+    # Tensor.device always includes the concrete CUDA ordinal.
+    return probe_backend("torch_grouped", device=device).available
+
+
+class _WeightedRoutes(torch.autograd.Function):
+    """Accumulate in router precision with one token-sized workspace per slot."""
+
+    @staticmethod
+    def forward(ctx, projection, weights, inverse):
+        ctx.save_for_backward(projection, weights, inverse)
+        output = weights.new_zeros((weights.size(0), projection.size(1)))
+        for slot, rows in enumerate(inverse.unbind(1)):
+            output.add_(projection.index_select(0, rows).float() * weights[:, slot, None])
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        projection, weights, inverse = ctx.saved_tensors
+        grad_projection = torch.empty_like(projection)
+        grad_weights = torch.empty_like(weights)
+        for slot, rows in enumerate(inverse.unbind(1)):
+            grad_projection.index_copy_(0, rows, (grad * weights[:, slot, None]).to(projection.dtype))
+            grad_weights[:, slot] = (grad * projection.index_select(0, rows).float()).sum(1)
+        return grad_projection, grad_weights, None
 
 
 def _validate_alias_indices(
@@ -146,7 +175,7 @@ class PerftEAdapter(nn.Module):
             alignment = max(1, 16 // x_sorted.element_size())
             if self.hidden_size % alignment == 0:
                 op = grouped_mm_op()
-                if op is not None and probe_backend("torch_grouped", device=device).available:
+                if op is not None and _grouped_available(device):
                     offsets = offsets_i64.to(torch.int32)
                     a = self.lora_a.to(device=device, dtype=x_sorted.dtype)
                     b = self.lora_b.to(device=device, dtype=x_sorted.dtype)
@@ -160,45 +189,23 @@ class PerftEAdapter(nn.Module):
                     low_rank = run_grouped_mm(op, x_sorted, grouped_a, offsets)
                     return run_grouped_mm(op, low_rank, grouped_b, offsets)
 
-        # Vectorized padded-BMM fallback (CPU / FP32 / unaligned hidden_size):
-        # zero Python expert loops and zero .tolist() calls.
+        # Round each expert to whole tiles. At most E * (stride - 1)
+        # padding rows are needed, independent of routing skew.
+        stride = max(1, total_assignments // num_physical)
+        tiles = (total_assignments + num_physical * (stride - 1)) // stride
         counts = offsets_i64.diff(prepend=offsets_i64.new_zeros(1))
-        active_experts = counts.nonzero(as_tuple=True)[0]
-        active_counts = counts.index_select(0, active_experts)
-        num_active = int(active_experts.shape[0])
-        stride = int(active_counts.max().item())
-        active_ends = active_counts.cumsum(0)
-        active_starts = F.pad(active_ends[:-1], (1, 0))
-        row = torch.arange(total_assignments, device=device, dtype=torch.int64)
-        group = torch.bucketize(row, active_ends, right=True)
-        positions = group * stride + (row - active_starts.index_select(0, group))
-
-        a_active = self.lora_a.index_select(0, active_experts).to(device=device, dtype=x_sorted.dtype)
-        b_active = self.lora_b.index_select(0, active_experts).to(device=device, dtype=x_sorted.dtype)
-        if num_active * stride == total_assignments:
-            x_packed = x_sorted.view(num_active, stride, self.hidden_size)
-            low = torch.bmm(x_packed, a_active.transpose(1, 2))
-            return torch.bmm(low, b_active.transpose(1, 2)).reshape(total_assignments, self.hidden_size)
-
-        # Bound padding amplification under skewed routing: fall back to exact
-        # per-expert slicing when padded BMM would more than double memory.
-        if num_active * stride > max(total_assignments * 2, 1024):
-            starts = active_starts.tolist()
-            ends = active_ends.tolist()
-            chunks = [
-                F.linear(F.linear(x_sorted[s:e], a_active[i]), b_active[i])
-                for i, (s, e) in enumerate(zip(starts, ends, strict=True))
-            ]
-            return torch.cat(chunks, dim=0)
-
-        x_packed = (
-            x_sorted.new_zeros((num_active * stride, self.hidden_size))
-            .index_copy(0, positions, x_sorted)
-            .view(num_active, stride, self.hidden_size)
-        )
-        low = torch.bmm(x_packed, a_active.transpose(1, 2))
-        proj_packed = torch.bmm(low, b_active.transpose(1, 2)).reshape(num_active * stride, self.hidden_size)
-        return proj_packed.index_select(0, positions)
+        tile_ends = ((counts + stride - 1) // stride).cumsum(0)
+        tile_ids = torch.arange(tiles, device=device)
+        experts = torch.searchsorted(tile_ends, tile_ids, right=True).clamp_max(num_physical - 1)
+        padding = F.pad((tile_ends * stride - offsets_i64)[:-1], (1, 0))
+        positions = torch.arange(total_assignments, device=device) + padding.index_select(0, sorted_experts)
+        packed = x_sorted.new_zeros((tiles * stride, self.hidden_size))
+        packed.index_copy_(0, positions, x_sorted)
+        a = self.lora_a.to(x_sorted).index_select(0, experts)
+        b = self.lora_b.to(x_sorted).index_select(0, experts)
+        low = torch.bmm(packed.view(tiles, stride, self.hidden_size), a.transpose(1, 2))
+        projected = torch.bmm(low, b.transpose(1, 2))
+        return projected.flatten(0, 1).index_select(0, positions)
 
     def _load_from_state_dict(
         self,
@@ -313,7 +320,5 @@ class PerftEAdapter(nn.Module):
             order,
             torch.arange(order.numel(), device=order.device, dtype=order.dtype),
         )
-        projected = proj_sorted.index_select(0, inv_order).view(num_tokens, k_slots, self.hidden_size)
-        weights = (topk_weights * scale).unsqueeze(-1)
-        out = (projected.float() * weights).sum(dim=1)
+        out = _WeightedRoutes.apply(proj_sorted, topk_weights * scale, inv_order.view(num_tokens, k_slots))
         return out.to(dtype=hidden_states.dtype).reshape_as(hidden_states)

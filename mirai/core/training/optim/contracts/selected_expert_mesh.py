@@ -463,3 +463,25 @@ def test_synthetic_mixed_role_fit_and_resume(kind, tmp_path, record_property):
     print(json.dumps(result, sort_keys=True))
     # Match the existing 200-step synthetic expert contract's reduction floor.
     assert result["final_loss"] < result["initial_loss"] * 0.5
+
+
+def test_mesh_lazy_raw_capture(monkeypatch):
+    p = torch.nn.Parameter(torch.ones(8, 3, 3))
+    opt = _optimizer(SelectedExpertMESH, p)
+    _backward(opt, p, torch.ones_like(p))
+    opt.step()
+    opt.zero_grad()
+    buffer = opt.gradient_buffer
+    buffer.prepare_backward()
+    assert p.grad is None
+    raw = torch.full_like(p, 0.25)
+    with monkeypatch.context() as m:
+        for name in ("tolist", "item", "__bool__"):
+            m.setattr(torch.Tensor, name, lambda *_: pytest.fail("host read inside hook"))
+        (p * raw).sum().backward()
+    buffer.finish_backward()
+    torch.testing.assert_close(buffer.raw_norm(p), raw.norm(), rtol=0, atol=0)
+    expected = raw[0] + buffer.rows[p][0] * opt.param_groups[0]["betas"][0]
+    torch.testing.assert_close(p.grad[0], expected, rtol=0, atol=0)
+    opt.step()
+    torch.testing.assert_close(buffer.rows[p][0], expected, rtol=0, atol=0)

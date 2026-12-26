@@ -140,7 +140,7 @@ class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
                     self._validate_state(parameter, state)
 
     @torch.no_grad()
-    def step_parameter(self, parameter, group, indices=None):
+    def step_parameter(self, parameter, group, indices=None, *, update_mask=None):
         """Apply this optimizer's selected-row update to one whole tensor."""
         if indices is None:
             indices = {}
@@ -153,6 +153,8 @@ class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
             )
         index = self._binding.index_for(parameter, indices)
         gradient = parameter.grad.index_select(0, index)
+        if update_mask is not None:
+            gradient = torch.where(update_mask, gradient, 0.0)
         state = self.state[parameter]
         if not state:
             state["step"] = torch.tensor(0, dtype=torch.int64)
@@ -174,6 +176,8 @@ class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
             self.stochastic_rounding
             and parameter.dtype == torch.bfloat16
         )
+        if update_mask is not None:
+            exp_avg, exp_avg_sq_mean = exp_avg.clone(), exp_avg_sq_mean.clone()
         if stochastic_bf16:
             stochastic_ema_bfloat16_(
                 exp_avg,
@@ -191,8 +195,11 @@ class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
                 gradient.square().mean(dim=-1, keepdim=True),
                 alpha=1.0 - beta2,
             )
-
-        step = int(state["step"].item())
+        if update_mask is not None:
+            torch.where(update_mask, exp_avg, state["exp_avg"], out=state["exp_avg"])
+            previous = state["exp_avg_sq_mean"]
+            torch.where(update_mask, exp_avg_sq_mean, previous, out=previous)
+        step = int(state["step"])
         denominator = exp_avg_sq_mean.sqrt().div_(
             (1.0 - beta2**step) ** 0.5
         ).add_(group["eps"])
@@ -208,6 +215,8 @@ class SelectedExpertAdamMini(SelectedExpertRegionMixin, torch.optim.Optimizer):
         )
         if stochastic_bf16:
             current = stochastic_round_bfloat16(current)
+        if update_mask is not None:
+            current = torch.where(update_mask, current, parameter.index_select(0, index))
         parameter.index_copy_(0, index, current)
 
     @torch.no_grad()

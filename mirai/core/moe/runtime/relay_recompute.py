@@ -135,9 +135,10 @@ def relay_per_expert(
     frozen_state: tuple[torch.Tensor, ...] = (),
     accumulate_float32: bool = False,
     multiply_in_expert_dtype: bool = False,
+    _check_layout_values: bool = True,
 ) -> torch.Tensor:
     """Replay each active expert independently, retaining canonical slot IDs."""
-    layout.validate(device=tokens.device)
+    layout.validate(device=tokens.device, check_values=_check_layout_values)
     if tokens.ndim != 2 or tokens.shape[0] != layout.token_count:
         raise ValueError("Relay tokens must be [token_count, hidden].")
     if scores.numel() != layout.token_count * layout.top_k or scores.device != tokens.device:

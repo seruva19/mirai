@@ -193,3 +193,47 @@ def test_real_grouped_fp8_matches_two_stage_reference(fmt):
                 expected[token] += result[0].float() * scores[token, slot]
     torch.testing.assert_close(actual.float(), expected, rtol=0.08, atol=0.01)
     assert torch.count_nonzero(actual[3]) == 0
+
+
+@pytest.mark.parametrize("fmt", ["fp8", "mxfp8_e4m3"])
+def test_grouped_pack_generation_and_stream(fmt):
+    from mirai.core.models.compressed_weights.execution import flashinfer_grouped_moe as fi
+
+    model = _experts(fmt)
+
+    def pack(stream):
+        sources = tuple(_source_projection(model, role, torch.device("cpu")) for role in ("gate", "up", "down"))
+        return fi._cached_grouped_weights(model, sources, stream)
+
+    with mock.patch.object(fi, "prepare_grouped_weights", wraps=prepare_grouped_weights) as spy:
+        first = pack(1)
+        assert pack(1) is first and spy.call_count == 1
+        _source_projection(model, "gate", torch.device("cpu")).codes.zero_()
+        second = pack(1)
+        assert second is not first and spy.call_count == 2
+        assert pack(2) is not second
+        assert pack(1) is not second
+        model.cpu()
+        assert spy.call_count == 4
+        pack(1)
+        assert spy.call_count == 5
+
+
+def test_pack_cache_discards_unversioned_and_released_buffers():
+    import weakref
+    from mirai.core.models.compressed_weights.execution.flashinfer_moe import _pack_cache, _tensor_versions
+
+    model = _experts("fp8")
+    source = torch.ones(1)
+    entries = _pack_cache(model, _tensor_versions((source,)), 1, (source,))
+    entries["derived"] = torch.ones(1)
+    ref = weakref.ref(entries["derived"])
+    del source
+    assert ref() is None
+    with torch.inference_mode():
+        tensors = (torch.ones(1),)
+        version = _tensor_versions(tensors)
+        assert version is None
+        _pack_cache(model, version, 1, tensors)["derived"] = torch.ones(1)
+        assert not _pack_cache(model, version, 1, tensors)
+        assert not hasattr(model, "_flashinfer_pack_cache")

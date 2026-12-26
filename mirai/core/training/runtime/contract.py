@@ -62,6 +62,16 @@ ALLOWED_ADAPTER_TYPES = frozenset({"lora", "selected_expert", "sparse_delta"})
 # (preview_solvers.py registers "euler"), and any additional solver registered
 # via @register_preview_solver is accepted here automatically.
 ALLOWED_SAMPLE_SOLVERS = frozenset(PreviewSolverRegistry.names())
+def validate_lora_pro_state_budget(required_bytes: int, budget_bytes: int) -> None:
+    """Check equivalent FP32 moments once the actual grouped shapes are bound."""
+    if required_bytes > budget_bytes:
+        raise ValueError(
+            f"LoRA-Pro grouped MoE requires {required_bytes} bytes for two dense FP32 "
+            f"moments, exceeding the available state budget of {budget_bytes} bytes. "
+            "Reduce the targeted expert tensors or choose a factor-space optimizer."
+        )
+
+
 def require_module(module_name: str, *, reason: str) -> None:
     try:
         importlib.import_module(module_name)

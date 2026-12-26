@@ -2334,3 +2334,54 @@ def test_mixed_role_decay_roundtrip():
         restored.load_state_dict(legacy)
         assert restored.param_groups[0]["weight_decay"] == 0.1
         assert restored.param_groups[0]["moe_weight_decay"] == 0.
+
+
+def test_lora_pro_grouped_state_budget():
+    import pytest
+
+    pair = LoRAFactorPair("experts", torch.nn.Parameter(torch.empty(64, 2, 1024, device="meta")),
+                          torch.nn.Parameter(torch.empty(64, 2048, 2, device="meta")), scale=1.0)
+    with pytest.raises(ValueError, match="LoRA-Pro.*1073741824.*budget"):
+        LoRAProAdamW([pair.lora_a, pair.lora_b], pairs=[pair], state_budget_bytes=2**30 - 1)
+    LoRAProAdamW([pair.lora_a, pair.lora_b], pairs=[pair], state_budget_bytes=2**30)
+
+
+def test_prodigy_batched_statistics():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.training.optim.prodigy import Prodigy
+
+    class Reads(TorchDispatchMode):
+        count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._local_scalar_dense.default:
+                self.count += 1
+            return func(*args, **(kwargs or {}))
+
+    torch.manual_seed(47)
+    params = [torch.nn.Parameter(torch.randn(i + 3)) for i in range(19)]
+    opt = Prodigy(params, d0=0.01, beta3=0.8, betas=(0.5, 0.9), slice_p=2)
+    initial = [p.detach().clone() for p in params]
+    ref = [p.clone() for p in initial]
+    moments = [[torch.zeros_like(p) for p in params] for _ in range(3)]
+    d, numerator = 0.01, 0.0
+    for _ in range(4):
+        delta = denom = 0.0
+        for i, p in enumerate(params):
+            g = p.grad = torch.randn_like(p)
+            delta += (d / 0.01) * d * torch.dot(g[::2], (initial[i] - ref[i])[::2]).item()
+            moments[0][i].mul_(0.5).add_(g, alpha=d * 0.5)
+            moments[1][i].mul_(0.9).addcmul_(g, g, value=d * d * (1 - 0.9))
+            s = moments[2][i][::2]
+            s.mul_(0.8).add_(g[::2], alpha=(d / 0.01) * d)
+            denom += s.abs().sum().item()
+        numerator = numerator * 0.8 + delta
+        old_d, d = d, max(d, numerator / denom)
+        for i, value in enumerate(ref):
+            value.addcdiv_(moments[0][i], moments[1][i].sqrt().add_(d * 1e-8), value=-old_d)
+        with Reads() as reads:
+            opt.step()
+        assert reads.count <= 2
+        group = opt.param_groups[0]
+        assert (group["d_numerator"], group["d_denom"], group["d"]) == (numerator, denom, d)
+        torch.testing.assert_close(params, ref, rtol=0, atol=0)

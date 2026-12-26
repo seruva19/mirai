@@ -88,8 +88,10 @@ class _FrozenGroupedMMLinear(torch.autograd.Function):
         experts = tuple(range(int(owner.num_experts)))
         weight = owner._dequant_expert_stack(
             key, experts, dtype=x.dtype, device=x.device
-        ).contiguous()
-        output = _grouped_mm(x.contiguous(), weight.transpose(-2, -1).contiguous(), offsets)
+        ).transpose(-2, -1)
+        if grouped_mm_stride_violations([grouped_mm_operand(weight, label="forward weight")]):
+            weight = weight.contiguous()
+        output = _grouped_mm(x.contiguous(), weight, offsets)
         ctx.owner = owner
         ctx.key = key
         ctx.weight_dtype = x.dtype

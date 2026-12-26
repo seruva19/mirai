@@ -725,7 +725,6 @@ class LoRAExpertTensorParametrization(nn.Module):
                 a = a * gate.view(1, -1, 1)
             else:
                 a = a * gate.view(-1, 1)
-        delta = torch.matmul(b, a)
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
             * float(self._lora_scale)
@@ -746,6 +745,7 @@ class LoRAExpertTensorParametrization(nn.Module):
                     float(self._lora_scale) * float(self._rank_schedule_scale)
                 ),
             )
+        delta = torch.matmul(b, a)
         return base + (delta * scale)
 
 

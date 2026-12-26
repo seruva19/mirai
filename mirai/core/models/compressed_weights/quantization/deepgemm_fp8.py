@@ -320,6 +320,7 @@ def deepgemm_blockwise_fp8_routed_linear(
     fusion=None,
     *,
     routing_weights: "torch.Tensor | None" = None,
+    _check_layout_values: bool = True,
 ) -> "torch.Tensor":
     """Run routed DeepGEMM forward with generic gather/combine semantics.
 
@@ -336,7 +337,7 @@ def deepgemm_blockwise_fp8_routed_linear(
     )
 
     fusion = fusion or RoutedFusionSpec()
-    layout.validate(device=inputs.device)
+    layout.validate(device=inputs.device, check_values=_check_layout_values)
     if inputs.ndim != 2:
         raise ValueError("DeepGEMM routed FP8 activation must be rank-2.")
     if int(codes.shape[0]) != layout.group_count:

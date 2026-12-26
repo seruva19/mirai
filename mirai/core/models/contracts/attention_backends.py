@@ -495,3 +495,129 @@ def test_sage2_varlen_with_lse_handles_empty_packed_tensors_and_docs(
     assert calls == [(3, 3)]
     assert not out_mix[:2].count_nonzero() and torch.isneginf(lse_mix[:2]).all()
     assert torch.isfinite(out_mix[2:]).all() and torch.isfinite(lse_mix[2:]).all()
+
+
+def test_flex_dispatch_compile(monkeypatch):
+    from unittest.mock import Mock
+
+    eager = Mock(side_effect=lambda q, *args, **kwargs: q)
+    compiled = Mock(side_effect=eager.side_effect)
+    compiler = Mock(return_value=compiled)
+    monkeypatch.setattr(attention, "_flex_attention_api", lambda: (eager, None))
+    monkeypatch.setattr(torch, "compile", compiler)
+    monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
+    monkeypatch.delenv("TORCHDYNAMO_DISABLE", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    q = torch.ones(1, 2, 1, 4)
+    attention.dispatch_attention(q, q, q, backend="flex")
+    compiler.assert_not_called()
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: torch.device("cuda:0")))
+    attention.dispatch_attention(q, q, q, backend="flex")
+    monkeypatch.setattr(attention, "flex_document_block_mask", lambda *args, **kwargs: object())
+    offsets = torch.tensor([0, 2])
+    attention.dispatch_varlen_attention(
+        q[0], q[0], q[0], backend="flex", cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+        max_seqlen_q=2, max_seqlen_k=2,
+    )
+    compiler.assert_called_once_with(eager)
+    assert compiled.call_count == 2
+    # Warmed compiled FlexAttention must stay active during CUDA graph capture
+    # because eager math_attention performs a non-pinned CPU->CUDA -inf copy.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    attention.dispatch_attention(q, q, q, backend="flex")
+    assert compiled.call_count == 3
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setenv("TORCH_COMPILE_DISABLE", "1")
+    attention.dispatch_attention(q, q, q, backend="flex")
+    monkeypatch.delenv("TORCH_COMPILE_DISABLE")
+    monkeypatch.setattr(torch, "compile", None)
+    attention.dispatch_attention(q, q, q, backend="flex")
+    assert eager.call_count == 3
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_document_mask_cache(monkeypatch, inference):
+    from unittest.mock import Mock
+
+    build = Mock(side_effect=lambda *args, **kwargs: object())
+    ids = Mock(wraps=attention.flex_document_ids)
+    monkeypatch.setattr(attention, "_flex_attention_api", lambda: (None, build))
+    monkeypatch.setattr(attention, "flex_document_ids", ids)
+    with torch.inference_mode(inference):
+        q, k = torch.tensor([0, 2, 5]), torch.tensor([0, 1, 4])
+
+        def mask(total=5):
+            return attention.flex_document_block_mask(
+                q, k, query_tokens=total, key_tokens=4, device=q.device, compile_mask=False
+            )
+
+        first = mask()
+        assert mask() is first
+        assert build.call_count == 1 and ids.call_count == 2
+        k[1] = 2
+        second = mask()
+        assert second is not first
+        q[-1] = 6
+        assert mask(6) is not second
+        for _ in range(20):
+            k = k.clone()
+            mask(6)
+        assert attention._cached_document_mask.cache_info().currsize <= 16
+
+
+def test_document_mask_numpy_mutation(monkeypatch):
+    def build(*args, **kwargs):
+        return object()
+
+    monkeypatch.setattr(attention, "_flex_attention_api", lambda: (None, build))
+    q = torch.tensor([0, 2, 4])
+    k = q.clone()
+
+    def mask():
+        return attention.flex_document_block_mask(
+            q, k, query_tokens=4, key_tokens=4, device=q.device, compile_mask=False
+        )
+
+    first = mask()
+    assert mask() is first
+    q.numpy()[1] = 1
+    assert mask() is not first
+
+
+def test_sdpa_native_gqa(monkeypatch):
+    from unittest.mock import Mock
+
+    torch.manual_seed(42)
+    q, k, v = (torch.randn(1, 5, h, 8) for h in (6, 2, 2))
+    expected = attention.dispatch_attention(q, k.repeat_interleave(3, 2), v.repeat_interleave(3, 2))
+    sdpa = F.scaled_dot_product_attention
+    spy = Mock(wraps=sdpa)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(torch.Tensor, "repeat_interleave", lambda *a, **kw: pytest.fail("expanded KV"))
+        torch.testing.assert_close(attention.dispatch_attention(q, k, v), expected)
+    assert spy.call_args.kwargs["enable_gqa"]
+    assert spy.call_args.args[1].shape[1] == 2
+
+    def legacy(q, k, v, *, attn_mask, dropout_p):
+        return sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", legacy)
+    torch.testing.assert_close(attention.dispatch_attention(q, k, v), expected)
+
+
+def test_sdpa_native_gqa_agnes_cuda(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mirai.vendors.agnes_video.dit import Attention
+
+    stub = SimpleNamespace(prepare_backend=lambda **kw: "auto", released_inference_attention=False)
+    q, k, v = (torch.ones(5, h, 8) for h in (6, 2, 2))
+    spy = Mock(return_value=q.transpose(0, 1).unsqueeze(0))
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: torch.device("cuda:0")))
+    monkeypatch.setattr(torch.Tensor, "repeat_interleave", lambda *a, **kw: pytest.fail("expanded KV"))
+    Attention._packed_attention(stub, q, k, v, torch.tensor([0, 5]))
+    assert spy.call_args.kwargs["enable_gqa"]
+    assert spy.call_args.args[1].shape[1] == 2

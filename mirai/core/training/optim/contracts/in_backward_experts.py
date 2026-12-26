@@ -302,3 +302,90 @@ def test_cuda_peak_is_lower_than_deferred_selected_expert_step():
     reference_peak = measure(False)
     candidate_peak = measure(True)
     assert candidate_peak < reference_peak, (reference_peak, candidate_peak)
+
+
+@pytest.mark.parametrize("value", [0.25, float("nan"), float("inf")])
+def test_expert_device_guard(monkeypatch, value):
+    import builtins
+
+    torch.manual_seed(9)
+    model = Experts(layers=3)
+    optimizer = _optimizer("adamw", model)
+    owner = InBackwardExpertStep(optimizer, model)
+    original = [p.detach().clone() for p in model.parameters()]
+    loss = sum((p * value).sum() for p in model.parameters())
+    calls = []
+    real_dir, real_item = builtins.dir, torch.Tensor.item
+
+    def track_dir(node):
+        calls.append(type(node))
+        return real_dir(node)
+
+    def track_item(t):
+        calls.append(t.dtype)
+        return real_item(t)
+
+    with monkeypatch.context() as m:
+        m.setattr("mirai.core.training.optim.in_backward_experts.dir", track_dir, raising=False)
+        m.setattr(torch.Tensor, "item", track_item)
+        owner.backward(loss)
+    assert not calls
+    assert owner.non_finite == (not math.isfinite(value))
+    if owner.non_finite:
+        assert not optimizer.state
+        torch.testing.assert_close(list(model.parameters()), original, rtol=0, atol=0)
+    else:
+        assert len(owner.norms) == 3
+        assert not torch.equal(model.weights[0], original[0])
+
+
+@pytest.mark.parametrize("kind", ["adamw", "solo", "mini", "muon", "adamuon"])
+def test_expert_device_guard_preserves_existing_moments(kind):
+    torch.manual_seed(77)
+    model = Experts(layers=2)
+    optimizer = _optimizer(kind, model)
+    owner = InBackwardExpertStep(optimizer, model)
+    owner.backward(model(torch.randn(2, 4)))
+    owner.enter_outer(non_finite=False)
+    optimizer.step()
+    owner.commit()
+    before = copy.deepcopy(optimizer.state_dict())
+    weights = copy.deepcopy(model.state_dict())
+    owner.backward(sum((p * float("inf")).sum() for p in model.parameters()))
+    assert owner.non_finite
+    owner.enter_outer(non_finite=True)
+    _assert_equal(optimizer.state_dict(), before)
+    _assert_equal(model.state_dict(), weights)
+    owner.close()
+
+
+@pytest.mark.parametrize("cls", [SelectedExpertAdamW, SelectedExpertAdamMini])
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
+def test_stochastic_bf16_skipped_step(cls, invalid):
+    model = Experts(layers=1).bfloat16()
+    param = model.weights[0]
+    optimizer = cls(model.parameters(), expert_ids=[0, 2], lr=0.002, stochastic_rounding=True)
+    with pytest.raises(ValueError, match="stochastic rounding"):
+        InBackwardExpertStep(optimizer, model)
+    # Exercise the masked optimizer branch independently of the public RNG restriction.
+    optimizer.stochastic_rounding = False
+    owner = InBackwardExpertStep(optimizer, model)
+    optimizer.stochastic_rounding = True
+    for _ in range(2):
+        owner.backward(param.sum())
+        owner.enter_outer(non_finite=False)
+        optimizer.step()
+        owner.commit()
+    state = optimizer.state[param]
+    assert int(state["step"]) == 2
+    second = "exp_avg_sq" if cls is SelectedExpertAdamW else "exp_avg_sq_mean"
+    assert state["exp_avg"].count_nonzero() and state[second].count_nonzero()
+    before = copy.deepcopy(state)
+    weights = param.detach().clone()
+    owner.backward((param * invalid).sum())
+    assert owner.non_finite
+    owner.enter_outer(non_finite=True)
+    assert torch.equal(param.view(torch.int16), weights.view(torch.int16))
+    for key in ("exp_avg", second, "step"):
+        assert torch.equal(state[key].reshape(-1).view(torch.uint8), before[key].reshape(-1).view(torch.uint8))
+    owner.close()

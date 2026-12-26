@@ -314,11 +314,7 @@ class LoRAMuon(torch.optim.Optimizer):
 
     @staticmethod
     def _initialize_state(pair: LoRAFactorPair, state: dict[str, Any]) -> None:
-        state["step"] = torch.tensor(
-            0,
-            dtype=torch.int64,
-            device=pair.lora_a.device,
-        )
+        state["step"] = torch.zeros((), dtype=torch.int64, device="cpu")
         state["moment_a"] = torch.zeros_like(
             pair.lora_a,
             dtype=torch.float32,
@@ -371,7 +367,7 @@ class LoRAMuon(torch.optim.Optimizer):
             if not state:
                 self._initialize_state(pair, state)
             state["step"].add_(1)
-            step = int(state["step"].item())
+            step = int(state["step"])
             state["moment_a"].mul_(momentum).add_(
                 grad_a.float(),
                 alpha=1.0 - momentum,
@@ -389,14 +385,12 @@ class LoRAMuon(torch.optim.Optimizer):
                 self.gauge_rebalance_interval > 0
                 and step % self.gauge_rebalance_interval == 0
             ):
-                for index in range(pair.batch_size):
-                    rebalance_lora_muon_gauge(
-                        lora_a=a_views[index],
-                        lora_b=b_views[index],
-                        moment_a=moment_a_views[index],
-                        moment_b=moment_b_views[index],
-                        alpha=self.gauge_rebalance_alpha,
-                    )
+                rebalance_lora_muon_gauge_batched(
+                    lora_a=a_views, lora_b=b_views,
+                    moment_a=moment_a_views, moment_b=moment_b_views,
+                    alpha=self.gauge_rebalance_alpha,
+                    cast_factor=False,
+                )
 
             next_a = torch.empty_like(a_views, dtype=torch.float32)
             next_b = torch.empty_like(b_views, dtype=torch.float32)
@@ -501,6 +495,9 @@ class LoRAMuon(torch.optim.Optimizer):
                 if isinstance((value := pair_state.get(key)), torch.Tensor)
             }
         super().load_state_dict(payload)
+        for state in self.state.values():
+            if "step" in state:
+                state["step"] = torch.as_tensor(state["step"], dtype=torch.int64, device="cpu").clone()
         for pair in self.pairs:
             state = self.state.get(pair.lora_a)
             if not state:
@@ -733,6 +730,7 @@ def rebalance_lora_muon_gauge_batched(
     moment_a: torch.Tensor,
     moment_b: torch.Tensor,
     alpha: float,
+    cast_factor: bool = True,
 ) -> torch.Tensor:
     """Vectorized Appendix B.1 scalar gauge rebalancing on ``[B, ...]`` views."""
 
@@ -749,11 +747,11 @@ def rebalance_lora_muon_gauge_batched(
         torch.ones_like(norm_a),
     )
     factor_3d = factor.view(-1, 1, 1)
-    if bool(valid.any().item()):
-        lora_a.div_(factor_3d.to(dtype=lora_a.dtype))
-        lora_b.mul_(factor_3d.to(dtype=lora_b.dtype))
-        moment_a.mul_(factor_3d.to(dtype=moment_a.dtype))
-        moment_b.div_(factor_3d.to(dtype=moment_b.dtype))
+    # Scalar Muon applies the FP32 factor directly. Hybrid rounds it first.
+    lora_a.div_(factor_3d.to(dtype=lora_a.dtype) if cast_factor else factor_3d)
+    lora_b.mul_(factor_3d.to(dtype=lora_b.dtype) if cast_factor else factor_3d)
+    moment_a.mul_(factor_3d.to(dtype=moment_a.dtype))
+    moment_b.div_(factor_3d.to(dtype=moment_b.dtype))
     return factor
 
 
@@ -965,11 +963,7 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
 
     @staticmethod
     def _initialize_pair_state(pair: LoRAFactorPair, state: dict[str, Any]) -> None:
-        state["step"] = torch.tensor(
-            0,
-            dtype=torch.int64,
-            device=pair.lora_a.device,
-        )
+        state["step"] = torch.zeros((), dtype=torch.int64, device="cpu")
         state["moment_a"] = torch.zeros_like(
             pair.lora_a,
             dtype=torch.float32,
@@ -986,11 +980,7 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
         parameter: nn.Parameter,
         state: dict[str, Any],
     ) -> None:
-        state["step"] = torch.tensor(
-            0,
-            dtype=torch.int64,
-            device=parameter.device,
-        )
+        state["step"] = torch.zeros((), dtype=torch.int64, device="cpu")
         state["exp_avg"] = torch.zeros_like(
             parameter,
             dtype=torch.float32,
@@ -1064,7 +1054,7 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
             if not state:
                 self._initialize_pair_state(pair, state)
             state["step"].add_(1)
-            step = int(state["step"].item())
+            step = int(state["step"])
 
             grad_a_f32 = grad_a.float()
             grad_b_f32 = grad_b.float()
@@ -1118,132 +1108,37 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
             active_mask = (
                 eff_ma_views.abs().amax(dim=(-2, -1)) > 0.0
             ) | (eff_mb_views.abs().amax(dim=(-2, -1)) > 0.0)
-            has_active = bool(active_mask.any().item())
-            if not has_active and weight_decay == 0.0:
-                continue
-
             decay_scale = math.sqrt(1.0 - lr * weight_decay)
-            inverse_decay_scale = 1.0 / decay_scale
-
-            if has_active and bool(active_mask.all().item()):
-                direction_a, direction_b = lora_muon_factor_directions_batched(
-                    lora_a=a_views,
-                    lora_b=b_views,
-                    moment_a=eff_ma_views,
-                    moment_b=eff_mb_views,
-                    scale=scale,
-                    ns_steps=self.ns_steps,
-                    eps=self.eps,
-                    rms_target=self.rms_target,
-                )
-                next_a = (
-                    decay_scale * a_views.float()
-                    + lr * inverse_decay_scale * direction_a
-                )
-                next_b = (
-                    decay_scale * b_views.float()
-                    + lr * inverse_decay_scale * direction_b
-                )
-                self._copy_value(
-                    pair.lora_a,
-                    next_a.squeeze(0) if pair.lora_a.ndim == 2 else next_a,
-                )
-                self._copy_value(
-                    pair.lora_b,
-                    next_b.squeeze(0) if pair.lora_b.ndim == 2 else next_b,
-                )
-            elif has_active:
-                active_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
-                dir_a_active, dir_b_active = lora_muon_factor_directions_batched(
-                    lora_a=a_views.index_select(0, active_idx),
-                    lora_b=b_views.index_select(0, active_idx),
-                    moment_a=eff_ma_views.index_select(0, active_idx),
-                    moment_b=eff_mb_views.index_select(0, active_idx),
-                    scale=scale,
-                    ns_steps=self.ns_steps,
-                    eps=self.eps,
-                    rms_target=self.rms_target,
-                )
-                if weight_decay == 0.0:
-                    updated_a_active = (
-                        a_views.index_select(0, active_idx).float()
-                        + lr * dir_a_active
-                    )
-                    updated_b_active = (
-                        b_views.index_select(0, active_idx).float()
-                        + lr * dir_b_active
-                    )
-                    if (
-                        self.stochastic_rounding
-                        and pair.lora_a.dtype == torch.bfloat16
-                    ):
-                        a_views.index_copy_(
-                            0,
-                            active_idx,
-                            stochastic_round_bfloat16(updated_a_active),
-                        )
-                    else:
-                        a_views.index_copy_(
-                            0,
-                            active_idx,
-                            updated_a_active.to(
-                                device=pair.lora_a.device,
-                                dtype=pair.lora_a.dtype,
-                            ),
-                        )
-                    if (
-                        self.stochastic_rounding
-                        and pair.lora_b.dtype == torch.bfloat16
-                    ):
-                        b_views.index_copy_(
-                            0,
-                            active_idx,
-                            stochastic_round_bfloat16(updated_b_active),
-                        )
-                    else:
-                        b_views.index_copy_(
-                            0,
-                            active_idx,
-                            updated_b_active.to(
-                                device=pair.lora_b.device,
-                                dtype=pair.lora_b.dtype,
-                            ),
-                        )
+            update_scale = lr * (1.0 / decay_scale)
+            direction_a, direction_b = lora_muon_factor_directions_batched(
+                lora_a=a_views,
+                lora_b=b_views,
+                moment_a=eff_ma_views,
+                moment_b=eff_mb_views,
+                scale=scale,
+                ns_steps=self.ns_steps,
+                eps=self.eps,
+                rms_target=self.rms_target,
+            )
+            mask = active_mask[:, None, None]
+            all_active = active_mask.all() if weight_decay else None
+            indices = None
+            for views, direction in ((a_views, direction_a), (b_views, direction_b)):
+                decayed = decay_scale * views.float()
+                updated = decayed + update_scale * direction
+                if all_active is not None:
+                    # Sparse decay uses the fused alpha-add rounding of index_add_.
+                    sparse = decayed.add(direction, alpha=update_scale)
+                    updated = torch.where(all_active, updated, sparse)
+                if self.stochastic_rounding and views.dtype == torch.bfloat16 and not weight_decay:
+                    # Preserve the RNG sequence by rounding only active rows.
+                    if indices is None:
+                        indices = active_mask.nonzero().flatten()
+                    views.index_copy_(0, indices, stochastic_round_bfloat16(updated.index_select(0, indices)))
+                elif not weight_decay:
+                    views.copy_(torch.where(mask, updated.to(views.dtype), views))
                 else:
-                    next_a = decay_scale * a_views.float()
-                    next_b = decay_scale * b_views.float()
-                    next_a.index_add_(
-                        0,
-                        active_idx,
-                        dir_a_active,
-                        alpha=lr * inverse_decay_scale,
-                    )
-                    next_b.index_add_(
-                        0,
-                        active_idx,
-                        dir_b_active,
-                        alpha=lr * inverse_decay_scale,
-                    )
-                    self._copy_value(
-                        pair.lora_a,
-                        next_a.squeeze(0) if pair.lora_a.ndim == 2 else next_a,
-                    )
-                    self._copy_value(
-                        pair.lora_b,
-                        next_b.squeeze(0) if pair.lora_b.ndim == 2 else next_b,
-                    )
-            else:
-                # No active experts, but nonzero weight_decay applies uniformly.
-                next_a = decay_scale * a_views.float()
-                next_b = decay_scale * b_views.float()
-                self._copy_value(
-                    pair.lora_a,
-                    next_a.squeeze(0) if pair.lora_a.ndim == 2 else next_a,
-                )
-                self._copy_value(
-                    pair.lora_b,
-                    next_b.squeeze(0) if pair.lora_b.ndim == 2 else next_b,
-                )
+                    self._copy_value(views, torch.where(mask, updated, decayed))
 
         # 2) Built-in decoupled AdamW updates for all remaining (router / 1D / bias) params.
         for parameter in self._adamw_params:
@@ -1263,7 +1158,7 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
             if not state:
                 self._initialize_adamw_state(parameter, state)
             state["step"].add_(1)
-            step = int(state["step"].item())
+            step = int(state["step"])
             grad_f32 = grad.float()
             exp_avg = state["exp_avg"]
             exp_avg_sq = state["exp_avg_sq"]
@@ -1392,6 +1287,9 @@ class LoRAMuonHybrid(torch.optim.Optimizer):
             }
 
         super().load_state_dict(payload)
+        for state in self.state.values():
+            if "step" in state:
+                state["step"] = torch.as_tensor(state["step"], dtype=torch.int64, device="cpu").clone()
 
         for pair in self.pairs:
             state = self.state.get(pair.lora_a)

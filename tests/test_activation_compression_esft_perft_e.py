@@ -1013,3 +1013,59 @@ def test_perft_e_skewed_routing_noncontiguous_autocast_and_checkpoint_parity():
     torch.testing.assert_close(adapter.lora_a.grad, ref_adapter.lora_a.grad, rtol=8e-2, atol=1e-1)
     torch.testing.assert_close(adapter.lora_b.grad, ref_adapter.lora_b.grad, rtol=8e-2, atol=1e-1)
     torch.testing.assert_close(adapter.router_weight.grad, ref_adapter.router_weight.grad, rtol=1e-1, atol=2.5e-1)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_perft_compact_projection(monkeypatch, dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    torch.manual_seed(38)
+    module = PerftEAdapter(hidden_size=16, num_experts=6, top_k=2, rank=4, alpha=4, dtype=dtype)
+    with torch.no_grad():
+        module.lora_b.normal_(std=0.1)
+    x = torch.randn(13, 16, dtype=dtype, requires_grad=True)
+    inputs = (x, *module.parameters())
+    expected = _perft_e_reference_forward(module, x)
+    grad = torch.randn_like(expected)
+    reference = torch.autograd.grad(expected, inputs, grad)
+    saved = []
+    observed = []
+
+    class Trace(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if isinstance(result, torch.Tensor):
+                observed.append((func, tuple(result.shape)))
+            return result
+
+    def pack(tensor):
+        saved.append((tuple(tensor.shape), tensor.dtype))
+        return tensor
+
+    with Trace(), torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        actual = module(x)
+        gradients = torch.autograd.grad(actual, inputs, grad)
+    assert ((26, 16), torch.float32) not in saved
+    assert all(shape != (13, 2, 16) for _, shape in observed)
+    assert not any(op in (torch.ops.aten._local_scalar_dense.default, torch.ops.aten.nonzero.default)
+                   for op, _ in observed)
+    torch.testing.assert_close((actual, gradients), (expected, reference), atol=0.02, rtol=0.02)
+    routes = torch.zeros(600, dtype=torch.long)
+    routes[-5:] = torch.arange(1, 6)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: pytest.fail("host routing"))
+    module._grouped_project(torch.ones(600, 16, dtype=dtype), routes, 6)
+
+
+def test_perft_compact_probe(monkeypatch):
+    from unittest.mock import Mock
+    from mirai.core.moe.adaptation import perft_e
+
+    probe = Mock()
+    monkeypatch.setattr(perft_e, "probe_backend", probe)
+    perft_e._grouped_available.cache_clear()
+    try:
+        for index in (0, 0, 1, 1):
+            perft_e._grouped_available(torch.device("cuda", index))
+        assert probe.call_count == 2
+    finally:
+        perft_e._grouped_available.cache_clear()

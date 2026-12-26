@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import importlib
+import os
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -474,23 +475,31 @@ def _sdpa_selection(name: str) -> list[Any] | None:
     raise ValueError(f"{name!r} is not a PyTorch SDPA backend.")
 
 
-@lru_cache(maxsize=None)
-def _compiled_flex_attention() -> Callable[..., Any]:
+def _flex_compile_enabled() -> bool:
+    return callable(getattr(torch, "compile", None)) and not any(
+        os.getenv(flag, "").lower() in {"1", "true", "yes", "on"}
+        for flag in ("TORCH_COMPILE_DISABLE", "TORCHDYNAMO_DISABLE")
+    )
+
+
+@lru_cache(maxsize=1)
+def _compiled_flex_attention(flex: Callable[..., Any]) -> Callable[..., Any]:
+    try:
+        return torch.compile(flex)
+    except (ImportError, RuntimeError, NotImplementedError):
+        return flex
+
+
+def _dispatch_flex(query: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
     flex, _ = _flex_attention_api()
-    return torch.compile(flex)
+    if query.device.type == "cuda" and _flex_compile_enabled():
+        flex = _compiled_flex_attention(flex)
+    return flex(query, *args, **kwargs)
 
 
 def flex_attention_function(*, compiled: bool = False) -> Callable[..., Any]:
-    """Return the FlexAttention entry point, eager or through ``torch.compile``.
-
-    Only the compiled lowering is fused; the eager one is a reference
-    implementation that materializes the score matrix, so callers select it
-    when an inductor toolchain is unavailable or shapes are small.
-    """
-    if compiled:
-        return _compiled_flex_attention()
-    flex, _ = _flex_attention_api()
-    return flex
+    """Resolve compiled FlexAttention on CUDA at call time, including during graph capture."""
+    return _dispatch_flex if compiled else _flex_attention_api()[0]
 
 
 def flex_document_ids(cu_seqlens: torch.Tensor, *, total: int) -> torch.Tensor:
@@ -498,7 +507,9 @@ def flex_document_ids(cu_seqlens: torch.Tensor, *, total: int) -> torch.Tensor:
     offsets = cu_seqlens.to(device=cu_seqlens.device, dtype=torch.int64)
     if offsets.ndim != 1 or offsets.numel() < 2:
         raise ValueError("Packed cumulative sequence lengths must hold at least one sample.")
-    if int(offsets[0]) != 0 or int(offsets[-1]) != int(total):
+    if offsets.is_cuda and torch.cuda.is_current_stream_capturing():
+        torch._assert_async((offsets[0] == 0) & (offsets[-1] == total), "Invalid packed boundaries")
+    elif int(offsets[0]) != 0 or int(offsets[-1]) != int(total):
         raise ValueError(
             "Packed cumulative sequence lengths must start at 0 and end at the "
             f"token count; got {int(offsets[0])}..{int(offsets[-1])} for {int(total)} tokens."
@@ -525,6 +536,34 @@ def flex_document_block_mask(
     only appropriate for the small shapes used by reference verification.
     """
     _, create_block_mask = _flex_attention_api()
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    capturing = stream is not None and torch.cuda.is_current_stream_capturing()
+    compile_mask = bool(compile_mask and stream is not None and _flex_compile_enabled())
+    args = (create_block_mask, cu_seqlens_q, cu_seqlens_k, query_tokens, key_tokens, device)
+    # CUDA inference tensors have neither a mutation counter nor a sync-free
+    # value key. Captured tensors can also change on replay without a version bump.
+    offsets = (cu_seqlens_q, cu_seqlens_k)
+    if capturing or any(t.ndim != 1 or (t.device.type != "cpu" and t.is_inference()) for t in offsets):
+        return _build_document_mask(*args, compile_mask and not capturing)
+    revisions = tuple(tuple(t.tolist()) if t.device.type == "cpu" else t._version for t in offsets)
+    return _cached_document_mask(*args, compile_mask, revisions, stream)
+
+
+@lru_cache(maxsize=16)
+def _cached_document_mask(
+    create_block_mask: Callable[..., Any], q: torch.Tensor, k: torch.Tensor,
+    query_tokens: int, key_tokens: int, device: torch.device, compile_mask: bool,
+    revisions: tuple[Any, ...], stream: torch.cuda.Stream | None,
+) -> Any:
+    # Keep the originating tensors in the bounded key to prevent identity reuse.
+    with torch.inference_mode(False):
+        return _build_document_mask(create_block_mask, q, k, query_tokens, key_tokens, device, compile_mask)
+
+
+def _build_document_mask(
+    create_block_mask: Callable[..., Any], cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor,
+    query_tokens: int, key_tokens: int, device: torch.device, compile_mask: bool,
+) -> Any:
     query_documents = flex_document_ids(cu_seqlens_q, total=int(query_tokens)).to(device)
     key_documents = flex_document_ids(cu_seqlens_k, total=int(key_tokens)).to(device)
 
@@ -700,8 +739,7 @@ def dispatch_attention(
 
     if name == "flex":
         _require_backend(name, device=query.device)
-        flex, _ = _flex_attention_api()
-        output = flex(
+        output = _dispatch_flex(
             query.transpose(1, 2),
             key.transpose(1, 2),
             value.transpose(1, 2),
@@ -723,13 +761,21 @@ def dispatch_attention(
     selection = _sdpa_selection(name)
     context = sdpa_kernel(selection) if selection is not None else nullcontext()
     with context:
-        output = F.scaled_dot_product_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            attn_mask=mask,
-            dropout_p=0.0,
-        )
+        q, k, v = (tensor.transpose(1, 2) for tensor in (query, key, value))
+        if q.shape[1] > k.shape[1] == v.shape[1] > 0 and q.shape[1] % k.shape[1] == 0:
+            try:
+                return F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, dropout_p=0.0, enable_gqa=True
+                ).transpose(1, 2)
+            except TypeError as exc:
+                if "enable_gqa" not in str(exc):
+                    raise
+            except RuntimeError as exc:
+                if "No available kernel" not in str(exc) and "No viable backend" not in str(exc):
+                    raise
+            group = q.shape[1] // k.shape[1]
+            k, v = k.repeat_interleave(group, 1), v.repeat_interleave(group, 1)
+        output = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
     return output.transpose(1, 2)
 
 
@@ -919,7 +965,6 @@ def dispatch_varlen_attention(
         ])
     if name == "flex":
         _require_backend(name, device=query.device, varlen=True)
-        flex, _ = _flex_attention_api()
         block_mask = flex_document_block_mask(
             cu_seqlens_q,
             cu_seqlens_k,
@@ -928,7 +973,7 @@ def dispatch_varlen_attention(
             device=query.device,
             compile_mask=query.device.type == "cuda",
         )
-        output = flex(
+        output = _dispatch_flex(
             query.transpose(0, 1).unsqueeze(0),
             key.transpose(0, 1).unsqueeze(0),
             value.transpose(0, 1).unsqueeze(0),
@@ -970,7 +1015,7 @@ def dispatch_varlen_attention(
             )
         if key.shape != value.shape:
             raise ValueError("Packed attention key and value tensors must have equal shapes.")
-        if query.shape[1:] != key.shape[1:]:
+        if query.shape[2:] != key.shape[2:] or not key.shape[1] or query.shape[1] % key.shape[1]:
             raise ValueError("Packed attention tensors must share head dimensions.")
         if cu_seqlens_q.ndim != 1 or cu_seqlens_k.ndim != 1:
             raise ValueError("Packed attention cumulative sequence lengths must be 1D.")

@@ -21,6 +21,7 @@ def _routed_grouped_mm(
     scatter_rows: torch.Tensor,
     output_rows: int,
     role: str,
+    max_group_rows: int = 0,
 ) -> torch.Tensor:
     from .routed_gemm_triton import triton_routed_grouped_mm
 
@@ -32,6 +33,7 @@ def _routed_grouped_mm(
         scatter_rows=scatter_rows if scatter_rows.numel() else None,
         output_rows=output_rows,
         role=role,
+        max_group_rows=max_group_rows if max_group_rows > 0 else None,
     )
 
 
@@ -44,8 +46,9 @@ def _routed_grouped_mm_fake(
     scatter_rows: torch.Tensor,
     output_rows: int,
     role: str,
+    max_group_rows: int = 0,
 ) -> torch.Tensor:
-    del boundaries, gather_rows, scatter_rows, role
+    del boundaries, gather_rows, scatter_rows, role, max_group_rows
     return activation.new_empty((output_rows, weight.shape[2]))
 
 
@@ -80,9 +83,22 @@ def _routed_grouped_dw_fake(
     return activation.new_empty((groups, activation.shape[1], grad_grouped.shape[1]))
 
 
+@torch.library.custom_op("mirai::sorted_gather_backward", mutates_args=())
+def _sorted_gather_backward(grad: torch.Tensor, rows: torch.Tensor, input_rows: int) -> torch.Tensor:
+    from .routed_gemm_triton import sorted_gather_backward
+
+    return sorted_gather_backward(grad, rows, input_rows)
+
+
+@_sorted_gather_backward.register_fake
+def _sorted_gather_backward_fake(grad: torch.Tensor, rows: torch.Tensor, input_rows: int) -> torch.Tensor:
+    return grad.new_empty((input_rows, grad.shape[1]))
+
+
 def _setup_context(ctx, inputs, output) -> None:
     del output
-    activation, weight, boundaries, gather_rows, scatter_rows, _, _ = inputs
+    activation, weight, boundaries, gather_rows, scatter_rows, _, _, *hint = inputs
+    ctx.max_group_rows = hint[0] if hint else 0
     ctx.save_for_backward(
         activation, weight, boundaries, gather_rows.contiguous(), scatter_rows
     )
@@ -106,11 +122,10 @@ def _backward(ctx, grad_output: torch.Tensor):
             empty,
             empty,
             grouped_grad.shape[0],
-            "dx",
+            "dx", ctx.max_group_rows,
         )
         if gather_rows.numel():
-            grad_input = grouped_dx.new_zeros((ctx.input_rows, grouped_dx.shape[1]))
-            grad_input.index_add_(0, gather_rows.to(torch.int64), grouped_dx)
+            grad_input = _sorted_gather_backward(grouped_dx, gather_rows, ctx.input_rows)
         else:
             grad_input = grouped_dx
     grad_weight = None
@@ -122,7 +137,7 @@ def _backward(ctx, grad_output: torch.Tensor):
             gather_rows,
             weight.shape[0],
         )
-    return grad_input, grad_weight, None, None, None, None, None
+    return grad_input, grad_weight, None, None, None, None, None, None
 
 
 torch.library.register_autograd(
@@ -141,12 +156,13 @@ def _routed_weighted_mm(
     assignment_to_token: torch.Tensor,
     coefficients: torch.Tensor,
     token_rows: int,
+    max_group_rows: int = 0,
 ) -> torch.Tensor:
     from .routed_gemm_triton import _weighted_reduce, triton_routed_grouped_mm
 
     grouped = triton_routed_grouped_mm(
         activation, weight, boundaries, output_rows=activation.shape[0],
-        role="weighted",
+        role="weighted", max_group_rows=max_group_rows if max_group_rows > 0 else None,
     )
     return _weighted_reduce(
         grouped, grouped_to_assignment, assignment_to_token, coefficients,
@@ -163,6 +179,7 @@ def _routed_weighted_mm_fake(
     assignment_to_token: torch.Tensor,
     coefficients: torch.Tensor,
     token_rows: int,
+    max_group_rows: int = 0,
 ) -> torch.Tensor:
     del boundaries, grouped_to_assignment, assignment_to_token, coefficients
     return activation.new_empty((token_rows, weight.shape[2]))
@@ -170,16 +187,14 @@ def _routed_weighted_mm_fake(
 
 def _setup_weighted_context(ctx, inputs, output) -> None:
     del output
-    ctx.save_for_backward(*inputs[:-1])
+    ctx.save_for_backward(*inputs[:6])
+    ctx.max_group_rows = inputs[7] if len(inputs) > 7 else 0
 
 
 def _weighted_backward(ctx, grad_output: torch.Tensor):
     (activation, weight, boundaries, grouped_to_assignment,
      assignment_to_token, coefficients) = ctx.saved_tensors
     empty = grouped_to_assignment.new_empty((0,))
-    grouped = _routed_grouped_mm(
-        activation, weight, boundaries, empty, empty, activation.shape[0], "weighted"
-    )
     assignment = grouped_to_assignment.to(torch.int64)
     token_for_grouped = assignment_to_token.index_select(0, assignment).to(torch.int64)
     coefficient_for_grouped = coefficients.reshape(-1).index_select(0, assignment)
@@ -189,7 +204,7 @@ def _weighted_backward(ctx, grad_output: torch.Tensor):
         _routed_grouped_mm(
             grouped_grad.contiguous(), weight.transpose(-2, -1), boundaries,
             empty, empty, grouped_grad.shape[0],
-            "dx",
+            "dx", ctx.max_group_rows,
         )
         if ctx.needs_input_grad[0] else None
     )
@@ -202,13 +217,17 @@ def _weighted_backward(ctx, grad_output: torch.Tensor):
     )
     grad_coefficients = None
     if ctx.needs_input_grad[5]:
+        grouped = _routed_grouped_mm(
+            activation, weight, boundaries, empty, empty, activation.shape[0],
+            "weighted", ctx.max_group_rows,
+        )
         contribution = (grouped.float() * selected_grad.float()).sum(1)
         grad_coefficients = torch.zeros_like(coefficients).reshape(-1)
         grad_coefficients.index_copy_(
             0, assignment, contribution.to(coefficients.dtype)
         )
         grad_coefficients = grad_coefficients.view_as(coefficients)
-    return (grad_input, grad_weight, None, None, None, grad_coefficients, None)
+    return (grad_input, grad_weight, None, None, None, grad_coefficients, None, None)
 
 
 torch.library.register_autograd(
@@ -235,7 +254,7 @@ def routed_projection_op(
         gather_rows,
         scatter_rows,
         output_rows,
-        role,
+        role, 0,
     )
 
 
@@ -247,10 +266,11 @@ def routed_weighted_projection_op(
     assignment_to_token: torch.Tensor,
     coefficients: torch.Tensor,
     token_rows: int,
+    max_group_rows: int = 0,
 ) -> torch.Tensor:
     return _routed_weighted_mm(
         activation, weight, boundaries, grouped_to_assignment,
-        assignment_to_token, coefficients, token_rows,
+        assignment_to_token, coefficients, token_rows, max_group_rows,
     )
 
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 
 import torch
-from torch.nn import functional as F
 
 from mirai.core.models.agnes_video.packing import pack_inputs
 from mirai.vendors.agnes_video.dit import ModalityDispatcher, apply_rotary_emb_torch
@@ -155,18 +154,13 @@ class AgnesRhymeFlowEvaluator:
             if function is not None:
                 result = function(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))
                 return (result[0] if isinstance(result, tuple) else result).squeeze(0)
-            query, key, value = [tensor.unsqueeze(0).transpose(1, 2).contiguous() for tensor in (q, k, v)]
-            factor = query.shape[1] // key.shape[1]
-            return F.scaled_dot_product_attention(query, key.repeat_interleave(factor, 1),
-                value.repeat_interleave(factor, 1), dropout_p=0.0, is_causal=False).transpose(1, 2).squeeze(0)
+            return dispatch_attention(q[None], k[None], v[None], backend="auto").squeeze(0)
         if selected in {"flash3", "flash4"}:
             q_bounds = torch.tensor([0, len(q)], device=q.device, dtype=torch.int32)
             k_bounds = torch.tensor([0, len(k)], device=q.device, dtype=torch.int32)
             return dispatch_varlen_attention(q, k, v, cu_seqlens_q=q_bounds, cu_seqlens_k=k_bounds,
                 max_seqlen_q=len(q), max_seqlen_k=len(k), backend=selected, self_attention=True)
-        factor = q.shape[1] // k.shape[1]
-        return dispatch_attention(q.unsqueeze(0), k.repeat_interleave(factor, 1).unsqueeze(0),
-            v.repeat_interleave(factor, 1).unsqueeze(0), backend=selected).squeeze(0)
+        return dispatch_attention(q[None], k[None], v[None], backend=selected).squeeze(0)
 
     def _branch(self, video, audio, frames, branch, dense):
         model = self.model

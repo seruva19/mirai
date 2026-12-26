@@ -390,11 +390,9 @@ class FlexMoETaylorGradientObserver:
         expert = int(expert_index)
         if expert < 0 or expert >= self.num_experts:
             raise IndexError("FlexMoE Taylor capture expert is out of range.")
+        weights = {"w1": w1, "w2": w2, "w3": w3}
         tensors = {
             "inputs": torch.as_tensor(inputs),
-            "w1": torch.as_tensor(w1),
-            "w2": torch.as_tensor(w2),
-            "w3": torch.as_tensor(w3),
             "gate": torch.as_tensor(gate),
             "up": torch.as_tensor(up),
             "hidden": torch.as_tensor(hidden),
@@ -407,9 +405,22 @@ class FlexMoETaylorGradientObserver:
             "w2": (int(tensors["inputs"].shape[-1]), self.intermediate_size),
             "w3": (self.intermediate_size, int(tensors["inputs"].shape[-1])),
         }
-        for key, shape in expected.items():
-            if tuple(tensors[key].shape) != shape:
+
+        def checked_weight(key, value):
+            tensor = torch.as_tensor(value).detach()
+            if tuple(tensor.shape) != expected[key]:
                 raise ValueError(f"FlexMoE Taylor {key} shape mismatch.")
+            return tensor
+
+        for key, value in weights.items():
+            if not callable(value):
+                weights[key] = checked_weight(key, value)
+
+        # Frozen packed projections can be reconstructed when the gradient arrives.
+        def compute_weight(key):
+            value = weights[key]
+            return (checked_weight(key, value()) if callable(value) else value).float()
+
         if tensors["gate"].shape != tensors["up"].shape or (
             tensors["hidden"].shape != tensors["gate"].shape
         ):
@@ -417,9 +428,6 @@ class FlexMoETaylorGradientObserver:
         self._captures += 1
 
         x = tensors["inputs"].detach()
-        dense_w1 = tensors["w1"].detach()
-        dense_w2 = tensors["w2"].detach()
-        dense_w3 = tensors["w3"].detach()
         gate_value = tensors["gate"].detach()
         up_value = tensors["up"].detach()
         hidden_value = tensors["hidden"].detach()
@@ -427,9 +435,9 @@ class FlexMoETaylorGradientObserver:
         def record(grad_output: Any) -> Any:
             grad_y = torch.as_tensor(grad_output).float()
             compute_x = x.float()
-            compute_w1 = dense_w1.float()
-            compute_w2 = dense_w2.float()
-            compute_w3 = dense_w3.float()
+            compute_w1 = compute_weight("w1")
+            compute_w2 = compute_weight("w2")
+            compute_w3 = compute_weight("w3")
             compute_gate = gate_value.float()
             compute_up = up_value.float()
             compute_hidden = hidden_value.float()

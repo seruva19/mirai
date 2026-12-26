@@ -1,7 +1,7 @@
 """Compute-budgeted dynamic route cardinality for token-choice MoE.
 
 The policy adapts the number of active routes to token uncertainty while keeping
-the router's fixed-width candidate and dispatch tensors unchanged.
+the router's fixed-width candidate tensors unchanged.
 """
 
 from __future__ import annotations
@@ -24,6 +24,11 @@ class BudgetedDynamicTopK:
             raise ValueError("Dynamic top-k average_k must be >= min_k.")
         self.min_k = int(min_k)
         self.average_k = float(average_k)
+
+    @staticmethod
+    def compact(top_scores: Any) -> tuple[Any, Any]:
+        """Map physical rows back to the original token and candidate slot."""
+        return torch.nonzero(top_scores.detach() != 0, as_tuple=True)
 
     def regularize(
         self,

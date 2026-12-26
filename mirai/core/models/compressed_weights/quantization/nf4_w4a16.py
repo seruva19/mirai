@@ -170,7 +170,9 @@ class _FusedNF4Linear(torch.autograd.Function):
             dict(code=code, nested_code=nested_code),
             ctx.meta, shape=ctx.shape, dtype=ctx.dtype, device=grad.device,
         )
-        return (grad.float() @ weight.float()).to(ctx.dtype), None, None, None, None, None, None, None, None
+        with torch.autocast(device_type=grad.device.type, enabled=False):
+            dx = grad.to(ctx.dtype) @ weight
+        return dx, None, None, None, None, None, None, None, None
 
 
 def fused_nf4_linear(

@@ -95,8 +95,9 @@ def _validate(
     source: FrozenGatedSource | DenseGatedSource,
     loras: tuple[GatedLoRA | None, GatedLoRA | None, GatedLoRA | None],
     widths: tuple[int, ...] | None,
+    *, check_values: bool = True,
 ) -> tuple[tuple[str, str, str], tuple[int, ...], int]:
-    layout.validate(device=tokens.device)
+    layout.validate(device=tokens.device, check_values=check_values)
     if not spec.uses_gated_product or spec.activation not in {"silu", "gelu", "swiglu7"}:
         raise ValueError("gated MLP requires gated_product with silu, gelu, or swiglu7")
     if tokens.ndim != 2 or not tokens.is_floating_point() or tokens.shape[0] != layout.token_count:
@@ -136,8 +137,44 @@ def _validate(
     return names, actual_widths, down[1]  # type: ignore[return-value]
 
 
-def _evaluate(tokens, scores, layout, mask, spec, source, loras, widths, *, native_activation_backward=False):
-    names, widths, output_width = _validate(tokens, scores, layout, mask, spec, source, loras, widths)
+def _evaluate_group(rows, group, width, names, spec, source, loras, native_activation_backward):
+    def project(index, value):
+        weight = source.materialize(names[index], group, dtype=value.dtype, device=value.device)
+        if weight.requires_grad or tuple(weight.shape) != source.projection_shape(names[index])[1:]:
+            raise ValueError("materialized base must be frozen and match its declared shape")
+        weight = weight[:width] if index < 2 else weight[:, :width]
+        result = F.linear(value, weight)
+        lora = loras[index]
+        if lora is not None:
+            a = lora.a.to(device=value.device, dtype=value.dtype)
+            b = lora.b.to(device=value.device, dtype=value.dtype)
+            a, b = (a, b[:width]) if index < 2 else (a[:, :width], b)
+            result = result + F.linear(F.linear(value, a), b) * lora.scale
+        return result
+
+    gate, up = project(0, rows), project(1, rows)
+    if native_activation_backward:
+        from mirai.core.moe.runtime.triton_gated_moe import gated_activation_with_triton_backward
+
+        hidden = gated_activation_with_triton_backward(
+            gate, up, spec.activation, output_dtype=rows.dtype,
+        )
+    else:
+        hidden = gated_activation(gate, up, spec.activation, output_dtype=rows.dtype)
+    return project(2, hidden)
+
+
+def _segments(boundaries):
+    start = 0
+    for group, stop in enumerate(boundaries.detach().cpu().tolist()):
+        if stop > start:
+            yield group, start, stop
+        start = stop
+
+
+def _evaluate(tokens, scores, layout, mask, spec, source, loras, metadata, *,
+              native_activation_backward=False, active_segments=None):
+    names, widths, output_width = metadata
     accumulation_dtype = torch.float64 if tokens.dtype == torch.float64 else torch.float32
     output = torch.zeros((layout.token_count, output_width), device=tokens.device, dtype=accumulation_dtype)
     # Empty slices provide zero derivatives without reading masked or NaN values.
@@ -147,41 +184,20 @@ def _evaluate(tokens, scores, layout, mask, spec, source, loras, widths, *, nati
             anchor = anchor + lora.a.reshape(-1)[:0].sum().to(anchor) + lora.b.reshape(-1)[:0].sum().to(anchor)
     output = output + anchor
     flat_mask, flat_scores = mask.reshape(-1), scores.reshape(-1)
-    start = 0
-    for group, stop in enumerate(layout.boundaries.detach().cpu().tolist()):
+    for group, start, stop in _segments(layout.boundaries):
         slots = layout.assignment_rows[start:stop].long()
-        start = stop
         slots = slots[flat_mask.index_select(0, slots)]
         if not slots.numel():
             continue
+        if active_segments is not None:
+            active_segments.append((group, start, stop))
         token_ids = torch.div(slots, layout.top_k, rounding_mode="floor")
         rows = tokens.index_select(0, token_ids)
         width = widths[group]
 
-        def project(index, value, group=group, width=width):
-            weight = source.materialize(names[index], group, dtype=value.dtype, device=value.device)
-            if weight.requires_grad or tuple(weight.shape) != source.projection_shape(names[index])[1:]:
-                raise ValueError("materialized base must be frozen and match its declared shape")
-            weight = weight[:width] if index < 2 else weight[:, :width]
-            result = F.linear(value, weight)
-            lora = loras[index]
-            if lora is not None:
-                a = lora.a[group].to(device=value.device, dtype=value.dtype)
-                b = lora.b[group].to(device=value.device, dtype=value.dtype)
-                a, b = (a, b[:width]) if index < 2 else (a[:, :width], b)
-                result = result + F.linear(F.linear(value, a), b) * lora.scale
-            return result
-
-        gate, up = project(0, rows), project(1, rows)
-        if native_activation_backward:
-            from mirai.core.moe.runtime.triton_gated_moe import gated_activation_with_triton_backward
-
-            hidden = gated_activation_with_triton_backward(
-                gate, up, spec.activation, output_dtype=rows.dtype,
-            )
-        else:
-            hidden = gated_activation(gate, up, spec.activation, output_dtype=rows.dtype)
-        value = project(2, hidden)
+        local = tuple(None if lora is None else GatedLoRA(lora.a[group], lora.b[group], lora.scale)
+                      for lora in loras)
+        value = _evaluate_group(rows, group, width, names, spec, source, local, native_activation_backward)
         weighted = value.to(accumulation_dtype) * flat_scores.index_select(0, slots).to(accumulation_dtype).unsqueeze(1)
         output = output.index_add(0, token_ids, weighted)
     return output.to(tokens.dtype)
@@ -196,7 +212,8 @@ def gated_moe_reference(
     """Dense differentiable reference for tokens, scores, and adapter factors."""
     if mask is None:
         mask = torch.ones_like(scores, dtype=torch.bool)
-    return _evaluate(tokens, scores, layout, mask, spec, source, loras, widths)
+    metadata = _validate(tokens, scores, layout, mask, spec, source, loras, widths)
+    return _evaluate(tokens, scores, layout, mask, spec, source, loras, metadata)
 
 
 def gated_moe_recompute(
@@ -205,12 +222,14 @@ def gated_moe_recompute(
     loras: tuple[GatedLoRA | None, GatedLoRA | None, GatedLoRA | None] = (None, None, None),
     widths: tuple[int, ...] | None = None,
     _native_activation_backward: bool = False,
+    _check_layout_values: bool = True,
 ) -> torch.Tensor:
     """Recompute the expert MLP in backward from a frozen packed generation."""
     if mask is None:
         mask = torch.ones_like(scores, dtype=torch.bool)
     source.validate()
-    _validate(tokens, scores, layout, mask, spec, source, loras, widths)
+    metadata = _validate(tokens, scores, layout, mask, spec, source, loras, widths,
+                         check_values=_check_layout_values)
     packed = tuple(source.packed_tensors())
     if not packed or any(t.requires_grad or (t.dtype == torch.bfloat16 and t.ndim >= 2) for t in packed):
         raise ValueError("recompute requires frozen packed tensors without dense BF16 bases")
@@ -218,59 +237,70 @@ def gated_moe_recompute(
     scales = tuple(None if lora is None else float(lora.scale) for lora in loras)
     return _GatedRecompute.apply(tokens, scores, layout.boundaries, layout.assignment_rows, mask,
                                  bool(_native_activation_backward), *factors,
-                                 layout, spec, source, widths, scales, *packed)
+                                 layout, spec, source, metadata, scales, *packed)
 
 
 class _GatedRecompute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens, scores, boundaries, order, mask, native_activation_backward, *args):
-        factors, layout, spec, source, widths, scales, packed = args[:6], *args[6:11], args[11:]
+        factors, layout, spec, source, metadata, scales, packed = args[:6], *args[6:11], args[11:]
         ctx.save_for_backward(tokens, scores, boundaries, order, mask, *factors, *packed)
-        ctx.layout, ctx.spec, ctx.source, ctx.widths, ctx.scales = layout, spec, source, widths, scales
+        ctx.layout, ctx.spec, ctx.source, ctx.group_metadata, ctx.scales = layout, spec, source, metadata, scales
         ctx.native_activation_backward = bool(native_activation_backward)
         ctx.packed_ids = tuple(id(t) for t in packed)
         ctx.autocast_enabled = torch.is_autocast_enabled(tokens.device.type)
         ctx.autocast_dtype = torch.get_autocast_dtype(tokens.device.type)
         loras = tuple(None if s is None else GatedLoRA(factors[2*i], factors[2*i+1], s)
                       for i, s in enumerate(scales))
-        return _evaluate(tokens, scores, layout, mask, spec, source, loras, widths,
-                         native_activation_backward=ctx.native_activation_backward)
+        ctx.active_segments = []
+        return _evaluate(tokens, scores, layout, mask, spec, source, loras, metadata,
+                         native_activation_backward=ctx.native_activation_backward,
+                         active_segments=ctx.active_segments)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        tokens, scores, _boundaries, _order, mask, *state = ctx.saved_tensors
+        tokens, scores, _boundaries, order, mask, *state = ctx.saved_tensors
         factors = state[:6]
         ctx.source.validate()
         if tuple(id(t) for t in ctx.source.packed_tensors()) != ctx.packed_ids:
             raise RuntimeError("packed expert generation changed between forward and backward")
         inputs = (tokens, scores, *factors)
-        grads = [torch.zeros_like(t) if t is not None and t.requires_grad else None for t in inputs]
-        start = 0
-        for stop in ctx.layout.boundaries.detach().cpu().tolist():
-            slots = ctx.layout.assignment_rows[start:stop].long()
-            start = stop
-            slots = slots[mask.reshape(-1).index_select(0, slots)]
-            if not slots.numel():
-                continue
-            local_mask = torch.zeros_like(mask).reshape(-1).index_fill(0, slots, True).view_as(mask)
-            replay = tuple(None if t is None else t.detach().requires_grad_(t.requires_grad) for t in inputs)
+        grads = [torch.zeros_like(t, memory_format=torch.contiguous_format)
+                 if t is not None and t.requires_grad else None for t in inputs]
+        names, widths, _ = ctx.group_metadata
+        flat_mask, flat_scores = mask.reshape(-1), scores.reshape(-1)
+        dtype = torch.float64 if tokens.dtype == torch.float64 else torch.float32
+        for group, start, stop in ctx.active_segments:
+            slots = order[start:stop].long()
+            slots = slots[flat_mask.index_select(0, slots)]
+            ids = torch.div(slots, ctx.layout.top_k, rounding_mode="floor")
+            # Slice before enabling autograd so factor gradients stay group-local.
+            local = (tokens.index_select(0, ids), flat_scores.index_select(0, slots),
+                     *(None if t is None else t[group] for t in factors))
+            replay = tuple(None if v is None else v.detach().requires_grad_(t.requires_grad)
+                           for v, t in zip(local, inputs, strict=True))
             loras = tuple(None if s is None else GatedLoRA(replay[2+2*i], replay[3+2*i], s)
                           for i, s in enumerate(ctx.scales))
             with torch.enable_grad(), torch.autocast(
                 device_type=tokens.device.type, enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype,
             ):
-                output = _evaluate(replay[0], replay[1], ctx.layout, local_mask,
-                                   ctx.spec, ctx.source, loras, ctx.widths,
-                                   native_activation_backward=ctx.native_activation_backward)
+                value = _evaluate_group(replay[0], group, widths[group], names, ctx.spec, ctx.source,
+                                        loras, ctx.native_activation_backward)
+                weighted = value.to(dtype) * replay[1].to(dtype).unsqueeze(1)
                 wanted = tuple(t for t in replay if t is not None and t.requires_grad)
-                values = torch.autograd.grad(output, wanted, grad_output, allow_unused=True) if wanted else ()
+                values = torch.autograd.grad(weighted, wanted, grad_output.index_select(0, ids).to(dtype))
             iterator = iter(values)
-            for index, value in enumerate(replay):
-                if value is not None and value.requires_grad:
-                    gradient = next(iterator)
-                    if gradient is not None:
-                        grads[index].add_(gradient)
+            for index, target in enumerate(grads):
+                if target is None:
+                    continue
+                gradient = next(iterator)
+                if index == 0:
+                    target.index_add_(0, ids, gradient)
+                elif index == 1:
+                    target.view(-1).index_copy_(0, slots, gradient)
+                else:
+                    target[group].copy_(gradient)
         return (grads[0], grads[1], None, None, None, None, *grads[2:],
                 None, None, None, None, None, *(None for _ in state[6:]))
 

@@ -259,3 +259,78 @@ def test_pdl_requires_same_stream_trigger_and_consumer_wait(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
     with pytest.raises(RuntimeError, match="does not declare support"):
         run_gated_kernel(kernel, **kwargs)
+
+
+def test_replay_visits_only_active_segments(monkeypatch):
+    from unittest.mock import Mock
+
+    reference = _run_case("cpu", torch.float32, "silu", recompute=False)
+    packed, _, layout, x, scores, mask, pairs = _case()
+    inputs = (x, scores, *(v for pair in pairs for v in pair))
+    for value in inputs:
+        value.requires_grad_()
+    y = gated_moe_recompute(x, scores, layout, _spec("silu"), packed, mask=mask,
+                            loras=tuple(GatedLoRA(a, b, .75) for a, b in pairs), widths=(3, 5, 4))
+    original = torch.Tensor.tolist
+    spy = Mock(side_effect=original)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda v: spy(v))
+    grads = torch.autograd.grad(y.square().sum(), inputs)
+    spy.assert_not_called()
+    for actual, expected in zip(grads, reference[2], strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_internal_grouping_avoids_unique(monkeypatch):
+    invalid = RoutedGroupLayout(torch.tensor([2]), torch.tensor([0, 0]), 2, 1, 1)
+    with pytest.raises(ValueError, match="permutation"):
+        invalid.validate()
+    host = CompressedGroupedExperts.from_empty(
+        num_experts=2, group_sizes=4, quant_format="int8", expert_weight_access="active_dequant",
+    )
+    for key, shape in (("w1", (2, 8, 4)), ("w3", (2, 8, 4)), ("w2", (2, 4, 8))):
+        host.load_dense_weight(key, torch.ones(shape))
+    monkeypatch.setattr(torch, "unique", lambda *a, **k: pytest.fail("redundant permutation check"))
+    with active_moe_optimization_policy(MoEOptimizationPolicy(moe_fused_gated_mlp=True)):
+        host.run_direct_routed(torch.ones(2, 4), torch.ones(2, 1), torch.tensor([[1], [0]]))
+
+
+def test_silu_replay_rounds_before_multiply(monkeypatch):
+    from unittest.mock import patch
+    from mirai.core.moe.runtime import triton_gated_moe as rt
+
+    gate = torch.linspace(-4, 4, 64, dtype=torch.bfloat16).requires_grad_()
+    up = gate.detach().flip(0).requires_grad_()
+    dy = torch.full_like(up, 1.375)
+    expected = torch.nn.functional.silu(gate) * up
+    ref = torch.autograd.grad(expected, (gate, up), dy)
+    with patch.object(rt.F, "silu", wraps=rt.F.silu) as spy:
+        y = rt._TritonGatedActivation.apply(gate, up, "silu", gate.dtype)
+    assert spy.call_count == 1 and len(y.grad_fn.saved_tensors) == 2
+    torch.testing.assert_close(y, expected)
+    if not rt._has_pdl_api():
+        pytest.skip("Triton derivative unavailable")
+    from types import SimpleNamespace
+
+    class Pointer:
+        dtype = SimpleNamespace(element_ty=gate.dtype)
+
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def __add__(self, offsets):
+            return self.tensor
+
+    kernel = rt._gated_activation_derivative.fn
+    tl = SimpleNamespace(program_id=lambda axis: 0, arange=torch.arange, float32=torch.float32,
+                         exp=torch.exp, load=lambda x, **kw: x, store=lambda x, v, **kw: x.copy_(v))
+    monkeypatch.setattr(rt, "_tl", tl)
+
+    class Launch:
+        def __getitem__(self, grid):
+            def run(*args, ACTIVATION, **kwargs):
+                kernel(*(Pointer(v) for v in args[:-1]), args[-1], ACTIVATION, args[-1])
+            return run
+
+    monkeypatch.setattr(rt, "_gated_activation_derivative", Launch())
+    for actual, target in zip(torch.autograd.grad(y, (gate, up), dy), ref, strict=True):
+        torch.testing.assert_close(actual, target, atol=0, rtol=0)

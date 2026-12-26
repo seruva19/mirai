@@ -16,6 +16,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .flashinfer_moe import _pack_cache, _tensor_versions
+
 
 _MAX_PREPARATION_BYTES = 4 * 1024**3
 
@@ -34,6 +36,7 @@ class GroupedProjection:
     scales: torch.Tensor
     shape: tuple[int, int, int]
     format: str
+    buffers: tuple[torch.Tensor, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,7 @@ def _source_projection(experts: Any, role: str, device: torch.device) -> Grouped
                 or tuple(global_scales.shape) != (e,) or global_scales.device != device
                 or not bool((global_scales == 1).all().item())):
             raise ValueError("FlashInfer grouped MXFP8 payload has an invalid shape or global scale.")
+        buffers = (codes, scales, global_scales)
         codes, scales = codes.view(e, n, k), scales.view(e, n, k // 32)
     elif fmt == "fp8":
         meta = experts._blockwise_fp8_meta.get(key)
@@ -132,6 +136,7 @@ def _source_projection(experts: Any, role: str, device: torch.device) -> Grouped
         except AttributeError as exc:
             raise RuntimeError("FlashInfer grouped requires resident expert buffers.") from exc
         e, n, k = shape
+        buffers = (codes, scales)
         if tuple(codes.shape) != (e, n, k) or tuple(scales.shape) != (e, (n + 127) // 128, (k + 127) // 128):
             raise ValueError("FlashInfer grouped FP8 payload shape disagrees with its metadata.")
     else:
@@ -140,7 +145,7 @@ def _source_projection(experts: Any, role: str, device: torch.device) -> Grouped
             or scales.dtype != (torch.uint8 if fmt == "mxfp8_e4m3" else torch.float32)
             or not codes.is_contiguous() or not scales.is_contiguous()):
         raise ValueError("FlashInfer grouped requires contiguous resident codes and scales.")
-    return GroupedProjection(codes, scales, tuple(shape), fmt)
+    return GroupedProjection(codes, scales, tuple(shape), fmt, buffers)
 
 
 def _validate_projection_shapes(gate: GroupedProjection, up: GroupedProjection,
@@ -169,6 +174,16 @@ def prepare_grouped_weights(gate: GroupedProjection, up: GroupedProjection,
         first_scale = _mxfp8_weight_scales(first_scale)
         down_scale = _mxfp8_weight_scales(down.scales)
     return GroupedWeights(first, first_scale, down_codes, down_scale, gate.format)
+
+
+def _cached_grouped_weights(experts, projections, stream: int) -> GroupedWeights:
+    tensors = tuple(t for p in projections for t in (p.buffers or (p.codes, p.scales)))
+    versions = _tensor_versions(tensors)
+    version = None if versions is None else (tuple((p.format, p.shape) for p in projections), versions)
+    entries = _pack_cache(experts, version, stream, tensors)
+    if "grouped" not in entries:
+        entries["grouped"] = prepare_grouped_weights(*projections)
+    return entries["grouped"]
 
 
 def preparation_bytes(shape: tuple[int, int, int], token_count: int,
@@ -269,7 +284,7 @@ def execute_grouped_experts(experts: Any, tokens: torch.Tensor, scores: torch.Te
     routes = route_grouped(tokens, scores, indices, experts.num_experts)
     if routes.tokens.shape[0] == 0:
         return torch.zeros_like(tokens)
-    weights = prepare_grouped_weights(*projections)
+    weights = _cached_grouped_weights(experts, projections, int(torch.cuda.current_stream(tokens.device).cuda_stream))
     granularity = (1, 128, 128) if weights.format == "fp8" else (1, 1, 32)
     a, a_scale = quantize_grouped_activations(routes.tokens, routes, weights.format)
     hidden = kernel(a, weights.first, a_scale, weights.first_scale, routes.indptr,

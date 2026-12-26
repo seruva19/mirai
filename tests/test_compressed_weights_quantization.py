@@ -582,6 +582,34 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
                 output.square().mean().backward()
                 self.assertTrue(torch.isfinite(inputs.grad).all())
 
+    def test_packed_fp8_direct_materializes_only_for_taylor(self):
+        from mirai.core.moe.calibration.flexmoe import FlexMoETaylorGradientObserver
+
+        torch.manual_seed(124)
+        source = nn.Module()
+        source.num_experts = 2
+        source.w1 = torch.randn(2, 16, 32)
+        source.w2 = torch.randn(2, 32, 16)
+        source.w3 = torch.randn(2, 16, 32)
+        module = CompressedGroupedExperts(
+            source, group_sizes=16, quant_format="fp8", expert_weight_access="active_dequant"
+        )
+        x = torch.randn(3, 32, requires_grad=True)
+        expected = module.run_for_loop(x, torch.tensor([2, 1]))
+        args = x, torch.ones(3, 1), torch.tensor([[0], [0], [1]])
+        with patch.object(module, "_dequantize_expert", wraps=module._dequantize_expert) as dense:
+            torch.testing.assert_close(module.run_direct_routed(*args), expected)
+            dense.assert_not_called()
+            observer = FlexMoETaylorGradientObserver(num_experts=2, intermediate_size=16)
+            module.set_flexmoe_taylor_observer(observer)
+            observer.begin_batch(device=x.device)
+            result = module.run_direct_routed(*args)
+            torch.testing.assert_close(result, expected)
+            dense.assert_not_called()
+            result.sum().backward()
+            observer.finish_batch()
+            self.assertEqual(dense.call_count, 6)
+
     def test_per_expert_linear_does_not_save_dequantized_weight(self) -> None:
         class _Experts(nn.Module):
             def __init__(self) -> None:

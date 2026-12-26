@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from mirai.core.models.adapters.lora_allocation import lora_scale
 
 from .active_expert_lora import ActiveExpertLoRA
-from .flashinfer_moe import _nvfp4_projection_view, _source_nvfp4_projection
+from .flashinfer_moe import _nvfp4_projection_view, _pack_cache, _source_nvfp4_projection, _source_version
 
 
 _MAX_PROJECTION_PACK_BYTES = 1024**3
@@ -42,6 +42,7 @@ class FlashinferNVFP4LoRASource:
     scales: torch.Tensor
     dequant_scales: torch.Tensor
     shape: tuple[int, int, int]
+    swizzled: dict[int, torch.Tensor] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,10 @@ def prepare_nvfp4_lora_projection(
     if expert < 0 or expert >= source.shape[0]:
         raise ValueError("FlashInfer NVFP4 LoRA expert index is out of range.")
     packed = source.codes[expert]
-    swizzled = api.interleave(source.scales[expert].contiguous())
+    cache = source.swizzled
+    swizzled = cache.get(expert) if cache is not None else None
+    if swizzled is None:
+        swizzled = api.interleave(source.scales[expert].contiguous())
     _, rows, columns = source.shape
     scale_bytes = ((rows + 127) // 128) * 128 * (columns // 16)
     if (swizzled.device != device or swizzled.dtype != torch.uint8
@@ -116,6 +120,11 @@ def prepare_nvfp4_lora_projection(
         raise RuntimeError("FlashInfer returned invalid NVFP4 weight scales.")
     _require_alignment(packed, "weight codes")
     _require_alignment(swizzled, "weight scales")
+    if cache is not None and expert not in cache:
+        # All entries in this projection have the same padded byte count.
+        if len(cache) * scale_bytes + scale_bytes > _MAX_PROJECTION_PACK_BYTES:
+            cache.pop(next(iter(cache)))
+        cache[expert] = swizzled
     return FlashinferNVFP4LoRAProjection(packed, swizzled, source.dequant_scales[expert:expert + 1])
 
 
@@ -132,8 +141,14 @@ def _project(
     ).reshape(1)
     quant_scale = dequant_scale.reciprocal()
     alpha = projection.dequant_scale / quant_scale
-    if not bool((torch.isfinite(alpha) & (alpha >= torch.finfo(torch.float32).tiny)).all().item()):
-        raise ValueError("FlashInfer NVFP4 LoRA requires a positive normal FP32 base scale.")
+    valid = torch.isfinite(maximum) & (
+        torch.isfinite(alpha) & (alpha >= torch.finfo(torch.float32).tiny)
+    ).all()
+    message = "FlashInfer NVFP4 LoRA requires a positive normal FP32 base scale."
+    if alpha.is_cuda and torch.cuda.is_current_stream_capturing():
+        torch._assert_async(valid, message)
+    elif not bool(valid):
+        raise ValueError(message)
     a, a_sf = api.quantize(
         x.contiguous(), quant_scale, sf_vec_size=16, sf_use_ue8m0=False,
         is_sf_swizzled_layout=True, is_sf_8x4_layout=False,
@@ -173,24 +188,49 @@ def _execute_nvfp4_lora_routes(
         token_ids = torch.div(routes, top_k, rounding_mode="floor")
         slots = torch.remainder(routes, top_k)
         selected = indices[token_ids, slots]
-        for expert in range(experts.num_experts):
-            rows = torch.nonzero(selected == expert, as_tuple=False).reshape(-1)
-            if rows.numel() == 0:
+        order = torch.argsort(selected, stable=True)
+        sorted_ids = selected.index_select(0, order)
+        # The first endpoint skips the masked (-1) prefix.
+        ends = torch.searchsorted(sorted_ids, torch.arange(
+            -1, experts.num_experts, device=selected.device, dtype=selected.dtype,
+        ), right=True).tolist()
+        for expert, (begin, end) in enumerate(zip(ends, ends[1:])):
+            if begin == end:
                 continue
+            rows = order[begin:end]
             ids = token_ids.index_select(0, rows)
             route_slots = slots.index_select(0, rows)
             x = tokens.index_select(0, ids).contiguous()
-            if not bool(torch.isfinite(x).all().item()):
-                raise ValueError("FlashInfer NVFP4 LoRA requires finite activation inputs.")
             gate_value = _project(x, gate_source, expert, adapters[0], api)
             up_value = _project(x, up_source, expert, adapters[1], api)
             hidden_value = experts._combine_expert_inputs(gate_value, up_value).contiguous()
-            if not bool(torch.isfinite(hidden_value).all().item()):
-                raise ValueError("FlashInfer NVFP4 LoRA requires finite intermediate activations.")
             result = _project(hidden_value, down_source, expert, adapters[2], api)
             weights = scores[ids, route_slots].float().unsqueeze(1)
             output.index_add_(0, ids, result.float() * weights)
     return output.to(dtype=tokens.dtype)
+
+
+def _lora_sources(experts, projections, device, stream):
+    tensors = tuple(t for p in projections for t in (p.codes, p.scales, p.global_scales))
+    entries = _pack_cache(experts, _source_version(projections), stream, tensors)
+    sources = []
+    for index, projection in enumerate(projections):
+        codes, scales = _nvfp4_projection_view(
+            projection, device, mode="nvfp4", validate_scale_values=False,
+            validate_global_scales=index not in entries,
+        )
+        if index not in entries:
+            flat_scales = scales.reshape(-1)
+            invalid = torch.zeros((), dtype=torch.bool, device=device)
+            for offset in range(0, flat_scales.numel(), _MAX_SCALE_CHECK_BYTES):
+                invalid.logical_or_((flat_scales[offset:offset + _MAX_SCALE_CHECK_BYTES] >= 0x7f).any())
+            if bool(invalid.item()):
+                raise ValueError("FlashInfer NVFP4 LoRA requires finite nonnegative UE4M3 block scales.")
+            entries[index] = {}
+        sources.append(FlashinferNVFP4LoRASource(
+            codes, scales, projection.global_scales, projection.shape, entries[index],
+        ))
+    return tuple(sources)
 
 
 def execute_nvfp4_lora_experts(
@@ -236,26 +276,18 @@ def execute_nvfp4_lora_experts(
             or down.shape != (count, hidden, intermediate) or hidden != tokens.shape[1]
             or hidden % 256 or intermediate % 256):
         raise ValueError("FlashInfer NVFP4 LoRA requires matching expert shapes with both widths divisible by 256.")
-    sources = []
     for projection, key in zip(projections, roles, strict=True):
-        codes, scales = _nvfp4_projection_view(
-            projection, tokens.device, mode="nvfp4", validate_scale_values=False
-        )
-        flat_scales = scales.reshape(-1)
-        for offset in range(0, flat_scales.numel(), _MAX_SCALE_CHECK_BYTES):
-            if bool((flat_scales[offset:offset + _MAX_SCALE_CHECK_BYTES] >= 0x7f).any().item()):
-                raise ValueError("FlashInfer NVFP4 LoRA requires finite nonnegative UE4M3 block scales.")
         _, rows, columns = projection.shape
         rank = experts.expert_lora[key].rank if key in experts.expert_lora else 0
         pack_bytes = ((rows + 127) // 128) * 128 * (columns // 16) + 8 * rank * (rows + columns)
         if pack_bytes > _MAX_PROJECTION_PACK_BYTES:
             raise RuntimeError("FlashInfer NVFP4 LoRA projection preparation exceeds 1 GiB.")
-        sources.append(FlashinferNVFP4LoRASource(codes, scales, projection.global_scales, projection.shape))
+    sources = _lora_sources(experts, projections, tokens.device, int(torch.cuda.current_stream(tokens.device).cuda_stream))
     row_bytes = 16 * (hidden + intermediate) + 2048
     if row_bytes > _MAX_ROUTE_BYTES:
         raise RuntimeError("FlashInfer NVFP4 LoRA route workspace exceeds 64 MiB per row.")
     chunk_size = min(2048, _MAX_ROUTE_BYTES // row_bytes)
     api = _nvfp4_lora_api(tokens.device)
     return _execute_nvfp4_lora_routes(
-        experts, tokens, scores, indices, tuple(sources), adapters, api, chunk_size=chunk_size
+        experts, tokens, scores, indices, sources, adapters, api, chunk_size=chunk_size
     )

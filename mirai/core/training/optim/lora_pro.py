@@ -159,6 +159,7 @@ class LoRAProAdamW(torch.optim.Optimizer):
         weight_decay: float = 0.0,
         damping: float = 1e-8,
         stochastic_rounding: bool = False,
+        state_budget_bytes: int | None = None,
     ) -> None:
         if float(lr) < 0.0:
             raise ValueError("LoRA-Pro lr must be >= 0.")
@@ -186,6 +187,21 @@ class LoRAProAdamW(torch.optim.Optimizer):
         self.damping = float(damping)
         self.stochastic_rounding = bool(stochastic_rounding)
         self._validate_pairs()
+        if any(pair.lora_a.ndim == 3 for pair in self.pairs):
+            from mirai.core.training.runtime.contract import validate_lora_pro_state_budget
+
+            for device in {pair.lora_a.device for pair in self.pairs}:
+                budget = state_budget_bytes
+                if device.type == "cuda":
+                    free, _ = torch.cuda.mem_get_info(device)
+                    reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                    available = free + reusable
+                    budget = available if budget is None else min(available, budget)
+                if budget is not None:
+                    required = estimate_lora_pro_state_bytes(
+                        pair for pair in self.pairs if pair.lora_a.device == device
+                    )
+                    validate_lora_pro_state_budget(required, budget)
 
     def _validate_pairs(self) -> None:
         grouped = {

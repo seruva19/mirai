@@ -204,7 +204,7 @@ class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
         algorithm_id = state.get("algorithm_id")
         if (
             not torch.is_tensor(algorithm_id)
-            or int(algorithm_id.item()) != self._algorithm_id
+            or int(algorithm_id) != self._algorithm_id
         ):
             raise ValueError(
                 "Selected-expert Muon checkpoint algorithm mismatch."
@@ -321,7 +321,7 @@ class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
         )
 
     @torch.no_grad()
-    def step_parameter(self, parameter, group, indices=None):
+    def step_parameter(self, parameter, group, indices=None, *, update_mask=None):
         """Apply this optimizer's selected-row update to one whole tensor."""
         if indices is None:
             indices = {}
@@ -330,11 +330,16 @@ class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
         if gradient is None:
             return
         gradient = gradient.float()
+        if update_mask is not None:
+            gradient = torch.where(update_mask, gradient, 0.0)
         state = self.state[parameter]
         if not state:
             self._initialize_state(parameter, gradient, state)
         self._validate_state(parameter, state)
         state["step"].add_(1)
+        if update_mask is not None:
+            previous = state
+            state = {**state, **{key: state[key].clone() for key in self._state_tensor_keys}}
         momentum = state["momentum_buffer"]
         momentum.mul_(float(group["momentum"])).add_(gradient)
         update_input = (
@@ -346,6 +351,9 @@ class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
             else momentum
         )
         direction = self._direction(update_input, state, group)
+        if update_mask is not None:
+            for key in self._state_tensor_keys:
+                torch.where(update_mask, state[key], previous[key], out=previous[key])
         current = parameter.index_select(0, index).float()
         if float(group["weight_decay"]):
             current.mul_(
@@ -361,6 +369,8 @@ class _SelectedExpertMuonBase(CompactExpertRegionMixin, torch.optim.Optimizer):
             current = stochastic_round_bfloat16(current)
         else:
             current = current.to(dtype=parameter.dtype)
+        if update_mask is not None:
+            current = torch.where(update_mask, current, parameter.index_select(0, index))
         parameter.index_copy_(0, index, current)
 
     @torch.no_grad()

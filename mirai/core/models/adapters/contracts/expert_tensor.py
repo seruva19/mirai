@@ -328,11 +328,16 @@ class ExpertTensorLoRAExecutorTests(unittest.TestCase):
         experts = _Experts()
         for key in ("w1", "w2", "w3"):
             _attach(experts, key)
-        tokens = torch.empty(0, 5, dtype=torch.float64)
+        tokens = torch.empty(0, 5, dtype=torch.float64, requires_grad=True)
         output = ExpertTensorLoRAExecutor().run_for_loop(
             experts, tokens, torch.zeros(3, dtype=torch.int64)
         )
         self.assertEqual(tuple(output.shape), (0, 5))
+        output.sum().backward()
+        self.assertIsNotNone(tokens.grad)
+        for key in ("w1", "w2", "w3"):
+            for factor in getattr(experts.parametrizations, key)[0].parameters():
+                self.assertTrue(torch.equal(factor.grad, torch.zeros_like(factor)))
 
     def test_loop_route_gate_masks_only_adapter_math(self) -> None:
         torch.manual_seed(29)
@@ -587,3 +592,49 @@ def test_single_expert_cast_owns_only_one_matrix():
     targets = (x, adapter.lora_a, adapter.lora_b)
     gradients = [torch.autograd.grad(result.square().sum(), targets) for result in (actual, expected)]
     torch.testing.assert_close(*gradients, rtol=0, atol=0)
+
+
+def test_grouped_dora_single_product():
+    from mirai.core.models.adapters.dora import dora_effective_weight
+
+    torch.manual_seed(31)
+    base = nn.Parameter(torch.randn(3, 5, 7, dtype=torch.bfloat16))
+    module = LoRAExpertTensorParametrization(
+        adapter_name="w", shape=tuple(base.shape), layout=("expert", "out", "in"),
+        rank=2, alpha=4, use_dora=True, base_weight=base,
+    )
+    module.initialize_dora_magnitude(base)
+    with torch.no_grad():
+        module.lora_b.normal_()
+    expected = dora_effective_weight(
+        base_weight=base, lora_a=module.lora_a.to(base), lora_b=module.lora_b.to(base),
+        magnitude=module.dora_magnitude, direction_scale=2, adapter_scale=1,
+    )
+    with patch.object(torch, "matmul", wraps=torch.matmul) as product:
+        actual = module(base)
+    assert product.call_count == 1
+    inputs = (base, module.lora_a, module.lora_b, module.dora_magnitude)
+    grad = torch.randn_like(base)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad),
+                               torch.autograd.grad(expected, inputs, grad), rtol=0, atol=0)
+
+
+def test_loop_factor_casts_are_linear():
+    torch.manual_seed(42)
+    owner = _Experts()
+    adapters = [_attach(owner, key) for key in ("w1", "w2", "w3")]
+    executor = ExpertTensorLoRAExecutor()
+    x = torch.randn(6, 5, requires_grad=True)
+    pieces = []
+    for i, t in enumerate(x.split([1, 2, 3])):
+        h = torch.nn.functional.silu(executor.linear(owner, "w1", t, i))
+        pieces.append(executor.linear(owner, "w2", h * executor.linear(owner, "w3", t, i), i))
+    expected = torch.cat(pieces)
+    with patch.object(adapters[0], "activation_factors", wraps=adapters[0].activation_factors) as casts:
+        actual = executor.run_for_loop(owner, x, torch.tensor([1, 2, 3]))
+    assert casts.call_count <= 1
+    inputs = (x, *owner.parameters())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs),
+                               torch.autograd.grad(expected.sum(), inputs), rtol=0, atol=0)

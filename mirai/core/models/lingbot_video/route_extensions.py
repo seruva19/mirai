@@ -214,7 +214,8 @@ def bind_lingbot_route_extensions(
         ),
     )
     router.set_route_score_extension(
-        _compose_score_policies(dynamic_topk, expert_dropout)
+        _compose_score_policies(dynamic_topk, expert_dropout),
+        compact=dynamic_topk.compact if dynamic_topk is not None else None,
     )
 
 

@@ -1114,62 +1114,6 @@ def routed_projection(
     )
 
 
-class _RoutedWeightedProjection(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx: Any, activation, weight, boundaries, grouped_to_assignment,
-        assignment_to_token, coefficients, token_rows, max_group_rows,
-    ):
-        grouped = triton_routed_grouped_mm(
-            activation,
-            weight,
-            boundaries,
-            max_group_rows=(None if int(max_group_rows) <= 0 else int(max_group_rows)),
-        )
-        output = _weighted_reduce(
-            grouped, grouped_to_assignment, assignment_to_token, coefficients,
-            int(token_rows),
-        )
-        ctx.save_for_backward(
-            activation, weight, boundaries, grouped_to_assignment,
-            assignment_to_token, coefficients, grouped,
-        )
-        ctx.max_group_rows = int(max_group_rows)
-        return output
-
-    @staticmethod
-    def backward(ctx: Any, grad_output):
-        (activation, weight, boundaries, grouped_to_assignment,
-         assignment_to_token, coefficients, grouped) = ctx.saved_tensors
-        assignment = grouped_to_assignment.to(torch.int64)
-        token_for_grouped = assignment_to_token.index_select(0, assignment).to(torch.int64)
-        coefficient_for_grouped = coefficients.reshape(-1).index_select(0, assignment)
-        grouped_grad = grad_output.index_select(0, token_for_grouped)
-        grouped_grad = grouped_grad * coefficient_for_grouped[:, None].to(grouped_grad.dtype)
-        grad_input = triton_routed_grouped_mm(
-            grouped_grad.contiguous(), weight.transpose(-2, -1), boundaries,
-            role="dx",
-            max_group_rows=(
-                None if ctx.max_group_rows <= 0 else ctx.max_group_rows
-            ),
-        ) if ctx.needs_input_grad[0] else None
-        grad_weight = None
-        if ctx.needs_input_grad[1]:
-            grad_weight = triton_grouped_dw(
-                activation, grouped_grad.contiguous(), boundaries,
-                groups=int(weight.shape[0]),
-            )
-        grad_coefficients = None
-        if ctx.needs_input_grad[5]:
-            contribution = (grouped.float() * grad_output.index_select(0, token_for_grouped).float()).sum(1)
-            grad_coefficients = torch.zeros_like(coefficients).reshape(-1)
-            grad_coefficients.index_copy_(0, assignment, contribution.to(coefficients.dtype))
-            grad_coefficients = grad_coefficients.view_as(coefficients)
-        return (
-            grad_input, grad_weight, None, None, None, grad_coefficients, None, None
-        )
-
-
 def routed_weighted_projection(
     activation: torch.Tensor,
     weight: torch.Tensor,
@@ -1216,8 +1160,10 @@ def routed_weighted_projection(
             torch.all((assignment_to_token >= 0) & (assignment_to_token < token_rows)),
             "assignment_to_token contains an out-of-range token index",
         )
-    return _RoutedWeightedProjection.apply(
+    from .routed_gemm_ops import routed_weighted_projection_op
+
+    return routed_weighted_projection_op(
         activation, weight, boundaries, grouped_to_assignment,
         assignment_to_token, coefficients, int(token_rows),
-        0 if max_group_rows is None else int(max_group_rows),
+        max(0, int(max_group_rows or 0)),
     )

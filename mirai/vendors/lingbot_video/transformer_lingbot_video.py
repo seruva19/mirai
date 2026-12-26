@@ -765,6 +765,7 @@ class LingBotVideoRouter(nn.Module):
         self._route_selection_layer_name = ""
         self._router_logit_extension = None
         self._route_score_extension = None
+        self._compact_routes = None
         self._router_distillation_extension = None
         self._expert_deletion_plan = None
         self.training_router_distillation = None
@@ -948,10 +949,11 @@ class LingBotVideoRouter(nn.Module):
         self._route_selection_layer_name = str(layer_name)
         self._route_selection_extension = selector
 
-    def set_route_score_extension(self, regularizer) -> None:
+    def set_route_score_extension(self, regularizer, *, compact=None) -> None:
         if regularizer is not None and not callable(regularizer):
             raise TypeError("route score extension must be callable or None")
         self._route_score_extension = regularizer
+        self._compact_routes = compact
 
     def set_lightweight_expert_extension(self, extension) -> None:
         """Install an optional logical expert pool without changing base weights."""
@@ -1918,7 +1920,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         # capability probe: supported SM80/SM89 Mirai hosts must retain the
         # reference expert loop instead of failing inside the CUDA op.
         if not _torch_grouped_mm_supported(tokens.device):
-            return self._run_experts_for_loop(tokens, counts)
+            return self._run_experts_for_loop(
+                tokens, counts, route_token_indices=route_token_indices
+            )
         input_shape, padded_tokens, permuted_indices, aligned_counts = self._pad_grouped_tokens(
             tokens, counts, training=self.training
         )
@@ -2043,7 +2047,10 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             h = h @ self.experts.w2[expert_idx].transpose(-2, -1)
             outputs.append(h)
         if not outputs:
-            return tokens.new_zeros(tokens.shape)
+            if self.router._compact_routes is None:
+                return tokens.new_zeros(tokens.shape)
+            # Empty slices keep the zero gradients of a fully masked dense batch.
+            return tokens + sum(w[:0].sum() for w in (self.experts.w1, self.experts.w2, self.experts.w3))
         return torch.cat(outputs, dim=0)
 
     def _get_sglang_w13(self) -> torch.Tensor:
@@ -2147,6 +2154,13 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             w2_scale=w2_scale,
         ).type_as(tokens)
 
+    @staticmethod
+    def _route_token_indices(sorted_positions, top_k, token_offset, source_rows):
+        rows = torch.div(sorted_positions, top_k, rounding_mode="floor")
+        if source_rows is not None:
+            rows = source_rows.index_select(0, rows)
+        return rows + int(token_offset)
+
     def _run_selected_experts(
         self,
         tokens: torch.Tensor,
@@ -2155,9 +2169,42 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         *,
         drop_slots: Optional[bool] = None,
         token_offset: int = 0,
+        source_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         extension_getter = getattr(self.experts, "linear_extension", None)
         extension = extension_getter() if callable(extension_getter) else None
+        folding = getattr(self, "_mirai_scalar_folding", None)
+        compact = self.router._compact_routes if self.training and drop_slots else None
+        # These consumers require the original token grid or route weights.
+        if compact is not None and (
+            self._expert_output_observer_active() or folding is not None or extension is not None
+        ):
+            compact = None
+        if compact is not None and (
+            self._mirai_moe_kernel_backend is not None
+            or _moe_reorder_backend(self) not in {"sort", "argsort", "default"}
+            or _moe_expert_backend(self).startswith(("sglang", "triton"))
+        ):
+            # Rectangular kernels receive one column of active assignments.
+            # Native stable sorting already retains original slot positions.
+            rows, slots = compact(top_scores)
+            if not rows.numel():
+                zero = top_scores.reshape(-1)[:0].sum().to(tokens.dtype)
+                for parameter in self.experts.parameters():
+                    if parameter.requires_grad:
+                        zero = zero + parameter.unsqueeze(0)[:0].sum().to(tokens.dtype)
+                return tokens * 0 + zero
+            # Weight in FP32 after dispatch so low-precision kernels do not
+            # round each weighted contribution before the token reduction.
+            scores = top_scores[rows, slots, None]
+            routed = self._run_selected_experts(
+                tokens.index_select(0, rows), torch.ones_like(scores),
+                top_indices[rows, slots, None], drop_slots=False, token_offset=token_offset,
+                source_rows=rows,
+            )
+            return tokens.new_zeros(tokens.shape, dtype=torch.float32).index_add_(
+                0, rows, routed.float() * scores.float()
+            ).to(tokens.dtype)
         if (extension is not None and bool(getattr(extension, "requires_stable_route_sort", False))
                 and _moe_reorder_backend(self) not in {"sort", "argsort", "default"}):
             raise RuntimeError("Native expert linear execution requires stable route sorting.")
@@ -2177,7 +2224,6 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                     or self.router._expert_choice_extension is not None
                     or self.router._lightweight_expert_extension is not None):
                 raise RuntimeError("Native expert linear execution requires loop dispatch without competing expert execution or observers.")
-        folding = getattr(self, "_mirai_scalar_folding", None)
         if folding is not None:
             run, name = folding
             top_scores, top_indices = run.remap(name, tokens, top_scores, top_indices)
@@ -2323,10 +2369,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 sorted_positions,
                 num_tokens=int(num_tokens),
                 top_k=int(top_k),
-                route_token_indices=torch.div(
-                    sorted_positions, top_k, rounding_mode="floor"
-                )
-                + int(token_offset),
+                route_token_indices=self._route_token_indices(
+                    sorted_positions, top_k, token_offset, source_rows
+                ),
             )
             if self._expert_output_observer_active():
                 self._mirai_expert_output_observer.capture_sorted(
@@ -2364,10 +2409,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 sorted_positions,
                 num_tokens=int(num_tokens),
                 top_k=int(top_k),
-                route_token_indices=torch.div(
-                    sorted_positions, top_k, rounding_mode="floor"
-                )
-                + int(token_offset),
+                route_token_indices=self._route_token_indices(
+                    sorted_positions, top_k, token_offset, source_rows
+                ),
             )
             if self._expert_output_observer_active():
                 self._mirai_expert_output_observer.capture_sorted(
@@ -2713,7 +2757,9 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 active = self.router.last_route_active_mask
                 self.router.last_route_active_mask = valid if active is None else active & valid
 
-        drop_slots = bool(self.router._expert_choice_extension is not None)
+        drop_slots = self.router._expert_choice_extension is not None or (
+            self.training and self.router._compact_routes is not None
+        )
         expert_tokens = (
             tokens if self._mirai_expert_input_scale is None
             else self._mirai_expert_input_scale(tokens)

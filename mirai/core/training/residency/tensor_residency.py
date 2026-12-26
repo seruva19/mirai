@@ -24,13 +24,15 @@ class _TensorSlot:
     name: str
     kind: str
     cpu_tensor: Any
+    alias: bool
 
     def assign(self, tensor: Any) -> None:
         if self.kind == "parameter":
             parameter = self.owner._parameters[self.name]
             parameter.data = tensor
         else:
-            self.owner._buffers[self.name] = tensor
+            # named_buffers() deduplicates Tensor objects, even for distinct logical slots.
+            self.owner._buffers[self.name] = tensor.detach() if self.alias else tensor
 
 
 _COALESCED_ALIGNMENT = 16
@@ -574,19 +576,43 @@ class ImmutableModuleResidency:
         self._disk_path = Path(disk_path) if disk_path is not None and not direct_mmap else None
         self._staging_pool = staging_pool
         self._pinning_enabled = not direct_mmap and self._disk_path is None and staging_pool is None
+        self._source_slots: list[int] = []
+        self._source_indices: list[int] = []
+        by_view = {}
+
+        def view_key(tensor):
+            return (
+                tensor.device, tensor.data_ptr(), tensor.storage_offset(), tensor.shape,
+                tensor.stride(), tensor.dtype, tensor.is_conj(), tensor.is_neg(),
+            )
+
+        def bind(owner, name, kind, tensor):
+            # Identify the original view before pinning or making it contiguous.
+            key = view_key(tensor)
+            alias = key in by_view
+            if not alias:
+                by_view[key] = len(self._source_slots)
+                self._source_slots.append(len(self._slots))
+                cpu_tensor = self._stage(tensor.detach().to(device="cpu").contiguous())
+            else:
+                cpu_tensor = self._slots[self._source_slots[by_view[key]]].cpu_tensor
+            self._source_indices.append(by_view[key])
+            slot = _TensorSlot(owner, str(name), kind, cpu_tensor, alias)
+            self._slots.append(slot)
+            slot.assign(cpu_tensor)
+            if kind == "parameter":
+                # Another owner may register the same Parameter after its data was rebound.
+                by_view[view_key(tensor)] = by_view[key]
+
         for owner in module.modules():
             for name, parameter in owner._parameters.items():
                 if parameter is None or bool(parameter.requires_grad):
                     continue
-                cpu_tensor = self._stage(parameter.detach().to(device="cpu").contiguous())
-                parameter.data = cpu_tensor
-                self._slots.append(_TensorSlot(owner, str(name), "parameter", cpu_tensor))
+                bind(owner, name, "parameter", parameter)
             for name, buffer in owner._buffers.items():
                 if buffer is None or not torch.is_tensor(buffer):
                     continue
-                cpu_tensor = self._stage(buffer.detach().to(device="cpu").contiguous())
-                owner._buffers[name] = cpu_tensor
-                self._slots.append(_TensorSlot(owner, str(name), "buffer", cpu_tensor))
+                bind(owner, name, "buffer", buffer)
         if self._disk_path is not None:
             self._bind_disk_backing()
 
@@ -624,8 +650,9 @@ class ImmutableModuleResidency:
             finally:
                 temporary.unlink(missing_ok=True)
             mapped = load_file(str(path), device="cpu")
-        for index, slot in enumerate(self._slots):
-            tensor = mapped[f"tensor_{index:06d}"]
+        # Disk keys enumerate logical slots, including aliases, in module order.
+        for slot, source in zip(self._slots, self._source_indices, strict=True):
+            tensor = mapped[f"tensor_{self._source_slots[source]:06d}"]
             slot.cpu_tensor = tensor
             slot.assign(tensor)
 
@@ -673,10 +700,7 @@ class ImmutableModuleResidency:
 
     @property
     def bytes(self) -> int:
-        return sum(
-            int(slot.cpu_tensor.numel()) * int(slot.cpu_tensor.element_size())
-            for slot in self._slots
-        )
+        return sum(self._slots[i].cpu_tensor.nbytes for i in self._source_slots)
 
     @property
     def host_bytes(self) -> int:
@@ -713,19 +737,7 @@ class ImmutableModuleResidency:
         return "cpu" if self._device is None else str(self._device)
 
     def _transfer_sources(self) -> tuple[list[Any], list[int]]:
-        if not self._direct_mmap:
-            return [slot.cpu_tensor for slot in self._slots], list(range(len(self._slots)))
-        sources = []
-        indices = []
-        by_view = {}
-        for slot in self._slots:
-            tensor = slot.cpu_tensor
-            key = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
-            if key not in by_view:
-                by_view[key] = len(sources)
-                sources.append(tensor)
-            indices.append(by_view[key])
-        return sources, indices
+        return [self._slots[i].cpu_tensor for i in self._source_slots], self._source_indices
 
     def load(self, device: Any, *, stream: Any | None = None) -> Any | None:
         target = torch.device(device)

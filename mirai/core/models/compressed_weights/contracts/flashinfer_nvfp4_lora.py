@@ -170,6 +170,36 @@ def test_binding_rejects_bad_capability_factors_masks_and_packed_alignment():
         prepare_nvfp4_lora_projection(source, 0, device=torch.device("cpu"), api=api)
 
 
+@pytest.mark.parametrize("value", [1.0, float("nan"), float("inf")])
+def test_cuda_eager_invalid_projection(value):
+    api = mock.Mock(interleave=lambda scales: scales.flatten())
+    x = torch.full((1, 256), value, dtype=torch.bfloat16)
+    api.quantize.return_value = (x, x)
+    api.mm.return_value = x
+    scale = torch.finfo(torch.float32).tiny if value == 1 else 0.25
+    with mock.patch.object(torch.Tensor, "is_cuda", True), mock.patch(
+        "torch.cuda.is_current_stream_capturing", return_value=False
+    ), mock.patch("torch._assert_async") as check:
+        with pytest.raises(ValueError, match="positive normal FP32"):
+            _project(x, _source((scale, 0.5)), 0, None, api)
+    check.assert_not_called()
+    api.quantize.assert_not_called()
+    api.mm.assert_not_called()
+
+
+def test_cuda_capture_projection_assertion():
+    api = mock.Mock(interleave=lambda scales: scales.flatten())
+    x = torch.ones(1, 256, dtype=torch.bfloat16)
+    api.quantize.return_value = (x, x)
+    api.mm.return_value = x
+    with mock.patch.object(torch.Tensor, "is_cuda", True), mock.patch(
+        "torch.cuda.is_current_stream_capturing", return_value=True
+    ), mock.patch("torch._assert_async") as check:
+        _project(x, _source(), 0, None, api)
+    check.assert_called_once()
+    assert bool(check.call_args.args[0])
+
+
 def test_zero_activation_and_subnormal_base_scale_fail_closed():
     quantize, mm = mock.Mock(), mock.Mock()
     quantize.return_value = (torch.zeros(1, 128, dtype=torch.uint8),
@@ -289,3 +319,43 @@ def test_real_sm100_nvfp4_lora_two_stage_reference():
     assert torch.count_nonzero(actual[-1]) == 0
     relative_error = (actual.float() - expected).norm() / expected.norm().clamp(min=1e-8)
     assert relative_error < 0.08
+
+
+def test_route_grouping_and_scale_cache(monkeypatch):
+    from mirai.core.models.compressed_weights.execution.flashinfer_moe import NVFP4Projection
+    from mirai.core.models.compressed_weights.execution.flashinfer_nvfp4_lora import _lora_sources
+
+    projections = tuple(NVFP4Projection(s.codes.view(2, -1, 8), s.scales.view(2, -1),
+                                         s.dequant_scales, s.shape, 0) for s in (_source(), _source(), _source()))
+    model = SimpleNamespace(num_experts=2, _combine_expert_inputs=torch.mul)
+    x = torch.arange(1, 5, dtype=torch.bfloat16)[:, None].expand(-1, 256)
+    ids = torch.tensor([[1, 0], [1, -1], [1, 0], [0, 1]])
+    interleave = mock.Mock(side_effect=lambda s: s.flatten().clone())
+    api = FlashinferNVFP4LoRAApi(lambda v, *a, **k: (v, v), interleave, lambda v, *a: v.clone())
+    item = mock.Mock(side_effect=torch.Tensor.item)
+    monkeypatch.setattr(torch.Tensor, "item", lambda v: item(v))
+
+    def run(stream=1):
+        item.reset_mock()
+        sources = _lora_sources(model, projections, x.device, stream)
+        return _execute_nvfp4_lora_routes(model, x, torch.ones_like(ids), ids, sources,
+                                          (None,) * 3, api, chunk_size=4)
+
+    with mock.patch.object(torch, "nonzero", wraps=torch.nonzero) as nz, mock.patch.object(
+        torch, "argsort", wraps=torch.argsort
+    ) as sort:
+        y = run()
+    assert nz.call_count == 0 and sort.call_count == 2 and item.call_count <= 6
+    assert all(call.kwargs["stable"] for call in sort.call_args_list)
+    torch.testing.assert_close(y, x.square() * (ids >= 0).sum(1, keepdim=True))
+    assert interleave.call_count == 6
+    run()
+    assert item.call_count == 0
+    assert interleave.call_count == 6
+    projections[0].scales.add_(1)
+    run()
+    assert interleave.call_count == 12
+    run(stream=2)
+    assert interleave.call_count == 18
+    run(stream=1)
+    assert interleave.call_count == 24

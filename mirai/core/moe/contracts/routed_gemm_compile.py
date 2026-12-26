@@ -148,3 +148,95 @@ def test_persistent_int4_graph_replays_changed_ragged_groups() -> None:
         activations.normal_()
         graph.replay()
         torch.testing.assert_close(captured, project(False), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cuda_path", [False, True])
+def test_sorted_gather_backward_fake_and_dispatch(monkeypatch, cuda_path):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from mirai.core.moe.runtime import routed_gemm_ops as ops, routed_gemm_triton as rt
+
+    with FakeTensorMode():
+        dx = torch.empty(4, 8, device="cuda", dtype=torch.bfloat16)
+        result = torch.ops.mirai.sorted_gather_backward(dx, torch.empty(4, device="cuda", dtype=torch.long), 3)
+        assert result.shape == (3, 8) and result.device == dx.device and result.dtype == dx.dtype
+
+    class CudaGradient(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def mm(x, w, ends, *, gather_rows, **kwargs):
+        y = (x if gather_rows is None else x[gather_rows]) @ w[0]
+        return y.as_subclass(CudaGradient) if cuda_path and kwargs["role"] == "dx" else y
+
+    def launch(grad, order, ends, out, *args, **kwargs):
+        assert order.tolist() == [1, 0, 2, 3] and ends.tolist() == [1, 4, 4]
+        out[0] = grad[order[0]]
+        out[1] = grad[order[1:]].sum(0)
+
+    kernel = mock.MagicMock()
+    kernel.__getitem__.return_value.side_effect = launch
+    triton = mock.Mock()
+    triton.next_power_of_2.return_value = 2
+    triton.cdiv.return_value = 1
+    monkeypatch.setattr(rt, "_sorted_gather_backward_kernel", lambda: (kernel, triton))
+    if cuda_path:
+        monkeypatch.setattr(torch.cuda, "device", mock.MagicMock())
+
+    monkeypatch.setattr(rt, "triton_routed_grouped_mm", mm)
+    x = torch.arange(6.).reshape(3, 2).requires_grad_()
+    w = torch.tensor([[[1., 2.], [3., 4.]]])
+    ids = torch.tensor([1, 0, 1, 1])
+    grad = torch.arange(8.).reshape(4, 2)
+    ref = torch.autograd.grad(x[ids] @ w[0], x, grad)[0]
+    with mock.patch.object(rt, "sorted_gather_backward", wraps=rt.sorted_gather_backward) as spy:
+        y = ops.routed_projection_op(x, w, torch.tensor([4]), ids, ids[:0], 4)
+        torch.testing.assert_close(torch.autograd.grad(y, x, grad)[0], ref)
+        spy.assert_called_once()
+        assert kernel.__getitem__.return_value.call_count == int(cuda_path)
+    if not cuda_path:
+        def project(value):
+            return ops.routed_projection_op(value, w, torch.tensor([4]), ids, ids[:0], 4)
+
+        compiled = torch.compile(project, backend="aot_eager", fullgraph=True)
+        torch.testing.assert_close(torch.autograd.grad(compiled(x), x, grad)[0], ref)
+
+
+@pytest.mark.parametrize("train_router", [False, True])
+@pytest.mark.parametrize("direct", [True, False])
+def test_weighted_replay_is_lazy(monkeypatch, train_router, direct):
+    from mirai.core.moe.runtime import routed_gemm_ops as ops, routed_gemm_triton as rt
+
+    calls = []
+
+    def mm(x, w, ends, **kwargs):
+        calls.append((kwargs.get("role"), kwargs.get("max_group_rows")))
+        return x @ w[0]
+
+    def reduce(y, order, ids, coeff, count):
+        return y.new_zeros(count, y.size(1)).index_add(0, ids[order], y * coeff[order, None])
+
+    monkeypatch.setattr(rt, "triton_routed_grouped_mm", mm)
+    monkeypatch.setattr(rt, "triton_grouped_dw", lambda x, dy, *a, **k: (x.T @ dy).unsqueeze(0))
+    monkeypatch.setattr(rt, "_weighted_reduce", reduce)
+    x = torch.arange(8.).reshape(4, 2).requires_grad_()
+    w = torch.arange(6.).reshape(1, 2, 3).requires_grad_()
+    coeff = torch.tensor([.25, .75, .5, -.5], requires_grad=train_router)
+    order, ids = torch.tensor([3, 0, 2, 1]), torch.tensor([0, 0, 1, 1])
+    inputs = (x, w, coeff) if train_router else (x, w)
+    expected = reduce(x @ w[0], order, ids, coeff, 2)
+    ref = torch.autograd.grad(expected.square().sum(), inputs)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda v: saved.append(v.shape) or v, lambda v: v):
+        if direct:
+            y = ops.routed_weighted_projection_op(x, w, torch.tensor([4]), order, ids, coeff, 2)
+        else:
+            y = rt.routed_weighted_projection(x, w, torch.tensor([4]), grouped_to_assignment=order,
+                                              assignment_to_token=ids, coefficients=coeff,
+                                              token_rows=2, max_group_rows=4)
+    torch.testing.assert_close(y, expected)
+    assert (4, 3) not in saved
+    assert calls.pop()[1] == (None if direct else 4)
+    for actual, target in zip(torch.autograd.grad(y.square().sum(), inputs), ref, strict=True):
+        torch.testing.assert_close(actual, target)
+    assert sorted(calls) == [(role, None if direct else 4) for role in (["dx", "weighted"] if train_router else ["dx"])]

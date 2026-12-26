@@ -179,6 +179,18 @@ class LoRAMuonHybridContractTests(unittest.TestCase):
             atol=2e-4,
         )
 
+    def test_inactive_fp64_factors_preserve_precision(self):
+        a = nn.Parameter(torch.full((2, 2, 4), 1 + 2**-30, dtype=torch.float64))
+        b = nn.Parameter(torch.zeros(2, 4, 2, dtype=torch.float64))
+        opt = LoRAMuonHybrid(
+            [a, b], pairs=[LoRAFactorPair("routed", a, b, scale=1.0)],
+            lr=0.01, weight_decay=0.0, gauge_rebalance_interval=0,
+        )
+        before = a.detach().clone()
+        a.grad, b.grad = torch.zeros_like(a), torch.zeros_like(b)
+        opt.step()
+        self.assertTrue(torch.equal(a.view(torch.int64), before.view(torch.int64)))
+
     def test_inactive_experts_remain_bit_exact_and_finite_bf16(self) -> None:
         gen = torch.Generator().manual_seed(41)
         num_experts = 8
@@ -566,3 +578,41 @@ for p in params:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_muon_host_step_resume(monkeypatch):
+    import copy
+
+    torch.manual_seed(123)
+    for cls in (LoRAMuon, LoRAMuonHybrid):
+        def build(a, b, cls=cls):
+            return cls([a, b], pairs=[LoRAFactorPair("w", a, b, scale=1.5)],
+                       gauge_rebalance_interval=1)
+
+        a = nn.Parameter(torch.randn(3, 2, 5))
+        b = nn.Parameter(torch.randn(3, 4, 2))
+        opt = build(a, b)
+        a.grad, b.grad = torch.randn_like(a), torch.randn_like(b)
+        a.grad[1].zero_()
+        b.grad[1].zero_()
+        opt.step()
+        legacy = copy.deepcopy(opt.state_dict())
+        legacy["state"][0]["step"] = torch.tensor(1, dtype=torch.int64)
+        c, d = nn.Parameter(a.clone()), nn.Parameter(b.clone())
+        restored = build(c, d)
+        restored.load_state_dict(legacy)
+        c.grad, d.grad = a.grad.clone(), b.grad.clone()
+        opt.step()
+        reads = []
+        original = torch.Tensor.item
+
+        def track(t, reads=reads, original=original):
+            reads.append((t.device.type, t.dtype))
+            return original(t)
+
+        with monkeypatch.context() as m:
+            m.setattr(torch.Tensor, "item", track)
+            restored.step()
+        assert all(device == "cpu" and dtype == torch.int64 for device, dtype in reads)
+        assert restored.state[c]["step"].device.type == "cpu"
+        torch.testing.assert_close((a, b, opt.state[a]), (c, d, restored.state[c]), atol=0, rtol=0)

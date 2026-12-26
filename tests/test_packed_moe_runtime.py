@@ -801,3 +801,48 @@ def test_packed_mlp_grouped_lora_noncontiguous_autocast_and_checkpoint_parity():
         torch.testing.assert_close(
             fused_adapters[key].lora_b.grad, ref_adapters[key].lora_b.grad, rtol=2e-2, atol=2e-2
         )
+
+
+@pytest.mark.parametrize("width", [8, 7])
+def test_frozen_grouped_operand_storage(width, monkeypatch):
+    from types import SimpleNamespace
+    from mirai.core.models.compressed_weights.execution import torch_grouped as tg
+
+    weight = torch.arange(8 * width, dtype=torch.bfloat16).reshape(1, 8, width)
+    owner = SimpleNamespace(num_experts=1, _dequant_expert_stack=lambda *a, **kw: weight)
+    seen = []
+
+    def mm(x, operand, offsets):
+        seen.append(operand)
+        return x @ operand[0]
+
+    monkeypatch.setattr(tg, "_grouped_mm", mm)
+    x = torch.ones(2, width, dtype=weight.dtype)
+    y = tg._FrozenGroupedMMLinear.apply(x, owner, "w1", torch.tensor([2]))
+    torch.testing.assert_close(y, x @ weight[0].T)
+    assert (seen[0].data_ptr() == weight.data_ptr()) == (width == 8)
+    if width == 7:
+        assert seen[0].is_contiguous()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_nf4_backward_operand_dtype(dtype, monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import nf4_w4a16 as nf
+
+    weight = torch.arange(12, dtype=dtype).reshape(3, 4) / 7
+    x = torch.ones(2, 4, dtype=dtype, requires_grad=True)
+    dy = torch.arange(6, dtype=dtype).reshape(2, 3) / 3
+    monkeypatch.setattr(nf, "_launch", lambda x, *args: x @ weight.T)
+    monkeypatch.setattr(nf, "_nf4_dequantize", lambda *a, **k: weight)
+    y = nf._FusedNF4Linear.apply(x, *([torch.empty(0)] * 6), None, weight.shape)
+    original = torch.Tensor.__matmul__
+    seen = []
+
+    def mm(a, b):
+        seen.append((a.dtype, b.dtype))
+        return original(a, b)
+
+    monkeypatch.setattr(torch.Tensor, "__matmul__", mm)
+    dx = torch.autograd.grad(y, x, dy)[0]
+    assert seen == [(dtype, dtype)]
+    torch.testing.assert_close(dx, original(dy.float(), weight.float()).to(dtype))

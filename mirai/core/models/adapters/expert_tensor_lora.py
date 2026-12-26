@@ -43,9 +43,7 @@ class ExpertTensorLoRAExecutor:
         return gate.resolve_sorted(route_token_indices, counts)
 
     @staticmethod
-    def _parts(
-        owner: Any, key: str, like: torch.Tensor, index: int | None = None
-    ) -> tuple[Any, Any, Any, float]:
+    def _chain(owner: Any, key: str) -> Any:
         parametrizations = getattr(owner, "parametrizations", None)
         if parametrizations is None or not hasattr(parametrizations, key):
             raise RuntimeError(f"Expert tensor {key!r} is not parametrized for LoRA.")
@@ -54,6 +52,13 @@ class ExpertTensorLoRAExecutor:
             raise RuntimeError(
                 f"Expert tensor {key!r} does not expose the activation-space LoRA contract."
             )
+        return chain
+
+    @classmethod
+    def _parts(
+        cls, owner: Any, key: str, like: torch.Tensor, index: int | None = None
+    ) -> tuple[Any, Any, Any, float]:
+        chain = cls._chain(owner, key)
         weight = chain.original if index is None else chain.original[index]
         original = weight.to(device=like.device, dtype=like.dtype)
         a, b, scale = chain[0].activation_factors(like)
@@ -102,10 +107,14 @@ class ExpertTensorLoRAExecutor:
     ) -> torch.Tensor:
         index = int(expert_index)
         original, a, b, scale = self._parts(owner, key, tokens, index)
+        return self._linear(tokens, original, a[index], b[index], scale, route_gate)
+
+    @staticmethod
+    def _linear(tokens, original, a, b, scale, route_gate):
         base = F.linear(tokens, original)
         from mirai.core.training.objectives.backward_compaction import compacted_linear
 
-        delta = compacted_linear(compacted_linear(tokens, a[index]), b[index])
+        delta = compacted_linear(compacted_linear(tokens, a), b)
         if route_gate is not None:
             if tuple(route_gate.shape) != tuple(delta.shape[:-1]):
                 raise ValueError("route_gate must match every expert route.")
@@ -122,46 +131,43 @@ class ExpertTensorLoRAExecutor:
         *,
         route_token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        splits = torch.split(tokens, counts.tolist(), dim=0)
+        sizes = counts.tolist()
+        splits = torch.split(tokens, sizes, dim=0)
         resolved_gate = self.resolve_route_gate(route_token_indices, counts)
         gate_splits = (
             (None,) * len(splits)
             if resolved_gate is None
-            else torch.split(resolved_gate, counts.tolist(), dim=0)
+            else torch.split(resolved_gate, sizes, dim=0)
         )
+        if not tokens.numel():
+            if not torch.is_grad_enabled():
+                return tokens.new_zeros(tokens.shape)
+            # Empty slices preserve zero gradients without reading factor values.
+            zero = tokens.sum()
+            for key in ("w1", "w3", "w2"):
+                for factor in self._chain(owner, key)[0].parameters():
+                    if factor.requires_grad:
+                        zero = zero + factor.unsqueeze(0)[:0].sum().to(tokens)
+            return tokens + zero
+
+        # Unbind once so backward stacks factor gradients once per projection.
+        parts = {}
+        for key in ("w1", "w3", "w2"):
+            chain = self._chain(owner, key)
+            a, b, scale = chain[0].activation_factors(tokens)
+            parts[key] = (chain.original.unbind(), a.unbind(), b.unbind(), scale)
+
+        def project(key, x, index, gate):
+            originals, a, b, scale = parts[key]
+            return self._linear(x, originals[index].to(x), a[index], b[index], scale, gate)
+
         outputs: list[torch.Tensor] = []
-        for expert_index, (expert_tokens, route_gate) in enumerate(
-            zip(splits, gate_splits)
-        ):
-            if expert_tokens.numel() == 0:
+        for index, (x, gate) in enumerate(zip(splits, gate_splits)):
+            if x.numel() == 0:
                 continue
-            hidden = F.silu(
-                self.linear(
-                    owner,
-                    "w1",
-                    expert_tokens,
-                    expert_index,
-                    route_gate=route_gate,
-                )
-            )
-            up = self.linear(
-                owner,
-                "w3",
-                expert_tokens,
-                expert_index,
-                route_gate=route_gate,
-            )
-            outputs.append(
-                self.linear(
-                    owner,
-                    "w2",
-                    hidden * up,
-                    expert_index,
-                    route_gate=route_gate,
-                )
-            )
-        if not outputs:
-            return tokens.new_zeros(tokens.shape)
+            hidden = F.silu(project("w1", x, index, gate))
+            up = project("w3", x, index, gate)
+            outputs.append(project("w2", hidden * up, index, gate))
         return torch.cat(outputs, dim=0)
 
 

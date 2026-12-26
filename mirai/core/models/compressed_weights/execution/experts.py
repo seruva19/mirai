@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 import math
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
@@ -221,6 +222,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self.__dict__.pop("_flashinfer_mxfp4_runtime", None)
         self.__dict__.pop("_flashinfer_nvfp4_runtime", None)
         self.__dict__.pop("_flashinfer_sm12x_pdl_runtime", None)
+        self.__dict__.pop("_flashinfer_pack_cache", None)
         self.__dict__.pop("_pact_weight_layout_cache", None)
         return super()._apply(fn, recurse=recurse)
 
@@ -1790,6 +1792,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self._packed_source = None
 
     def _invalidate_weight_caches(self) -> None:
+        self.__dict__.pop("_flashinfer_pack_cache", None)
         self._expert_device_cache.clear()
         self.weight_generation += 1
         self._nf4_pair_codebook_cache.clear()
@@ -2354,7 +2357,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 self._record_whitening_inputs(input_keys, expert_tokens)
                 if self._pact_calibration_capture is not None:
                     self._pact_calibration_capture.record(expert_idx, input_keys, expert_tokens)
-                projection_weights = {
+                packed_fp8 = self._quant_format in BLOCKWISE_FP8_FORMATS
+                projection_weights = {} if packed_fp8 else {
                     key: self._dequantize_expert(
                         key, expert_idx, dtype=tokens.dtype, device=tokens.device
                     )
@@ -2363,14 +2367,14 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 primary = self._expert_linear(
                     primary_key,
                     expert_tokens,
-                    projection_weights[primary_key],
+                    projection_weights.get(primary_key),
                     expert_idx,
                 )
                 secondary = (
                     self._expert_linear(
                         up_key,
                         expert_tokens,
-                        projection_weights[up_key],
+                        projection_weights.get(up_key),
                         expert_idx,
                     )
                     if up_key is not None
@@ -2385,16 +2389,23 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 expert_output = self._expert_linear(
                     down_key,
                     hidden,
-                    projection_weights[down_key],
+                    projection_weights.get(down_key),
                     expert_idx,
                 )
                 if self._flexmoe_taylor_observer is not None:
+                    weights = projection_weights if not packed_fp8 else {
+                        key: partial(
+                            self._dequantize_expert, key, expert_idx,
+                            dtype=tokens.dtype, device=tokens.device,
+                        )
+                        for key in self.expert_mlp_spec.tensor_names
+                    }
                     self._flexmoe_taylor_observer.capture(
                         expert_index=expert_idx,
                         inputs=expert_tokens,
-                        w1=projection_weights[primary_key],
-                        w2=projection_weights[down_key],
-                        w3=projection_weights[up_key],
+                        w1=weights[primary_key],
+                        w2=weights[down_key],
+                        w3=weights[up_key],
                         gate=primary,
                         up=secondary,
                         hidden=hidden,
@@ -2573,9 +2584,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             from mirai.core.moe.runtime.triton_gated_moe import gated_moe_triton_pdl
 
             return gated_moe_triton_pdl(
-                tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras)
+                tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras), _check_layout_values=False
             )
-        return gated_moe_recompute(tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras))
+        return gated_moe_recompute(
+            tokens, top_scores, layout, self.expert_mlp_spec, source, loras=tuple(loras), _check_layout_values=False,
+        )
 
     def _run_relay_routed(self, tokens, top_scores, top_indices):
         from mirai.core.moe.runtime.relay_recompute import (
@@ -2611,7 +2624,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         assignment_tokens = torch.arange(indices.numel(), device=tokens.device) // top_k
         return relay_per_expert(
             tokens, top_scores, layout, assignment_tokens, executor,
-            trainable=adapters.parameters,
+            trainable=adapters.parameters, _check_layout_values=False,
             frozen_state=packed + adapters.frozen_parameters + adapters.buffers, accumulate_float32=True,
         )
 
@@ -3022,7 +3035,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             token_count=int(tokens.shape[0]), top_k=int(top_indices.shape[1]),
             group_count=self.num_experts,
         )
-        layout.validate(device=tokens.device)
+        layout.validate(device=tokens.device, check_values=False)
         source = torch.div(layout.assignment_rows, layout.top_k, rounding_mode="floor")
         grouped_input = tokens.index_select(0, source)
         ends = tuple(int(value) for value in boundaries.detach().cpu().tolist())
@@ -3123,7 +3136,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             top_k=int(top_indices.shape[1]),
             group_count=self.num_experts,
         )
-        layout.validate(device=tokens.device)
+        layout.validate(device=tokens.device, check_values=False)
         source_tokens = torch.div(
             layout.assignment_rows, layout.top_k, rounding_mode="floor"
         )
@@ -3140,7 +3153,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 scales,
                 meta,
                 layout,
-                RoutedFusionSpec(gather_tokens=gather),
+                RoutedFusionSpec(gather_tokens=gather), _check_layout_values=False,
             )
             adapter = self.expert_lora[key] if key in self.expert_lora else None
             if adapter is not None:
@@ -3950,7 +3963,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self,
         key: str,
         x: torch.Tensor,
-        weight: torch.Tensor,
+        weight: torch.Tensor | None,
         expert_idx: int,
     ) -> torch.Tensor:
         self._require_native_activation_support()

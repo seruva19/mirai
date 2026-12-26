@@ -92,7 +92,7 @@ class FlashinferNVFP4Pack:
 
 def _nvfp4_projection_view(
     projection: NVFP4Projection, device: torch.device, *, mode: str,
-    validate_scale_values: bool = True,
+    validate_scale_values: bool = True, validate_global_scales: bool = True,
 ):
     experts, rows, columns = projection.shape
     if min(experts, rows, columns) <= 0 or columns % 16 or projection.padding:
@@ -109,7 +109,9 @@ def _nvfp4_projection_view(
         raise ValueError("FlashInfer NVFP4 scale storage disagrees with its shape.")
     if tuple(projection.global_scales.shape) != (experts,) or projection.global_scales.dtype != torch.float32:
         raise ValueError("FlashInfer NVFP4 requires one FP32 global scale per expert.")
-    if not bool((torch.isfinite(projection.global_scales) & (projection.global_scales > 0)).all().item()):
+    if validate_global_scales and not bool(
+        (torch.isfinite(projection.global_scales) & (projection.global_scales > 0)).all().item()
+    ):
         raise ValueError("FlashInfer NVFP4 global scales must be finite and positive.")
     if validate_scale_values and bool((projection.scales >= 0x7f).any().item()):
         raise ValueError("FlashInfer NVFP4 requires finite nonnegative UE4M3 block scales.")
@@ -413,18 +415,51 @@ def _source_projection(experts: Any, role: str) -> MXFP4Projection:
         raise RuntimeError("FlashInfer does not support streamed or missing expert buffers.") from exc
 
 
-def _source_version(projections: tuple[MXFP4Projection | NVFP4Projection, ...]):
+def _tensor_versions(tensors: tuple[torch.Tensor, ...]):
     versions = []
-    for projection in projections:
-        versions.append((projection.shape, projection.padding))
-        for tensor in (projection.codes, projection.scales, projection.global_scales):
-            try:
-                version = tensor._version
-            except RuntimeError:
-                return None
-            versions.append((id(tensor), tensor.data_ptr(), version, tensor.device,
-                             tensor.dtype, tuple(tensor.shape), tuple(tensor.stride())))
+    for tensor in tensors:
+        try:
+            version = tensor._version
+        except RuntimeError:
+            return None
+        versions.append((id(tensor), tensor.data_ptr(), version, tensor.device,
+                         tensor.dtype, tuple(tensor.shape), tuple(tensor.stride())))
     return tuple(versions)
+
+
+def _source_version(projections: tuple[MXFP4Projection | NVFP4Projection, ...]):
+    versions = _tensor_versions(tuple(t for p in projections for t in (p.codes, p.scales, p.global_scales)))
+    if versions is None:
+        return None
+    return tuple((p.shape, p.padding) for p in projections), versions
+
+
+class _PackCache:
+    """One generation on one stream. Release derived storage when a source disappears."""
+
+    def __init__(self, key, tensors):
+        self.key = key
+        self.entries = {}
+        ref = weakref.ref(self)
+
+        def release(_):
+            cache = ref()
+            if cache is not None:
+                cache.entries.clear()
+
+        self.sources = tuple(weakref.ref(t, release) for t in tensors)
+
+
+def _pack_cache(owner, version, stream: int, tensors: tuple[torch.Tensor, ...]):
+    cache = getattr(owner, "_flashinfer_pack_cache", None)
+    if version is None:
+        owner.__dict__.pop("_flashinfer_pack_cache", None)
+        return {}
+    key = (version, stream)
+    if (cache is None or cache.key != key
+            or not all(ref() is t for ref, t in zip(cache.sources, tensors, strict=True))):
+        cache = owner._flashinfer_pack_cache = _PackCache(key, tensors)
+    return cache.entries
 
 
 @dataclass
