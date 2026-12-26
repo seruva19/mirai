@@ -2583,3 +2583,90 @@ def test_int4_codec_unified_dma_and_churn_contracts(tmp_path) -> None:
             weight_working_set_bytes=0,
             allow_int8_codec=True,
         )
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_invalid_loss_microbatch_events(deferred):
+    p = nn.Parameter(torch.tensor(1.0))
+    batches = []
+    events = []
+
+    def compute(i):
+        batches.append(i)
+        loss = (p if i == 0 else torch.tensor(float("nan"))) if deferred else p * float("nan")
+        return SimpleNamespace(
+            loss=loss, loss_pre_accum=loss * 2, timesteps=[1], loss_weights=[1],
+            per_sample_loss=[1], weighted_loss=[1], auxiliary_losses={}, diagnostics={},
+        )
+
+    result = accumulate_training_gradients(
+        trainer=SimpleNamespace(compute_loss_result=compute), grad_accum=2,
+        build_batch=lambda i: i, params=[p], gradient_cpu_offload=False,
+        defer_step_events=deferred, on_backward_completed=events.append if deferred else None,
+    )
+    assert result.non_finite_loss
+    if deferred:
+        assert batches == [0, 1] and events == [1.0]
+    else:
+        assert p.grad is None and batches == [0]
+
+
+@pytest.mark.parametrize("bad_index", [None, 7])
+def test_step_statistics_single_transfer(monkeypatch, bad_index):
+    from mirai.core.training.runtime import execution
+
+    p = nn.Parameter(torch.tensor(1.0))
+    def compute(i):
+        loss = p * (float("nan") if i == bad_index else i + 1)
+        vector = torch.full((1 + i % 2,), i)
+        return SimpleNamespace(
+            loss=loss, loss_pre_accum=loss * 16, timesteps=vector, loss_weights=vector + 1,
+            per_sample_loss=vector + 2, weighted_loss=vector + 3,
+            auxiliary_losses={"a": loss}, diagnostics={"nested": [vector, True]},
+        )
+
+    calls = []
+    events = []
+
+    def track(owner, name):
+        original = getattr(owner, name)
+        def counted(*args, **kwargs):
+            calls.append(name)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(owner, name, counted)
+
+    for name in ("item", "cpu", "tolist", "__bool__"):
+        track(torch.Tensor, name)
+    for name in ("to_python_scalar", "to_jsonable"):
+        track(execution, name)
+    result = accumulate_training_gradients(
+        trainer=SimpleNamespace(compute_loss_result=compute), grad_accum=16,
+        build_batch=lambda i: i, params=[p], gradient_cpu_offload=False,
+        defer_step_events=True,
+        on_forward_started=lambda i, total: events.append(("start", i, total)),
+        on_forward_completed=lambda raw: events.append(("forward", raw)),
+        on_backward_started=lambda value: events.append(("backward", value)),
+        on_backward_completed=lambda value: events.append(("done", value)),
+    )
+    metrics = result.last_metrics
+    assert calls.count("cpu") == 1 and len(calls) <= 6, calls
+    for i in range(16 if bad_index is None else bad_index):
+        assert events[4*i:4*i+4] == [
+            ("start", i + 1, 16), ("forward", (i + 1) * 16),
+            ("backward", i + 1), ("done", i + 1),
+        ]
+    assert result.non_finite_loss == (bad_index is not None)
+    if bad_index is not None:
+        assert metrics["non_finite_loss"] and math.isnan(metrics["loss_pre_accum"])
+        assert len(events) == bad_index * 4 + 2 and math.isnan(events[-1][1])
+        return
+    sizes = [1, 2] * 8
+    times = [i for i, size in enumerate(sizes) for _ in range(size)]
+    assert metrics == dict(
+        loss=16., loss_pre_accum=256., loss_values=list(range(1, 17)),
+        loss_step_mean=sum(i + 1 for i in times) / len(times), microbatch_sizes=sizes,
+        timesteps_all=times, loss_weights_all=[i + 1 for i in times],
+        timesteps=[15, 15], loss_weights=[16, 16], per_sample_loss=[17, 17],
+        weighted_loss=[18, 18], auxiliary_losses={"a": 16.}, diagnostics={"nested": [[15, 15], True]},
+    )
+    assert p.grad.item() == 136

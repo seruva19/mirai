@@ -135,3 +135,55 @@ class DatasetCacheModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_validation_indexed_shape_reads_latent_once():
+    from types import SimpleNamespace
+    from mirai.core.dataset.cache import IndexedCacheRecord
+    from mirai.core.training.data.batches import evaluate_val_loss
+
+    reads = []
+
+    class Cache:
+        def __getitem__(self, key):
+            reads.append(key)
+            return torch.ones(2)
+
+        def get_many(self, keys):
+            return [self[key] for key in keys]
+
+    record = IndexedCacheRecord(dict(split="val", latent_key="z", text_embed_key="t",
+                                     latent_shape=[2]), Cache())
+    trainer = SimpleNamespace(compute_validation_loss=lambda batch: batch["latents"].mean())
+    assert evaluate_val_loss(trainer=trainer, records=[record], batch_size=1,
+                             rng=random.Random(1), masked_loss=False) == 1
+    assert reads.count("z") == 1
+
+
+def test_validation_device_and_bucket_shapes():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from mirai.core.training.data.batches import evaluate_val_loss
+
+    seen = []
+
+    def loss(batch):
+        seen.append((batch["latents"].shape, batch.get("moved")))
+        return batch["latents"].mean()
+
+    records = [
+        dict(split="val", bucket_id=bucket, latent=torch.full((width,), value), text_embed=1.0)
+        for bucket, width, value in [("a", 2, 1), ("b", 3, 5), ("a", 2, 3), ("a", 4, 7)]
+    ]
+    kwargs = dict(trainer=SimpleNamespace(compute_validation_loss=loss),
+                  records=records, batch_size=2, rng=random.Random(1), masked_loss=False)
+    assert evaluate_val_loss(**kwargs) == 4
+    assert seen == [((2, 2), None), ((1, 3), None), ((1, 4), None)]
+    seen.clear()
+    device = torch.device("meta")
+    with patch("mirai.core.training.data.batches.move_batch_to_device",
+               side_effect=lambda batch, **kw: dict(batch, moved=kw)):
+        assert evaluate_val_loss(**kwargs, device=device, dtype=torch.bfloat16) == 4
+    assert len(seen) == 3
+    assert all(meta == dict(device=device, dtype=torch.bfloat16) for _, meta in seen)

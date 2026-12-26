@@ -81,6 +81,7 @@ class BlockSwapManager:
         blocks_to_swap: int,
         mode: str = "sync",
         block_swap_backward: bool = True,
+        offload_after_forward: bool | None = None,
         block_residency_planner: str = "uniform",
         block_swap_prefetch_depth: int = 1,
         block_residency_priority: str = "index",
@@ -106,6 +107,10 @@ class BlockSwapManager:
         if self.mode not in {"sync", "async"}:
             raise ValueError(f"Unsupported block swap mode '{mode}'.")
         self.block_swap_backward = bool(block_swap_backward)
+        # Training without backward staging needs weights through backward.
+        self.offload_after_forward = (
+            self.block_swap_backward if offload_after_forward is None else bool(offload_after_forward)
+        )
         self._planner = str(block_residency_planner)
         self._priority = str(block_residency_priority)
         self._prefetch_depth = int(block_swap_prefetch_depth)
@@ -932,7 +937,7 @@ class BlockSwapManager:
             self._prefetch_one(int(block_idx))
 
     def _retire_abandoned_preludes(self, *, keep_idx: int) -> None:
-        if not (self.uses_split_block and self.block_swap_backward):
+        if not (self.uses_split_block and self.offload_after_forward):
             return
         pinned = (
             self._plan.backward_pin_set
@@ -1030,7 +1035,6 @@ class BlockSwapManager:
             )
         ):
             return
-        self.events.append(BlockSwapEvent(kind="swap_out", block_idx=idx))
         # Tail swap blocks are needed FIRST in backward; keep them resident
         # through the fwd->bwd turn rather than evict + immediate re-fetch. The
         # hold is a scheduling decision (independent of device binding).
@@ -1042,15 +1046,18 @@ class BlockSwapManager:
         if pin_hold:
             self.events.append(BlockSwapEvent(kind="phase_pin_hold", block_idx=idx))
         unit = self._units.get(idx)
-        if unit is not None and self.block_swap_backward and not pin_hold:
+        release = self.offload_after_forward and not pin_hold
+        if unit is not None and release:
             if self._device.type == "cuda" and hasattr(unit, "mark_consumed"):
                 unit.mark_consumed(torch.cuda.current_stream(self._device))
             self._offload_unit(idx, unit)
         prelude = self._prelude_units.get(idx)
-        if prelude is not None and self.block_swap_backward and not pin_hold:
+        if prelude is not None and release:
             if self._device.type == "cuda" and hasattr(prelude, "mark_consumed"):
                 prelude.mark_consumed(torch.cuda.current_stream(self._device))
             self._offload_prelude_unit(idx, prelude)
+        if release and (unit is not None or prelude is not None):
+            self.events.append(BlockSwapEvent(kind="swap_out", block_idx=idx))
         if self.mode == "async" and self._prefetch_q:
             done = self._prefetch_q.popleft()
             self.events.append(BlockSwapEvent(kind="prefetch_done", block_idx=done))
@@ -1063,6 +1070,7 @@ class BlockSwapManager:
             "blocks_to_swap": self.blocks_to_swap,
             "mode": self.mode,
             "block_swap_backward": self.block_swap_backward,
+            "offload_after_forward": self.offload_after_forward,
             "gpu_blocks": self.gpu_blocks,
             "block_residency_planner": self._plan.planner,
             "block_residency_priority": self._plan.priority,
@@ -1234,7 +1242,7 @@ class BlockSwapManager:
                     ),
                     reverse=True,
                 )
-                if self.block_swap_backward:
+                if self.offload_after_forward:
                     routed_slots = 1 + phase_pins
                     prelude_slots = 2 + phase_pins
                 else:
@@ -1245,7 +1253,7 @@ class BlockSwapManager:
                     + sum(prelude_swap_sizes[:prelude_slots])
                 )
             elif self.uses_routed_experts:
-                slots = 1 + phase_pins if self.block_swap_backward else len(swap_sizes)
+                slots = 1 + phase_pins if self.offload_after_forward else len(swap_sizes)
                 transfer_bytes = sum(swap_sizes[:slots])
             else:
                 slots = max(1 + self._prefetch_depth, phase_pins)

@@ -389,6 +389,28 @@ def _paths_collide(first: Path, second: Path) -> bool:
     return resolved_first == resolved_second
 
 
+def validate_inference_paths(
+    *, inputs: Sequence[str | Path], out_path: Path, sidecars: Sequence[str | Path],
+    task: str | None, writes_latent: bool = True,
+) -> None:
+    from mirai.core.inference.conditioning import TEXT_TO_IMAGE, normalize_inference_task
+
+    outputs = [out_path.with_suffix(".pt")] if writes_latent else []
+    if task:
+        suffix = ".png" if normalize_inference_task(task) == TEXT_TO_IMAGE else ".mp4"
+        outputs.append(out_path.with_suffix(suffix))
+    # --out may already name the latent or decoded media itself.
+    if writes_latent and out_path not in outputs:
+        outputs.append(out_path)
+    outputs.extend(Path(path) for path in sidecars if path)
+    occupied = [Path(path) for path in inputs if path]
+    for output in outputs:
+        for path in occupied:
+            if _paths_collide(path, output):
+                raise ValueError(f"Inference path conflict between {path} and {output}.")
+        occupied.append(output)
+
+
 def _validate_preserve_input_audio_paths(
     *,
     source_video_path: Path,
@@ -576,6 +598,7 @@ class InferenceSession:
         keep_text_encoder_resident: bool | None = None,
         keep_vae_resident: bool | None = None,
         compile_mode: str = "",
+        validate_paths: Callable[[Any], None] | None = None,
         place_fn=None,
         device_fn=None,
         dtype_fn=None,
@@ -605,6 +628,8 @@ class InferenceSession:
             config_path,
             entrypoint="infer",
         )
+        if validate_paths is not None:
+            validate_paths(cfg)
         emit_runtime_policy_notes(runtime_policy_notes)
         paged = cfg.memory.unified_paged_vram_pool
         paged_direct_fp4 = cfg.memory.unified_paged_vram_direct_fp4
@@ -917,6 +942,18 @@ class InferenceSession:
             raise
 
     # -- expert-branch feature cache ----------------------------------------
+    @contextmanager
+    def _feature_cache_trajectory(self):
+        cache = self._expert_feature_cache
+        snapshot = {}
+        try:
+            yield snapshot
+            if cache is not None:
+                snapshot.update(cache.telemetry.snapshot())
+        finally:
+            if cache is not None:
+                cache.reset()
+
     def _arm_expert_feature_cache(self) -> None:
         """Build and attach the cross-timestep branch cache when configured.
 
@@ -1463,6 +1500,7 @@ class InferenceSession:
             run_native_denoise_loop,
         )
 
+        feature_stats = None
         if self._expert_feature_cache is not None:
             # Branch features are only comparable within one denoising
             # trajectory, so nothing survives across generate() calls.
@@ -1603,7 +1641,12 @@ class InferenceSession:
                                 f"memory.{_flag_name} is not wired into the native InferenceSession runtime; "
                                 "use its standalone API explicitly or leave it at its default."
                             )
-                with temporal_binding as temporal_run, block_binding as block_run, cecar_binding as cecar_run:
+                with (
+                    self._feature_cache_trajectory() as feature_stats,
+                    temporal_binding as temporal_run,
+                    block_binding as block_run,
+                    cecar_binding as cecar_run,
+                ):
                     try:
                         pred, _denoise_stats = run_native_denoise_loop(
                             pipeline=self.pipeline,
@@ -1641,17 +1684,18 @@ class InferenceSession:
                     raise ValueError(
                         "Validation-fixture inference supports text_to_video only."
                     )
-                pred, _denoise_stats = run_cfg_denoise_loop(
-                    pipeline=self.pipeline,
-                    prompt=prompt,
-                    negative_prompt=str(negative_prompt),
-                    cfg_scale=float(cfg_scale),
-                    seed=int(seed),
-                    step=0,
-                    denoise_steps=int(steps),
-                    scheduler=str(scheduler),
-                    **schedule_kwargs,
-                )
+                with self._feature_cache_trajectory() as feature_stats:
+                    pred, _denoise_stats = run_cfg_denoise_loop(
+                        pipeline=self.pipeline,
+                        prompt=prompt,
+                        negative_prompt=str(negative_prompt),
+                        cfg_scale=float(cfg_scale),
+                        seed=int(seed),
+                        step=0,
+                        denoise_steps=int(steps),
+                        scheduler=str(scheduler),
+                        **schedule_kwargs,
+                    )
             if timings is not None:
                 timings["denoise_s"] = _sync_perf_counter() - _denoise_t0
                 if conditioning_scope is not None:
@@ -1779,7 +1823,7 @@ class InferenceSession:
                 "drift_threshold": self._expert_feature_cache.policy.drift_threshold,
                 "max_reuse_span": self._expert_feature_cache.policy.max_reuse_span,
                 "slots": self._expert_feature_cache.policy.slots,
-                **self._expert_feature_cache.telemetry.snapshot(),
+                **(feature_stats if feature_stats is not None else self._expert_feature_cache.telemetry.snapshot()),
             }
         return payload
 

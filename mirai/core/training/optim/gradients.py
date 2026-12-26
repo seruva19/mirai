@@ -17,27 +17,62 @@ except ModuleNotFoundError as exc:  # pragma: no cover
     raise RuntimeError(f"Torch is required for gradient checks: {exc}")
 
 
+class _GradientGroups:
+    def __init__(self, params, gradient_buffer=None):
+        self.groups = {}
+        self.squared = {}
+        self.uncoalesced = []
+        self.prepared = {}
+        for param in params:
+            if gradient_buffer is not None and gradient_buffer.owns(param):
+                norm = gradient_buffer.raw_norm(param)
+                if norm is not None:
+                    self.prepared.setdefault(norm.device, []).append(norm.detach().reshape(-1))
+                continue
+            compact = compact_gradient(param)
+            if compact is not None:
+                grad = compact.values
+                other = compact.other_squared
+                self.squared.setdefault((other.device, other.dtype), []).append(other)
+            else:
+                grad = getattr(param, "_mirai_cpu_grad", None)
+                if grad is None:
+                    grad = getattr(param, "grad", None)
+            if grad is None:
+                continue
+            grad = grad.detach()
+            if grad.is_sparse:
+                # Duplicate COO indices contribute their sum to the norm.
+                if not grad.is_coalesced():
+                    self.uncoalesced.append(grad)
+                    grad = grad.coalesce()
+                grad = grad.values()
+            elif grad.layout != torch.strided:
+                grad = grad.values()
+            if grad.numel():
+                self.groups.setdefault((grad.device, grad.dtype), []).append(grad)
+
+    def reduce(self, *, finite_only=False):
+        norms = {device: list(parts) for device, parts in self.prepared.items()}
+        for (device, _), values in self.groups.items():
+            # Widen before squaring, including within each tensor reduction.
+            parts = torch._foreach_norm(values, math.inf if finite_only else 2, dtype=torch.float64)
+            norms.setdefault(device, []).append(torch.stack(parts))
+        for (device, _), values in self.squared.items():
+            norms.setdefault(device, []).append(torch.stack(values).double().sqrt().reshape(-1))
+        totals = []
+        for parts in norms.values():
+            values = torch.cat(parts).double()
+            if finite_only:
+                if not torch.isfinite(values).all().item():
+                    return True
+            else:
+                totals.append(torch.linalg.vector_norm(values).item())
+        return False if finite_only else math.hypot(*totals)
+
+
 def has_non_finite_gradients(params) -> bool:
-    for param in params:
-        compact = compact_gradient(param)
-        if compact is not None and not torch.isfinite(compact.other_squared.sqrt().float()):
-            return True
-        grad = _effective_gradient(param)
-        if grad is None:
-            continue
-        if not torch.isfinite(grad).all():
-            return True
-    return False
-
-
-def _effective_gradient(param):
-    compact = compact_gradient(param)
-    if compact is not None:
-        return compact.values
-    cpu_grad = getattr(param, "_mirai_cpu_grad", None)
-    if isinstance(cpu_grad, torch.Tensor):
-        return cpu_grad
-    return getattr(param, "grad", None)
+    return _GradientGroups(params).reduce(finite_only=True)
 
 
 def compute_grad_norm_with_offload(
@@ -46,55 +81,23 @@ def compute_grad_norm_with_offload(
     gradient_buffer: GradientBuffer | None = None,
 ) -> float:
     """Compute the global L2 gradient norm without mutating gradients."""
-    params_list = list(params)
-    if gradient_buffer is not None:
-        norms = []
-        for param in params_list:
-            if gradient_buffer.owns(param):
-                norm = gradient_buffer.raw_norm(param)
-            else:
-                grad = _effective_gradient(param)
-                norm_dtype = (
-                    torch.float64
-                    if grad is not None and grad.dtype == torch.float64
-                    else torch.float32
-                )
-                norm = (
-                    None
-                    if grad is None
-                    else torch.linalg.vector_norm(grad.detach(), ord=2, dtype=norm_dtype)
-                )
-            if norm is not None:
-                norms.append(norm.to(device="cpu"))
-        return float(torch.stack(norms).norm(2).item()) if norms else 0.0
-    norms = []
-    for param in params_list:
-        compact = compact_gradient(param)
-        if compact is not None:
-            norms.append(compact.norm())
-        elif (grad := _effective_gradient(param)) is not None:
-            norms.append(grad.detach().float().norm(2))
-    if not norms:
-        return 0.0
-    total_norm = torch.stack([norm.to(device="cpu") for norm in norms]).norm(2)
-    return float(total_norm.item())
+    return _GradientGroups(params, gradient_buffer).reduce()
 
 
 def clip_grad_norm_with_offload(params, *, max_norm: float, gradient_buffer: GradientBuffer | None = None) -> float:
-    params_list = list(params)
-    if gradient_buffer is not None:
-        if max_norm != math.inf:
-            raise ValueError("Prepared gradient buffers do not support gradient clipping.")
-        return compute_grad_norm_with_offload(params_list, gradient_buffer=gradient_buffer)
-    total_norm_value = compute_grad_norm_with_offload(params_list)
-    clip_coefficient = float(max_norm) / (total_norm_value + 1e-6)
-    if clip_coefficient < 1.0:
-        for param in params_list:
-            if (grad := _effective_gradient(param)) is not None:
-                grad.mul_(clip_coefficient)
-            if (compact := compact_gradient(param)) is not None:
-                compact.other_squared.mul_(clip_coefficient ** 2)
-    return total_norm_value
+    if gradient_buffer is not None and max_norm != math.inf:
+        raise ValueError("Prepared gradient buffers do not support gradient clipping.")
+    groups = _GradientGroups(params, gradient_buffer)
+    total = groups.reduce()
+    coefficient = float(max_norm) / (total + 1e-6)
+    if coefficient < 1.0:
+        for values in groups.groups.values():
+            torch._foreach_mul_(values, coefficient)
+        for values in groups.squared.values():
+            torch._foreach_mul_(values, coefficient ** 2)
+        for grad in groups.uncoalesced:
+            grad._values().mul_(coefficient)
+    return total
 
 
 def _accumulate_cpu_gradient(param, cpu_grad):
@@ -135,12 +138,22 @@ class PendingGradientOffload:
         self._pending = []
         self._last_event = {}
         self._bitpack = bitpack
+        self._slots = {}
+
+    def _host_slot(self, param, kind, source):
+        # finish() drains the previous batch before the next submit for this parameter.
+        key = (id(param), kind)
+        slot = self._slots.get(key)
+        if slot is None or slot.dtype != source.dtype or slot.numel() < source.numel():
+            slot = torch.empty(source.numel(), dtype=source.dtype, device="cpu", pin_memory=True)
+            self._slots[key] = slot
+        return slot[:source.numel()].view(source.shape)
 
     def submit(self, param, grad) -> bool:
         payload = _pack_sparse_gradient(grad) if self._bitpack else _GradientPayload(grad, grad.shape)
         try:
-            host = torch.empty_like(payload.values, device="cpu", pin_memory=True)
-            mask = None if payload.mask is None else torch.empty_like(payload.mask, device="cpu", pin_memory=True)
+            host = self._host_slot(param, "values", payload.values)
+            mask = None if payload.mask is None else self._host_slot(param, "mask", payload.mask)
         except RuntimeError:
             return False
         d2h, _ = training_cuda_copy_streams(grad.device)
@@ -159,7 +172,11 @@ class PendingGradientOffload:
         for event in self._last_event.values():
             event.synchronize()
         for param, payload in self._pending:
-            _accumulate_cpu_gradient(param, payload.fp32())
+            existing = getattr(param, "_mirai_cpu_grad", None)
+            if payload.mask is None and existing is not None:
+                existing.add_(payload.values)
+            else:
+                _accumulate_cpu_gradient(param, payload.fp32())
         self._pending.clear()
         self._last_event.clear()
 
@@ -172,7 +189,7 @@ def offload_gradients_to_cpu(params, *, pending=None) -> int:
             continue
         queued = pending is not None and grad.is_cuda and grad.layout == torch.strided and pending.submit(param, grad.detach())
         if not queued:
-            cpu_grad = grad.detach().to(device="cpu", dtype=torch.float32).clone()
+            cpu_grad = grad.detach().to(device="cpu", dtype=torch.float32, copy=True)
             _accumulate_cpu_gradient(param, cpu_grad)
         # Always release the autograd-owned buffer. In particular, exposing the
         # CPU accumulator as ``param.grad`` would make the next backward update

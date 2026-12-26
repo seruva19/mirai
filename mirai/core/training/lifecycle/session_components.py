@@ -135,7 +135,9 @@ def build_training_runtime_components(
     )
     if bool(config.training.optimizer_cpu_offload):
         optimizer_result = OptimizerBuildResult(
-            optimizer=build_cpu_offload_optimizer(optimizer_result.optimizer),
+            optimizer=build_cpu_offload_optimizer(
+                optimizer_result.optimizer, named_params=named_params,
+            ),
             resolved_type=optimizer_result.resolved_type,
             used_fallback=optimizer_result.used_fallback,
         )

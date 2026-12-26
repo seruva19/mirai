@@ -79,7 +79,7 @@ class FlowMatchingObjective(TrainingObjective):
 
     def to(self, *, device) -> None:
         if self._adaptive_weighting is not None:
-            self._adaptive_weighting.to(device=device)
+            self._adaptive_weighting.float().to(device=device)
 
     def train(self, mode: bool = True) -> None:
         super().train(mode)

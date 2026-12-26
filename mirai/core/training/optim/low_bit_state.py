@@ -268,21 +268,27 @@ def encode_unsigned_qema_2bit(
         blocks / scales.clamp_min(torch.finfo(torch.float32).tiny)[:, None],
         torch.zeros_like(blocks),
     )
-    quantiles = torch.quantile(normalized, quantile, dim=1)
+    # Padding and inactive coordinates must not set the logarithmic floor.
+    # A lower order statistic keeps the smaller level in two-value blocks.
+    positive = blocks > 0
+    samples = normalized.masked_fill(~positive, torch.nan)
+    quantiles = torch.nanquantile(samples, quantile, dim=1, interpolation="lower")
+    tiny = torch.finfo(torch.float32).tiny
+    bases = quantiles.nan_to_num().clamp(tiny, 1.0).pow(1.0 / 3.0)
+    # The binary boundary map represents zero and a single positive level exactly.
+    binary = ((blocks == 0) | (blocks == scales[:, None])).all(dim=1)
+    bases = torch.where(binary, 0.0, bases)
     tail = original_numel % block_size
-    if tail:
-        quantiles[-1] = torch.quantile(normalized[-1, :tail], quantile)
-    bases = quantiles.clamp(0.0, 1.0).pow(1.0 / 3.0)
 
     base_matrix = bases[:, None]
     regular = (base_matrix > 0) & (base_matrix < 1)
-    safe_values = normalized.clamp_min(torch.finfo(torch.float32).tiny)
-    safe_bases = base_matrix.clamp_min(torch.finfo(torch.float32).tiny)
+    safe_values = normalized.clamp_min(tiny)
+    safe_bases = torch.where(regular, base_matrix, 0.5)
     exponents = torch.log2(safe_values) / torch.log2(safe_bases)
-    rounded = torch.round(exponents + torch.rand_like(exponents) - 0.5)
-    codes = rounded.clamp(0, 3).to(torch.uint8)
+    # Packed state must be independent of backward-hook execution order.
+    codes = exponents.round().clamp(0, 3).to(torch.uint8)
     boundary_codes = torch.where(
-        normalized >= 1.0,
+        positive,
         torch.zeros_like(codes),
         torch.full_like(codes, 3),
     )
@@ -330,10 +336,13 @@ def decode_solo_4_2_moments(
 ) -> tuple[Any, Any]:
     first_payload = PackedMomentState.from_state_dict(first, device=device)
     second_payload = PackedMomentState.from_state_dict(second, device=device)
-    return (
-        decode_signed_de_4bit(first_payload),
-        decode_unsigned_qema_2bit(second_payload),
-    )
+    m = decode_signed_de_4bit(first_payload)
+    v = decode_unsigned_qema_2bit(second_payload)
+    # A collapsed legacy block has lost its non-maximal second moments.
+    # Use its scale as a conservative bound wherever momentum is still active.
+    scales = second_payload.scales.clamp_min(torch.finfo(torch.float32).tiny)
+    fallback = scales[:, None].expand(-1, second_payload.block_size).reshape(-1)
+    return m, torch.where((m != 0) & (v == 0), fallback[:v.numel()].view_as(v), v)
 
 
 def packed_solo_4_2_state_nbytes(

@@ -142,6 +142,8 @@ def process_completed_training_step(
         val_loss = evaluate_val_loss(
             trainer=trainer,
             records=session.val_records,
+            device=session.compute_device,
+            dtype=session.compute_dtype,
             batch_size=config.training.batch_size,
             rng=session.rng,
             masked_loss=config.training.masked_loss,
@@ -228,6 +230,7 @@ def process_completed_training_step(
                 session.callbacks,
                 step=run_state.global_step,
                 metrics=preview_result.metrics,
+                preview=True,
             )
             emit_preview_generated(
                 session,

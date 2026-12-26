@@ -303,6 +303,7 @@ def _run_pre_postprocessed_training_step(
                 config.training.moe_expert_touch_max_fraction
             ),
             oom_error_predicate=is_oom_runtime_error,
+            defer_step_events=getattr(session, "live_control", None) is None,
             on_forward_started=lambda micro_batch_index, micro_batch_total: emit_event(
                 session.event_bus,
                 session.callbacks,

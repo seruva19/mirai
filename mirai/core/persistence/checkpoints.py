@@ -121,8 +121,9 @@ class AsyncCheckpointWriter:
         pending = self._pending
         if pending is None:
             return None
+        result = pending.result()
         self._pending = None
-        return pending.result()
+        return result
 
     def submit(
         self,

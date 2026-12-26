@@ -15,6 +15,7 @@
 preset = "magi2_preview_offload"
 
 [model]
+attention_backend = "flex"
 path = "./models/MAGI-2-preview"
 
 [training]

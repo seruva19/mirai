@@ -49,15 +49,18 @@ def maybe_initialize_lora_ga(session: Any) -> dict[str, Any] | None:
         name: torch.zeros_like(module.base.weight, device="cpu", dtype=torch.float32)
         for name, module in targets
     }
-    for _, module in targets:
-        module.base.weight.requires_grad_(True)
+    original_flags = {module.base.weight: module.base.weight.requires_grad for _, module in targets}
     trainer = session.trainer
     validation_state = trainer.begin_validation()
     rng = getattr(session, "rng", None)
     rng_state = rng.getstate() if rng is not None else None
     completed = 0
     try:
+        for weight in original_flags:
+            weight.requires_grad_(True)
         for step in range(steps):
+            for weight in original_flags:
+                weight.grad = None
             session.optimizer.zero_grad(set_to_none=True)
             loss, _ = trainer.compute_loss(build_batch(step), training=False)
             loss.backward()
@@ -68,10 +71,10 @@ def maybe_initialize_lora_ga(session: Any) -> dict[str, Any] | None:
                 gradients[name].add_(grad.detach().float().cpu(), alpha=1.0 / steps)
             completed += 1
     finally:
+        for weight, requires_grad in original_flags.items():
+            weight.grad = None
+            weight.requires_grad_(requires_grad)
         session.optimizer.zero_grad(set_to_none=True)
-        for _, module in targets:
-            module.base.weight.requires_grad_(False)
-            module.base.weight.grad = None
         if rng is not None and rng_state is not None:
             rng.setstate(rng_state)
         trainer.end_validation(validation_state)

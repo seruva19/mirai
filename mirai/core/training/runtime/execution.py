@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import traceback
 from collections.abc import Mapping
@@ -88,6 +89,96 @@ def _compute_loss_result(trainer: Any, batch: dict[str, Any]) -> TrainingLossRes
     )
 
 
+class StepStatisticsAccumulator:
+    """Retain detached observations only, with one packed transfer per device."""
+
+    def __init__(self):
+        self.rows = []
+
+    @staticmethod
+    def _vector(value):
+        if torch.is_tensor(value):
+            return value.detach().reshape(-1).clone()
+        return torch.tensor(to_list(value), dtype=torch.float64)
+
+    def append(self, loss, result):
+        self.rows.append((
+            loss.detach().reshape(1).clone(), self._vector(result.loss_pre_accum),
+            self._vector(result.timesteps), self._vector(result.loss_weights),
+        ))
+
+    @staticmethod
+    def _materialize(vectors, telemetry):
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+
+        leaves, vector_spec = tree_flatten(vectors)
+        vector_count = len(leaves)
+        extras, telemetry_spec = tree_flatten(telemetry)
+        leaves.extend(extras)
+        devices = {}
+        for index, value in enumerate(leaves):
+            if torch.is_tensor(value):
+                devices.setdefault(value.device, []).append(index)
+        for indices in devices.values():
+            # Pack by dtype so integer timesteps and diagnostic flags stay exact.
+            groups = {}
+            for index in indices:
+                groups.setdefault(leaves[index].dtype, []).append(index)
+            chunks = [torch.cat([leaves[i].detach().reshape(-1) for i in group]).view(torch.uint8)
+                      for group in groups.values()]
+            packed = torch.cat(chunks).cpu()
+            for chunk, (dtype, group) in zip(packed.split([c.numel() for c in chunks]), groups.items()):
+                # Mixed dtypes can place a chunk at an unaligned byte offset.
+                data = chunk.clone().view(dtype).tolist()
+                offset = 0
+                for i in group:
+                    end = offset + leaves[i].numel()
+                    leaves[i] = float(data[offset]) if i >= vector_count and end == offset + 1 else data[offset:end]
+                    offset = end
+        return (
+            tree_unflatten(leaves[:vector_count], vector_spec),
+            to_jsonable(tree_unflatten(leaves[vector_count:], telemetry_spec)),
+        )
+
+    def finish(self, result, guard, callbacks=()):
+        diagnostics = dict(result.diagnostics or {})
+        if guard.observed_fraction is not None:
+            diagnostics.update(
+                moe_expert_touch_fraction=guard.observed_fraction,
+                moe_expert_touch_exceeded=guard.exceeded,
+            )
+        (rows, per_sample, weighted), telemetry = self._materialize(
+            (self.rows, self._vector(result.per_sample_loss), self._vector(result.weighted_loss)),
+            {"auxiliary_losses": result.auxiliary_losses or {}, "diagnostics": diagnostics},
+        )
+        losses, times, weights, sizes = [], [], [], []
+        for i, (loss, pre, steps, scale) in enumerate(rows):
+            value, raw = float(loss[0]), float(pre[0])
+            if callbacks:
+                started, forward, backward, completed = callbacks
+                if callable(started):
+                    started(i + 1, len(rows))
+                if callable(forward):
+                    forward(raw)
+            if not math.isfinite(value):
+                return {"loss": value, "loss_pre_accum": raw, "non_finite_loss": True}
+            if callbacks:
+                if callable(backward):
+                    backward(value)
+                if callable(completed):
+                    completed(value)
+            losses.append(value)
+            times.extend(steps)
+            weights.extend(scale)
+            sizes.append(max(1, len(steps)))
+        return dict(
+            **telemetry, loss=value, loss_pre_accum=raw, timesteps=steps, loss_weights=scale,
+            per_sample_loss=per_sample, weighted_loss=weighted,
+            loss_values=losses, timesteps_all=times, loss_weights_all=weights, microbatch_sizes=sizes,
+            loss_step_mean=sum(v * n for v, n in zip(losses, sizes)) / sum(sizes),
+        )
+
+
 def accumulate_training_gradients(
     *,
     trainer: Any,
@@ -97,6 +188,7 @@ def accumulate_training_gradients(
     gradient_cpu_offload: bool,
     gradient_cpu_offload_bitpack: bool = False,
     oom_error_predicate: Callable[[RuntimeError], bool] | None = None,
+    defer_step_events: bool = False,
     on_forward_started: Callable[[int, int], None] | None = None,
     on_forward_completed: Callable[[Any], None] | None = None,
     on_backward_started: Callable[[Any], None] | None = None,
@@ -319,10 +411,12 @@ def accumulate_training_gradients(
             planner = trainer.pipeline.get_device_residency_planner()
             weight_cache = MicrobatchWeightCache(microbatch_weight_cache_bytes, planner)
             weight_cache.bind_pipeline(trainer.pipeline)
-        step_loss_values: list[float] = []
-        step_timesteps: list[float] = []
-        step_loss_weights: list[float] = []
-        step_microbatch_sizes: list[int] = []
+        statistics = StepStatisticsAccumulator()
+        callbacks = (on_forward_started, on_forward_completed, on_backward_started, on_backward_completed)
+        # Stateful backward paths must reject invalid losses before consuming gradients.
+        stateful = in_backward_experts is not None or gradient_buffer is not None or fp4_mode != "off"
+        deferred = defer_step_events and not stateful
+        eager = not deferred
         try:
             for micro_batch_index in range(int(grad_accum)):
                 batch = build_batch(micro_batch_index)
@@ -330,7 +424,7 @@ def accumulate_training_gradients(
                     streams.microbatch = micro_batch_index
                 if hybrid_fp4:
                     trainer.pipeline.set_hybrid_fp4_microbatch_seed(fp4_seed, micro_batch_index)
-                if callable(on_forward_started):
+                if not deferred and callable(on_forward_started):
                     on_forward_started(int(micro_batch_index) + 1, int(grad_accum))
                 compaction = None
                 config_training = getattr(getattr(trainer, "config", None), "training", None)
@@ -356,24 +450,23 @@ def accumulate_training_gradients(
                     max_fraction=expert_touch_max_fraction,
                 )
                 loss = loss_result.loss
-                loss_pre_accum = to_python_scalar(loss_result.loss_pre_accum)
-                if callable(on_forward_completed):
-                    on_forward_completed(loss_pre_accum)
                 if not torch.is_tensor(loss):
                     loss = torch.tensor(float(loss), dtype=torch.float32)
-                if not torch.isfinite(loss).all():
-                    return GradientAccumulationResult(
-                        last_metrics={
-                            "loss": to_python_scalar(loss),
-                            "loss_pre_accum": loss_pre_accum,
-                            "non_finite_loss": True,
-                        },
-                        gradient_offload_ops=int(gradient_offload_ops),
-                        non_finite_loss=True,
-                    )
-                loss_value = to_python_scalar(loss)
-                if callable(on_backward_started):
-                    on_backward_started(loss_value)
+                if eager or not loss.requires_grad:
+                    loss_value = to_python_scalar(loss)
+                    if (callable(on_forward_completed) and not deferred) or not math.isfinite(loss_value):
+                        raw = to_python_scalar(loss_result.loss_pre_accum)
+                        if callable(on_forward_completed) and not deferred:
+                            on_forward_completed(raw)
+                    if not math.isfinite(loss_value):
+                        if deferred and statistics.rows:
+                            statistics.finish(loss_result, touch_guard, callbacks)
+                        return GradientAccumulationResult(
+                            {"loss": loss_value, "loss_pre_accum": raw,
+                             "non_finite_loss": True}, gradient_offload_ops, non_finite_loss=True,
+                        )
+                    if callable(on_backward_started) and not deferred:
+                        on_backward_started(loss_value)
                 try:
                     if gradient_buffer is not None:
                         gradient_buffer.prepare_backward()
@@ -391,7 +484,7 @@ def accumulate_training_gradients(
                     raise
                 if callable(finish_backward_offloads):
                     finish_backward_offloads()
-                if callable(on_backward_completed):
+                if eager and callable(on_backward_completed):
                     on_backward_completed(loss_value)
                 if fp4_accumulators is not None:
                     if producer_registry is not None:
@@ -413,31 +506,7 @@ def accumulate_training_gradients(
                     gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
                 if callable(on_microstep_completed):
                     on_microstep_completed(int(micro_batch_index))
-                loss_weights_list = to_list(loss_result.loss_weights)
-                timesteps_list = to_list(loss_result.timesteps)
-                last_metrics = {
-                    "loss": loss_value,
-                    "loss_pre_accum": loss_pre_accum,
-                    "per_sample_loss": to_list(loss_result.per_sample_loss),
-                    "loss_weights": loss_weights_list,
-                    "weighted_loss": to_list(loss_result.weighted_loss),
-                    "timesteps": timesteps_list,
-                    "auxiliary_losses": to_jsonable(loss_result.auxiliary_losses or {}),
-                    "diagnostics": to_jsonable(loss_result.diagnostics or {}),
-                }
-                if touch_guard.observed_fraction is not None:
-                    last_metrics["diagnostics"]["moe_expert_touch_fraction"] = (
-                        touch_guard.observed_fraction
-                    )
-                    last_metrics["diagnostics"]["moe_expert_touch_exceeded"] = (
-                        touch_guard.exceeded
-                    )
-                step_loss_values.append(float(loss_value))
-                timesteps_seq = list(timesteps_list or ())
-                loss_weights_seq = list(loss_weights_list or ())
-                step_timesteps.extend(timesteps_seq)
-                step_loss_weights.extend(loss_weights_seq)
-                step_microbatch_sizes.append(max(1, len(timesteps_seq)))
+                statistics.append(loss, loss_result)
                 if fp4_overflow:
                     break
         except BaseException as exc:
@@ -474,20 +543,12 @@ def accumulate_training_gradients(
                 for parameter, accumulator in zip(params, fp4_accumulators):
                     parameter.grad = None
                     accumulator.discard()
-        if step_loss_values:
-            total_weight = float(sum(step_microbatch_sizes))
-            last_metrics["loss_values"] = list(step_loss_values)
-            last_metrics["loss_step_mean"] = float(
-                sum(loss * size for loss, size in zip(step_loss_values, step_microbatch_sizes, strict=True))
-                / max(1.0, total_weight)
-            )
-            last_metrics["timesteps_all"] = list(step_timesteps)
-            last_metrics["loss_weights_all"] = list(step_loss_weights)
-            last_metrics["microbatch_sizes"] = list(step_microbatch_sizes)
+        if statistics.rows:
+            last_metrics = statistics.finish(loss_result, touch_guard, callbacks if deferred else ())
         return GradientAccumulationResult(
             last_metrics=last_metrics,
             gradient_offload_ops=int(gradient_offload_ops),
-            non_finite_loss=False,
+            non_finite_loss=bool(last_metrics.get("non_finite_loss")),
             non_finite_gradient=fp4_overflow,
         )
 
@@ -567,7 +628,7 @@ def apply_optimizer_update(
     if bool(pipeline.supports_runtime_offload_flush()):
         pipeline.flush_runtime_offloads()
     if in_backward_experts is not None:
-        grad_norm = float(torch.tensor([grad_norm, *in_backward_experts.norms]).norm(2).item())
+        grad_norm = math.hypot(grad_norm, *in_backward_experts.norms)
         in_backward_experts.commit()
     return OptimizerUpdateResult(
         advanced=True,

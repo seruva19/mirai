@@ -3198,7 +3198,7 @@ def _block_router_auxiliary_terms(
     return balance, z_loss
 
 
-def _lingbot_video_temporal_pairs(*, grid, text_lengths, packed_batch, device):
+def _lingbot_video_temporal_pairs(*, grid, text_lengths, packed_batch, device, token_mask_plan=None):
     """Offsets for equal spatial locations in consecutive frames of each video."""
     frames, height, width = (int(value) for value in grid)
     if frames < 1 or height < 1 or width < 1 or not text_lengths:
@@ -3209,12 +3209,22 @@ def _lingbot_video_temporal_pairs(*, grid, text_lengths, packed_batch, device):
         raise ValueError("Unpacked temporal pairs require one native sample.")
     plane = height * width
     video_tokens = frames * plane
-    local = torch.arange((frames - 1) * plane, device=device, dtype=torch.long)
+    masked = token_mask_plan is not None and token_mask_plan.active
+    if masked:
+        video_tokens = token_mask_plan.num_kept_tokens
     starts = []
     cursor = 0
     for text_length in text_lengths:
         starts.append(cursor)
         cursor += video_tokens + text_length
+    if masked:
+        # A dropped endpoint has no slot in the packed visual prefix.
+        inverse = token_mask_plan.restore_indices.to(device=device, dtype=torch.long)
+        previous, following = inverse[:, :-plane], inverse[:, plane:]
+        valid = (previous >= 0) & (following >= 0)
+        offsets = inverse.new_tensor(starts)[:, None]
+        return (previous + offsets)[valid], (following + offsets)[valid]
+    local = torch.arange((frames - 1) * plane, device=device, dtype=torch.long)
     predecessors = torch.cat([local + start for start in starts])
     return predecessors, predecessors + plane
 
@@ -3573,7 +3583,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 int(joint.shape[0] * joint.shape[1]),
                 *_lingbot_video_temporal_pairs(
                     grid=(gt, gh, gw), text_lengths=text_lens_list,
-                    packed_batch=packed_batch, device=device,
+                    packed_batch=packed_batch, device=device, token_mask_plan=token_mask_plan,
                 ),
             )
         elif hasattr(self, "_mirai_joint_aux_token_pairs"):
@@ -3587,7 +3597,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                 int(joint.shape[0] * joint.shape[1]),
                 *_lingbot_video_temporal_pairs(
                     grid=(gt, gh, gw), text_lengths=text_lens_list,
-                    packed_batch=packed_batch, device=device,
+                    packed_batch=packed_batch, device=device, token_mask_plan=token_mask_plan,
                 ),
             )
 

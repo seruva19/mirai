@@ -62,6 +62,18 @@ class _RecordingUnit:
         self.offloads += 1
 
 
+def test_prelude_only_swap_out():
+    manager = BlockSwapManager(total_blocks=1, blocks_to_swap=1, offload_after_forward=True,
+                               mode="async", block_swap_transfer_strategy="split_block")
+    manager._device = torch.device("cpu")
+    prelude = _RecordingUnit(0)
+    prelude.device = "cpu"
+    manager._prelude_units[0] = prelude
+    manager.after_block(0)
+    assert prelude.offloads == 1
+    assert list(manager.events) == [BlockSwapEvent(kind="swap_out", block_idx=0)]
+
+
 class _RecordingHandle:
     def __init__(self) -> None:
         self.removed = 0
@@ -131,3 +143,54 @@ def test_release_device_can_rebind_the_same_modules() -> None:
     assert len(manager._units) == 2
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     manager.release_device()
+
+
+@pytest.mark.parametrize("backward", [False, True])
+def test_forward_ring(monkeypatch, backward):
+    from unittest.mock import Mock
+    from mirai.core.training.residency.h2d_ring_residency import FlatRingResidencyPool, _RingSlot
+
+    pool = FlatRingResidencyPool(
+        [torch.nn.Linear(2, 2).requires_grad_(False) for _ in range(3)],
+        ring_size=2, pin_budget_bytes=0,
+    )
+    pool._slots = [_RingSlot(torch.empty(pool._slot_bytes, dtype=torch.uint8)) for _ in range(2)]
+    monkeypatch.setattr(pool, "_ensure_slots", lambda target: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    manager = BlockSwapManager(
+        total_blocks=3, blocks_to_swap=3, block_swap_prefetch_depth=1,
+        block_swap_backward=backward, offload_after_forward=True, mode="async",
+    )
+    manager._device = torch.device("cpu")
+    manager._units = dict(enumerate(pool.units))
+    released = []
+    offload = pool.offload
+
+    def record(unit):
+        assert not any(e.kind == "swap_out" and e.block_idx == unit.rank for e in manager.events)
+        offload(unit)
+        released.append(unit.rank)
+
+    monkeypatch.setattr(pool, "offload", record)
+    pool.units[0].load("cpu")
+    for idx in range(3):
+        if idx < 2:
+            pool.units[idx + 1].load("cpu")
+        manager.after_block(idx)
+    assert released == [0, 1, 2]
+    assert [e.block_idx for e in manager.events if e.kind == "swap_out"] == released
+    assert all(slot.owner is None for slot in pool._slots)
+
+
+@pytest.mark.parametrize("backward", [False, True])
+def test_forward_hold_does_not_report_swap_out(backward):
+    manager = BlockSwapManager(
+        total_blocks=3, blocks_to_swap=3, block_swap_backward=backward,
+        block_residency_planner="phase_aware",
+    )
+    unit = _RecordingUnit(2)
+    manager._units[2] = unit
+    manager.after_block(2)
+    assert unit.offloads == 0
+    assert [event.kind for event in manager.events] == (["phase_pin_hold"] if backward else [])

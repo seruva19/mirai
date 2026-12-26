@@ -91,6 +91,7 @@ def _checkpoint(ctx: RankCallbackContext) -> list[object]:
     return [
         CheckpointSaver(
             output_dir=ctx.ckpt_dir,
+            run_id=ctx.run_id,
             save_every_n_steps=ctx.config.logging.save_every_n_steps,
             async_checkpoint=ctx.config.logging.async_checkpoint,
             async_checkpoint_max_gib=ctx.config.logging.async_checkpoint_max_gib,

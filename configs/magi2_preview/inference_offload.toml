@@ -2,6 +2,7 @@
 preset = "magi2_preview_offload"
 
 [model]
+attention_backend = "flex"
 path = "./models/MAGI-2-preview"
 
 # The optional refiner stage reads these only when `--refine` is passed; an

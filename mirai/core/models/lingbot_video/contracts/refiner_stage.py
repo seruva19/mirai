@@ -180,7 +180,8 @@ def test_refiner_residency_streams_and_evicts_each_forward_block(monkeypatch) ->
 
     refiner._place(device="cpu", residency=_Residency())
     manager = managers[0]
-    assert manager.kwargs["block_swap_backward"] is True
+    assert manager.kwargs["block_swap_backward"] is False
+    assert manager.kwargs["offload_after_forward"] is True
     assert manager.kwargs["block_swap_transfer_strategy"] == "flat_ring"
     refiner.transformer.blocks[0](torch.ones(1, 2))
     assert manager.events == [("before", 0), ("after", 0)]
@@ -354,6 +355,23 @@ _REFINE_KW = dict(
 )
 
 
+def test_refiner_staging(monkeypatch):
+    pipeline = _RefinerPipeline()
+    refiner = _LoadedRefiner()
+    events = []
+    monkeypatch.setattr(pipeline, "load_text_encoder", lambda **kw: events.append("load_text"))
+    monkeypatch.setattr(pipeline, "offload_text_encoder", lambda: events.append("offload_text"))
+    monkeypatch.setattr(refiner, "load", lambda **kw: events.append("load_refiner"))
+
+    def encode(prompt, *, device):
+        events.append(prompt)
+        return torch.zeros(1, 1, 4)
+
+    monkeypatch.setattr(pipeline, "encode_prompt", encode)
+    run_refine(pipeline=pipeline, refiner=refiner, base_latent=torch.zeros(2, 3, 4, 4), **_REFINE_KW)
+    assert events == ["load_text", "a prompt", "", "offload_text", "load_refiner"]
+
+
 def test_refiner_conditions_on_text_only_while_the_base_stage_does_not() -> None:
     condition = torch.full((1, 2, 1, 4, 4), 3.0)
     pipeline = _RefinerPipeline(condition_latent=condition)
@@ -385,7 +403,7 @@ def test_refiner_conditions_on_text_only_while_the_base_stage_does_not() -> None
         pipeline=base,
         prompt="a prompt",
         negative_prompt="",
-        cfg_scale=1.0,
+        cfg_scale=2.0,
         seed=7,
         step=0,
         denoise_steps=2,

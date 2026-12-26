@@ -77,7 +77,7 @@ class BlockSwapManagerTests(unittest.TestCase):
             mgr.before_block(idx)
             mgr.after_block(idx)
         kinds = [e.kind for e in mgr.events]
-        self.assertEqual(kinds, ["swap_in", "swap_out", "swap_in", "swap_out"])
+        self.assertEqual(kinds, ["swap_in", "swap_in"])
 
     def test_async_mode_emits_prefetch_events(self) -> None:
         mgr = BlockSwapManager(total_blocks=4, blocks_to_swap=2, mode="async")

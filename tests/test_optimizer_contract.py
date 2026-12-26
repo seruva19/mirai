@@ -48,6 +48,7 @@ from mirai.core.training.optim.low_bit_state import (
     SOLO_4_2_STATE_FORMAT,
     SIGNED_DE_4BIT_LEVELS,
     decode_signed_de_4bit,
+    decode_solo_4_2_moments,
     decode_unsigned_qema_2bit,
     encode_signed_de_4bit,
     encode_unsigned_qema_2bit,
@@ -506,6 +507,45 @@ class OptimizerRuntimeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "selection mismatch"):
             incompatible.load_state_dict(payload)
+
+    def test_solo_sparse_second_step_matches_dense_adamw(self):
+        for zeros in (0, 10, 50, 98):
+            with self.subTest(zeros=zeros), torch.random.fork_rng(devices=[]):
+                torch.manual_seed(7)
+                grad = torch.zeros(1, 10, 10)
+                grad.flatten()[:100 - zeros] = torch.tensor([1., 0.4375]).repeat((100 - zeros) // 2)
+                param = torch.nn.Parameter(torch.zeros_like(grad))
+                dense = torch.nn.Parameter(torch.zeros_like(grad))
+                options = dict(lr=0.001, weight_decay=0., betas=SOLO_4_2_BETAS)
+                solo = SelectedExpertAdamW(
+                    [param], expert_ids=(0,), state_format=SOLO_4_2_STATE_FORMAT, **options
+                )
+                reference = torch.optim.AdamW([dense], **options)
+                param.grad = dense.grad = grad
+                solo.step()
+                reference.step()
+                before, baseline = param.detach().clone(), dense.detach().clone()
+                param.grad = dense.grad = torch.zeros_like(grad)
+                solo.step()
+                reference.step()
+                torch.testing.assert_close(param - before, dense - baseline, atol=1e-9, rtol=1e-5)
+
+    def test_solo_sparse_legacy_collapsed_block(self):
+        first = encode_signed_de_4bit(torch.tensor([1., 0.4375, 0.]))
+        second = encode_unsigned_qema_2bit(torch.tensor([1., 0., 0.]))
+        m, v = decode_solo_4_2_moments(first.state_dict(), second.state_dict(), device="cpu")
+        self.assertTrue((v[m != 0] > 0).all())
+        self.assertEqual(v[2], 0.)
+
+    def test_solo_sparse_qema_boundaries(self):
+        for values in ([0.] * 128, [0., 1., 0.], [1e-12] * 3, [0., 1e-12, 1.]):
+            with self.subTest(values=values[:3]):
+                source = torch.tensor(values)
+                decoded = decode_unsigned_qema_2bit(encode_unsigned_qema_2bit(source))
+                self.assertTrue(torch.isfinite(decoded).all())
+                self.assertTrue((decoded[source > 0] > 0).all())
+                if source.unique().numel() <= 2:
+                    self.assertTrue(torch.equal(decoded, source))
 
     def test_solo_4_2_codecs_match_exact_levels_and_pack_tail(self) -> None:
         first = torch.tensor(SIGNED_DE_4BIT_LEVELS).repeat(8)
@@ -2073,3 +2113,62 @@ class SkewMeshContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_lora_ga_opposite_gradients():
+    from mirai.core.models.adapters.lora import LoRALinear
+    from mirai.core.training.calibration import lora_ga
+
+    layer = LoRALinear(torch.nn.Linear(4, 4), rank=1, alpha=1, init="lora_ga")
+    weight = layer.base.weight.requires_grad_(False)
+    trainer = SimpleNamespace(
+        pipeline=torch.nn.Sequential(layer),
+        begin_validation=lambda: None, end_validation=lambda state: None,
+        compute_loss=lambda sign, training: (weight.sum() * sign, {}),
+    )
+    adapter = SimpleNamespace(lora_init="lora_ga", lora_ga_calibration_steps=2, lora_ga_stable_gamma=1)
+    session = SimpleNamespace(trainer=trainer, config=SimpleNamespace(adapter=adapter),
+                              optimizer=torch.optim.SGD([layer.lora_a, layer.lora_b], lr=0.1))
+    with patch.object(lora_ga, "resolve_step_sampling_context"), patch.object(
+        lora_ga, "_build_training_batch_factory", return_value=lambda step: 1 - 2 * step
+    ), patch.object(layer, "initialize_from_full_gradient") as initialize:
+        lora_ga.maybe_initialize_lora_ga(session)
+    assert weight.grad is None and not weight.requires_grad
+    assert torch.equal(initialize.call_args.args[0], torch.zeros_like(weight))
+
+
+def test_eva_refreshes_cpu_masters_and_ema():
+    from unittest.mock import Mock
+
+    from mirai.core.training.lifecycle import training_loop as loop
+    from mirai.core.training.optim.ema import init_ema_state
+    from mirai.core.training.optim.optimizer import CPUOffloadOptimizer
+
+    params = [torch.nn.Parameter(torch.zeros(2, 2)) for _ in range(2)]
+    optimizer = CPUOffloadOptimizer(torch.optim.SGD(params, lr=0.1))
+    live = {"m.lora_a": params[0], "m.lora_b": params[1], "m.topology": torch.tensor([2])}
+    state = SimpleNamespace(global_step=0, ema_state=init_ema_state(live), posthoc_ema_state=None)
+    session = SimpleNamespace(
+        trainer=SimpleNamespace(pipeline=SimpleNamespace(state_dict=lambda: live)),
+        optimizer=optimizer, resumed=False, run_state=state, live_control=None, callbacks=[],
+        max_steps=0, close_callbacks=Mock(),
+    )
+
+    def calibrate(session):
+        with torch.no_grad():
+            for i, param in enumerate(params, 1):
+                param.fill_(i)
+        return object()
+
+    with patch.multiple(loop, emit_run_started=Mock(), maybe_calibrate_expert_selection=Mock(),
+                        maybe_initialize_lora_ga=Mock(return_value=None), maybe_initialize_lora_eva=calibrate,
+                        finalize_run_artifacts=Mock(), emit_run_completed=Mock()):
+        loop.run_training_loop(session)
+    for param in params:
+        param.grad = torch.zeros_like(param)
+    optimizer.step()
+    for i, (key, master) in enumerate(zip(live, optimizer.state_dict()["cpu_masters"]["weights"]), 1):
+        assert torch.all(live[key] == i)
+        assert torch.equal(master, live[key])
+        assert torch.equal(state.ema_state[key], live[key])
+    assert torch.equal(state.ema_state["m.topology"], live["m.topology"])

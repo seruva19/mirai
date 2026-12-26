@@ -115,6 +115,64 @@ class InferenceSessionEquivalenceTests(unittest.TestCase):
 
         return _Pipeline()
 
+    def test_feature_cache_lifetime(self):
+        import gc
+        import weakref
+        from mirai.core.inference import session as runtime
+        from mirai.core.moe.runtime.expert_feature_cache import ExpertFeatureCache, ExpertFeatureCachePolicy
+        from mirai.core.training.preview import preview
+
+        cache = ExpertFeatureCache(ExpertFeatureCachePolicy(mode="branch"))
+        refs, stages = [], []
+
+        def populate():
+            pool = cache._entries.setdefault(1, [])
+            cache._store(pool, (), torch.ones(3), torch.arange(3), torch.ones(2), reuse_run=0)
+            entry = pool[0]
+            refs.extend(weakref.ref(t) for t in (entry.features, entry.expert_ids, entry.anchor))
+            cache.telemetry.layer("layer").visits += 1
+            self.assertEqual(cache.resident_entries, 1)
+
+        def denoise(**kwargs):
+            populate()
+            if kwargs["prompt"] == "fail":
+                raise RuntimeError("denoise interrupted")
+            return torch.ones(1, 2, 1, 2, 2), {}
+
+        def check(stage, result):
+            gc.collect()
+            self.assertEqual(cache.resident_entries, 0)
+            self.assertTrue(refs and all(ref() is None for ref in refs))
+            stages.append(stage)
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            _write_config(path)
+            session = runtime.InferenceSession.from_config(str(path), place_on_device=False)
+            session.use_native = True
+            session._expert_feature_cache = cache
+            output = path.with_suffix(".mp4")
+            with (
+                mock.patch.object(session, "_ensure_base_placement"),
+                mock.patch.object(session, "_validate_refine_request", return_value={"steps": 1}),
+                mock.patch.object(preview, "run_native_denoise_loop", side_effect=denoise),
+                mock.patch.object(session.pipeline, "refine_inference_latent", create=True,
+                                  side_effect=lambda **kw: check("refine", kw["base_latent"])),
+                mock.patch.object(runtime, "decode_pipeline_media", side_effect=lambda **kw: check("vae", output)),
+            ):
+                with self.subTest("exception"):
+                    with self.assertRaisesRegex(RuntimeError, "denoise interrupted"):
+                        session.generate(prompt="fail", out_path=output, **_RUN_KW)
+                    check("exception", None)
+                for _ in range(2):
+                    payload = session.generate(prompt="ok", out_path=output, refine={"steps": 1}, **_RUN_KW)
+                    snapshot = payload["expert_feature_cache"]
+                    self.assertEqual(snapshot["visits"], 1)
+                    self.assertEqual(snapshot["layers"]["layer"]["visits"], 1)
+                    self.assertEqual(snapshot["mode"], "branch")
+            self.assertEqual(stages, ["exception", "refine", "vae", "refine", "vae"])
+
     def test_refiner_partial_load_is_released(self) -> None:
         from mirai.core.models.lingbot_video.refiner import run_refine
 
@@ -1445,3 +1503,77 @@ class PagedInferenceLifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cli_decode_same_stem(tmp_path, monkeypatch):
+    import pytest
+    from scripts import infer
+    from mirai.core.inference import session
+
+    config = tmp_path / "config.toml"
+    _write_config(config)
+    latent = tmp_path / "sample.pt"
+    trainer = mock.Mock(side_effect=RuntimeError("trainer reached"))
+    monkeypatch.setattr(session, "Trainer", trainer)
+    for output in (latent.with_suffix(".mp4"), latent):
+        argv = ["infer", "--config", str(config), "--prompt", "test",
+                "--decode-latent", str(latent), "--out", str(output)]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(RuntimeError, match="trainer reached"):
+            infer.main()
+        monkeypatch.setattr(sys, "argv", [*argv, "--refine"])
+        with pytest.raises(ValueError, match="Inference path conflict"):
+            infer.main()
+    assert trainer.call_count == 2
+
+
+def test_cli_path_conflict(tmp_path, monkeypatch):
+    import pytest
+    from scripts import infer
+
+    load = mock.Mock(side_effect=AssertionError("model load reached"))
+    monkeypatch.setattr(infer.InferenceSession, "from_config", load)
+    source = tmp_path / "source.mp4"
+    source.touch()
+    output = tmp_path / "result.mp4"
+    alias = tmp_path / "alias.mp4"
+    try:
+        alias.symlink_to(source)
+    except OSError:
+        alias.hardlink_to(source)
+    for timings, trace in [
+        (source, None), (output.with_suffix(".pt"), None), (alias, None),
+        (output, None), (None, source), (alias, alias), (tmp_path / "same", tmp_path / "same"),
+    ]:
+        argv = ["infer", "--config", "config.toml", "--prompt", "test",
+                "--input-video", str(source), "--out", str(output)]
+        if timings:
+            argv.extend(["--timings-out", str(timings)])
+        if trace:
+            argv.extend(["--routing-trace-out", str(trace)])
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(ValueError, match="conflict"):
+            infer.main()
+    load.assert_not_called()
+
+
+def test_cli_config_paths_before_trainer(tmp_path, monkeypatch):
+    import pytest
+    from scripts import infer
+    from mirai.core.inference import session
+
+    config = tmp_path / "config.toml"
+    _write_config(config)
+    weights = tmp_path / "weights.pt"
+    with config.open("a", encoding="utf-8") as file:
+        file.write(f'path = "{weights.as_posix()}"\n')
+    trainer = mock.Mock(side_effect=AssertionError("trainer reached"))
+    monkeypatch.setattr(session, "Trainer", trainer)
+    for conflict in (weights, tmp_path / "result.mp4"):
+        monkeypatch.setattr(sys, "argv", [
+            "infer", "--config", str(config), "--prompt", "test",
+            "--out", str(tmp_path / "result.pt"), "--timings-out", str(conflict),
+        ])
+        with pytest.raises(ValueError, match="conflict"):
+            infer.main()
+    trainer.assert_not_called()

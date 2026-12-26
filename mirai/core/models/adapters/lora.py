@@ -24,6 +24,8 @@ from mirai.core.models.adapters.lora_allocation import lora_scale
 from mirai.core.models.adapters.lora_initialization import initialize_from_quantization_error
 from mirai.core.models.adapters.lora_initialization import initialize_from_principal_weight
 from mirai.core.models.adapters.lora_initialization import (
+    GA_SUFFIXES,
+    LoRAGACompensation,
     initialize_from_gradient_approximation,
 )
 from mirai.core.models.adapters.lora_initialization import initialize_lora_a
@@ -129,6 +131,9 @@ class LoRALinear(nn.Module):
         self._rank_schedule_scale = 1.0
         self._alpha_value: float | None = float(alpha)
         self._lora_init = validate_lora_initializer(init)
+        self._ga_compensation: LoRAGACompensation | None = None
+        if self._lora_init == "lora_ga":
+            self._ga_weight()
         self._lora_fa_hook: Any | None = None
         # Timestep-axis rank masks (T-LoRA schedule / timestep bands). Plain
         # attributes, not buffers: transient per-forward state set by the
@@ -190,12 +195,37 @@ class LoRALinear(nn.Module):
             ),
         )
 
+    def _ga_weight(self):
+        if (not isinstance(self.base, nn.Linear)
+                or not isinstance(self.base.weight, nn.Parameter)
+                or not self.base.weight.is_floating_point()
+                or self.base.weight.layout != torch.strided
+                or self.base.weight.shape != (self.out_features, self.in_features)):
+            raise ValueError("LoRA-GA requires an unpacked dense floating nn.Linear weight.")
+        return self.base.weight
+
+    def _replace_ga_compensation(self, incoming: LoRAGACompensation | None) -> None:
+        previous = self._ga_compensation
+        if previous is incoming or (
+            previous is not None and incoming is not None and previous.matches(incoming)
+        ):
+            return
+        weight = self._ga_weight()
+        prev_delta = previous.delta(weight) if previous is not None else None
+        incoming_delta = incoming.delta(weight) if incoming is not None else None
+        with torch.no_grad():
+            if prev_delta is not None:
+                weight.add_(prev_delta)
+            if incoming_delta is not None:
+                weight.sub_(incoming_delta)
+        self._ga_compensation = incoming
+
     def initialize_from_full_gradient(
         self, gradient: Any, *, stable_gamma: float
     ) -> None:
         if self._lora_init != "lora_ga":
             return
-        initialize_from_gradient_approximation(
+        compensation = initialize_from_gradient_approximation(
             lora_a=self.lora_a,
             lora_b=self.lora_b,
             base_weight=getattr(self.base, "weight"),
@@ -205,6 +235,7 @@ class LoRALinear(nn.Module):
             ),
             stable_gamma=float(stable_gamma),
         )
+        self._replace_ga_compensation(compensation)
         self.initialize_dora_magnitude()
 
     def initialize_dora_magnitude(self) -> None:
@@ -998,6 +1029,10 @@ def lora_state_dict(
         state[f"{name}.lora_a"] = module.lora_a.detach()
         state[f"{name}.lora_b"] = module.lora_b.detach()
         state[f"{name}.lora_alpha"] = module.lora_alpha.detach().reshape(1)
+        ga = module._ga_compensation
+        if ga is not None:
+            for suffix, value in zip(GA_SUFFIXES, (ga.a, ga.b, ga.scale), strict=True):
+                state[name + suffix] = value.clone()
         if bool(module.use_rslora):
             state[f"{name}{RSLORA_STATE_SUFFIX}"] = torch.ones(
                 1, dtype=torch.uint8, device=module.lora_a.device
@@ -1121,6 +1156,7 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
     staged_modules = {}
     missing: list[str] = []
     _known_suffixes = (
+        *GA_SUFFIXES,
         ".lora_a",
         ".lora_b",
         ".lora_alpha",
@@ -1186,6 +1222,13 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
                     f"DoRA state mismatch for '{name}': checkpoint "
                     f"use_dora={stored_dora}, configured use_dora={configured_dora}."
                 )
+            if any(name + suffix in state for suffix in GA_SUFFIXES):
+                if not isinstance(module, LoRALinear):
+                    raise ValueError("LoRA-GA requires dense LoRALinear targets.")
+                module._ga_weight()
+                module._ga_compensation = LoRAGACompensation.from_state(state, name, module)
+            elif isinstance(module, LoRALinear):
+                module._ga_compensation = None
             _validate_expert_layout(module, name, state)
             condenser_keys = (CONDENSER_A_SUFFIX, CONDENSER_B_SUFFIX, CONDENSER_ALPHA_SUFFIX)
             attached = getattr(module, "cond_a", None) is not None
@@ -1266,6 +1309,8 @@ def load_lora_state_dict(root: nn.Module, state: dict[str, Any]) -> None:
         )
     with torch.no_grad():
         for name, module in modules.items():
+            if isinstance(module, LoRALinear):
+                module._replace_ga_compensation(staged_modules[name]._ga_compensation)
             _commit_adapter(module, staged_modules[name])
 
 

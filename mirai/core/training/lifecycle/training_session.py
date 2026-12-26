@@ -17,6 +17,7 @@ from mirai.core.training.calibration.gora import maybe_initialize_gora
 from mirai.core.training.calibration.esft import maybe_initialize_esft
 from mirai.core.training.data.curriculum import CurriculumSchedule
 from mirai.core.training.lifecycle.session_components import build_training_runtime_components
+from mirai.core.training.observability.dispatch import close_step_callbacks
 from mirai.core.training.observability.events import TrainingEventBus
 from mirai.core.training.lifecycle.session_callbacks import build_session_callback_context
 from mirai.core.training.lifecycle.resume_validation import ResumeValidationResult
@@ -121,10 +122,7 @@ class TrainingSession:
         owner = getattr(self.optimizer, "_mirai_in_backward_experts", None)
         if owner is not None:
             owner.close()
-        for cb in self.callbacks:
-            close_cb = getattr(cb, "close", None)
-            if callable(close_cb):
-                close_cb()
+        close_step_callbacks(self.callbacks)
 
 
 def create_training_session(
@@ -176,6 +174,7 @@ def create_training_session(
         residency_strategy=str(getattr(trainer, "weight_residency_strategy", "disabled")),
         **({"preserve_native_parameter_dtypes": True} if preserve_native_parameter_dtypes else {}),
     )
+    trainer.objective.to(device=compute_device)
     if config.adapter.init_from and not resume_path:
         init_payload = load_adapter_payload(config.adapter.init_from)
         trainer.pipeline.load_adapter_state(

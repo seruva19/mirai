@@ -4712,3 +4712,10 @@ def test_local_audio_codec_and_joint_export(tmp_path, monkeypatch):
     assert loaded == [str(root)]
     pipeline.unload_audio_vae()
     assert pipeline._audio_vae is None
+
+
+@pytest.mark.parametrize("path", sorted(pathlib.Path("configs/magi2_preview").glob("*.toml")), ids=str)
+def test_shipped_attention(path):
+    model = load_config(path).model
+    if not model.params.family_params.get("attention_tile_size", 0):
+        assert model.attention_backend == "flex"

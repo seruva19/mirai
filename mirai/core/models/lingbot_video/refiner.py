@@ -409,10 +409,8 @@ class LingBotRefiner:
             total_blocks=len(units),
             blocks_to_swap=min(len(units), int(residency.blocks_to_swap)),
             mode=str(residency.mode),
-            # In inference this flag means "evict after the forward". There is
-            # no backward pass, so keeping it false would accumulate every
-            # streamed block on the device during the first model call.
-            block_swap_backward=True,
+            block_swap_backward=False,
+            offload_after_forward=True,
             block_residency_planner=str(residency.block_residency_planner),
             block_swap_prefetch_depth=int(residency.block_swap_prefetch_depth),
             block_residency_priority=str(residency.block_residency_priority),
@@ -551,27 +549,30 @@ def run_refine(
 
     # Base DiT was already released above (before the VAE stage).
     try:
-        refiner.load(
-            device=str(compute_device),
-            dtype=dtype,
-            residency=pipeline.refiner_residency_request(),
-            transformer_loader=pipeline.load_refiner_transformer,
-        )
         # (e) TEXT-ONLY conditioning, by contract. The base pass may feed the
         # condition image to the VLM text encoder via ``encode_conditioned_prompt``;
         # the refiner deliberately does not, and re-anchors frame 0 through
         # ``pin_condition`` instead. ``encode_prompt`` is the text-only hook.
         pipeline.load_text_encoder(device="cpu")
         try:
+            cpu = torch.device("cpu")
             context = _as_context_tensor(
-                pipeline.encode_prompt(prompt, device=str(compute_device)), compute_device
-            )
+                pipeline.encode_prompt(prompt, device=str(compute_device)), cpu
+            ).float()
             context_null = _as_context_tensor(
-                pipeline.encode_prompt(negative_prompt or "", device=str(compute_device)),
-                compute_device,
-            )
+                pipeline.encode_prompt(negative_prompt or "", device=str(compute_device)), cpu
+            ).float()
         finally:
             pipeline.offload_text_encoder()
+
+        refiner.load(
+            device=str(compute_device),
+            dtype=dtype,
+            residency=pipeline.refiner_residency_request(),
+            transformer_loader=pipeline.load_refiner_transformer,
+        )
+        context = context.to(compute_device)
+        context_null = context_null.to(compute_device)
 
         # (d) tail grid via the preview solver registry, restricted to [t_thresh, 0].
         sigmas = compute_refiner_sigmas(

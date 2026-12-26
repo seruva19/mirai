@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from mirai.core.models.adapters.lora_initialization import GA_SUFFIXES
 from mirai.core.models.adapters.dora import DORA_MAGNITUDE_SUFFIX
 from mirai.core.models.adapters.lora_allocation import RSLORA_STATE_SUFFIX
 
@@ -143,6 +144,12 @@ def _multi_lora_prefixes(payload: dict[str, Any]) -> list[str]:
     return sorted(prefixes)
 
 
+def _copy_ga_state(source, target, prefix, normalized_prefix):
+    for suffix in GA_SUFFIXES:
+        if prefix + suffix in source:
+            target[normalized_prefix + suffix] = source[prefix + suffix].detach().cpu().contiguous()
+
+
 def adapter_state_to_kohya(
     adapter_state: dict[str, Any], *, default_alpha: float = 1.0,
 ) -> dict[str, Any]:
@@ -159,6 +166,7 @@ def adapter_state_to_kohya(
             if a is None or b is None:
                 continue
             kohya_prefix = f"lora_unet.{prefix}"
+            _copy_ga_state(adapter_state, out, prefix, kohya_prefix)
             out[f"{kohya_prefix}{KOHYA_DOWN_SUFFIX}"] = _to_scalar_tensor(a) if not _is_tensor(a) else a.detach().cpu().contiguous()
             out[f"{kohya_prefix}{KOHYA_UP_SUFFIX}"] = _to_scalar_tensor(b) if not _is_tensor(b) else b.detach().cpu().contiguous()
             out[f"{kohya_prefix}.alpha"] = _to_scalar_tensor(alpha).reshape(1).detach().cpu().float() if torch is not None else alpha
@@ -197,6 +205,7 @@ def adapter_state_to_diffusers(
             magnitude = adapter_state.get(f"{prefix}{DORA_MAGNITUDE_SUFFIX}")
             if a is None or b is None:
                 continue
+            _copy_ga_state(adapter_state, out, prefix, f"unet.{prefix}")
             out[f"unet.{prefix}.lora_A.weight"] = _to_scalar_tensor(a) if not _is_tensor(a) else a.detach().cpu().float()
             out[f"unet.{prefix}.lora_B.weight"] = _to_scalar_tensor(b) if not _is_tensor(b) else b.detach().cpu().float()
             out[f"unet.{prefix}.alpha"] = _to_scalar_tensor(alpha).reshape(1).detach().cpu().float() if torch is not None else alpha
@@ -477,6 +486,7 @@ def normalize_adapter_state(
             )
             if a is None or b is None:
                 continue
+            _copy_ga_state(payload, out, prefix, normalized_prefix)
             out[f"{normalized_prefix}.lora_a"] = _to_scalar_tensor(a) if not _is_tensor(a) else a.detach().cpu().float()
             out[f"{normalized_prefix}.lora_b"] = _to_scalar_tensor(b) if not _is_tensor(b) else b.detach().cpu().float()
             if alpha is not None:

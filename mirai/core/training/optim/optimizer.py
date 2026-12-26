@@ -94,14 +94,21 @@ class CPUOffloadOptimizer(torch.optim.Optimizer):
     gradients cross the device boundary at each optimizer step.
     """
 
-    def __init__(self, optimizer: torch.optim.Optimizer) -> None:
+    def __init__(
+        self, optimizer: torch.optim.Optimizer, *, named_params: list[tuple[str, Any]] | None = None,
+    ) -> None:
         self._inner_optimizer = optimizer
+        names = {id(param): name for name, param in named_params or ()}
+        self._master_names: list[str | None] = []
         self._model_shadow_pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
         shadow_groups: list[dict[str, Any]] = []
         for group in optimizer.param_groups:
             shadow_group = {key: value for key, value in group.items() if key != "params"}
             shadows: list[torch.nn.Parameter] = []
-            for model_param in group["params"]:
+            group_names = group.get("param_names")
+            for index, model_param in enumerate(group["params"]):
+                name = group_names[index] if group_names is not None else names.get(id(model_param))
+                self._master_names.append(name)
                 shadow = torch.nn.Parameter(
                     model_param.detach().to(device="cpu", dtype=torch.float32).clone(),
                     requires_grad=True,
@@ -114,6 +121,12 @@ class CPUOffloadOptimizer(torch.optim.Optimizer):
         optimizer.param_groups = self.param_groups
         optimizer.state = self.state
         self._last_transfer_ops = 0
+
+    @torch.no_grad()
+    def rebind_master_parameters(self) -> None:
+        """Refresh FP32 masters after live initialization, before the first step."""
+        for model_param, shadow in self._model_shadow_pairs:
+            shadow.copy_(model_param)
 
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
@@ -152,13 +165,40 @@ class CPUOffloadOptimizer(torch.optim.Optimizer):
             elif model_param.grad is not None:
                 model_param.grad.zero_()
 
+    def state_dict(self) -> dict[str, Any]:
+        state = super().state_dict()
+        state["cpu_masters"] = {
+            "version": 1,
+            "names": list(self._master_names),
+            "weights": [shadow.detach().clone() for _, shadow in self._model_shadow_pairs],
+        }
+        return state
+
     @torch.no_grad()
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        super().load_state_dict(state_dict)
-        # Pipeline weights are restored before optimizer state. Optimizer state
-        # does not contain parameter values, so refresh the CPU masters here.
-        for model_param, shadow in self._model_shadow_pairs:
-            shadow.copy_(model_param.detach().to(device="cpu", dtype=torch.float32))
+        state = dict(state_dict)
+        if "cpu_masters" in state:
+            payload = state.pop("cpu_masters")
+            if not isinstance(payload, dict) or payload.get("version") != 1:
+                raise ValueError("Unsupported CPU master checkpoint version.")
+            if payload.get("names") != self._master_names:
+                raise ValueError("CPU master parameter names or order changed.")
+            weights = payload.get("weights")
+            if not isinstance(weights, list) or len(weights) != len(self._model_shadow_pairs):
+                raise ValueError("CPU master parameter count changed.")
+            for weight, (_, shadow) in zip(weights, self._model_shadow_pairs):
+                if (not isinstance(weight, torch.Tensor) or weight.dtype != torch.float32
+                        or weight.shape != shadow.shape):
+                    raise ValueError("Invalid CPU master parameter shape or dtype.")
+        else:
+            _log.warning("Checkpoint lacks FP32 CPU masters. Rebuilding from live parameters "
+                         "with possible precision loss.")
+            weights = [model.detach() for model, _ in self._model_shadow_pairs]
+
+        super().load_state_dict(state)
+        for weight, (model, shadow) in zip(weights, self._model_shadow_pairs):
+            shadow.copy_(weight)
+            model.copy_(shadow)
         self._inner_optimizer.param_groups = self.param_groups
         self._inner_optimizer.state = self.state
 
@@ -168,12 +208,14 @@ class CPUOffloadOptimizer(torch.optim.Optimizer):
         return value
 
 
-def build_cpu_offload_optimizer(optimizer: torch.optim.Optimizer) -> CPUOffloadOptimizer:
+def build_cpu_offload_optimizer(
+    optimizer: torch.optim.Optimizer, *, named_params: list[tuple[str, Any]] | None = None,
+) -> CPUOffloadOptimizer:
     if isinstance(optimizer, CPUOffloadOptimizer):
         return optimizer
     if optimizer.state:
         raise ValueError("CPU optimizer offload must be configured before the first update.")
-    return CPUOffloadOptimizer(optimizer)
+    return CPUOffloadOptimizer(optimizer, named_params=named_params)
 
 
 def _iter_optimizer_params(opt_params: Any) -> Any:
@@ -1033,6 +1075,6 @@ def offload_optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> int:
             continue
         for key, value in list(state.items()):
             if isinstance(value, torch.Tensor):
-                state[key] = value.detach().cpu().float()
+                state[key] = value.detach().cpu()
                 moved += 1
     return moved

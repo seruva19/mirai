@@ -18,6 +18,7 @@ from mirai.core.training.data.online import (
     pick_temporal_variant,
 )
 from mirai.core.training.data.curriculum import record_training_task
+from mirai.core.training.residency.device_placement import move_batch_to_device
 from mirai.core.training.training_policy import TrainingPolicySet
 
 try:
@@ -385,6 +386,8 @@ def evaluate_val_loss(
     batch_size: int,
     rng: random.Random,
     masked_loss: bool,
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
 ) -> float | None:
     if torch is None:  # pragma: no cover
         raise RuntimeError("Torch is required for validation loss evaluation.")
@@ -395,6 +398,20 @@ def evaluate_val_loss(
     total_loss = 0.0
     total_samples = 0
     effective_batch_size = max(1, int(batch_size))
+    groups = {}
+    for record in val_records:
+        shape = record.get("latent_shape")
+        if shape is None:
+            shape = record.get("shape")
+        if shape is None:
+            shape = torch.as_tensor(record["latent"]).shape
+        key = (str(record.get("bucket_id", "")), tuple(shape))
+        groups.setdefault(key, []).append(record)
+    batches = (
+        group[start : start + effective_batch_size]
+        for group in groups.values()
+        for start in range(0, len(group), effective_batch_size)
+    )
     validation_state = None
     begin_validation = getattr(trainer, "begin_validation", None)
     end_validation = getattr(trainer, "end_validation", None)
@@ -403,14 +420,15 @@ def evaluate_val_loss(
         validation_state = begin_validation()
     try:
         with torch.no_grad():
-            for start in range(0, len(val_records), effective_batch_size):
-                batch_records = val_records[start : start + effective_batch_size]
+            for batch_records in batches:
                 batch = build_batch_from_records(
                     batch_records,
                     masked_loss=masked_loss,
                     training_policies=getattr(trainer, "training_policies", None),
                     training=False,
                 )
+                if device is not None:
+                    batch = move_batch_to_device(batch, device=device, dtype=dtype)
                 if callable(compute_validation_loss):
                     loss = compute_validation_loss(batch)
                 else:

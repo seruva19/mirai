@@ -108,5 +108,95 @@ class GradientHarnessTests(unittest.TestCase):
         self.assertTrue(any(changed))
 
 
+def test_grouped_gradient_reductions():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from mirai.core.training.optim.gradients import (
+        clip_grad_norm_with_offload, compute_grad_norm_with_offload, has_non_finite_gradients,
+    )
+
+    class ScalarCounter(TorchDispatchMode):
+        reads = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default:
+                self.reads += 1
+            return func(*args, **(kwargs or {}))
+
+    params = []
+    for i in range(256):
+        grad = torch.arange(1, i % 7 + 3, dtype=(torch.float32, torch.bfloat16)[i % 2])
+        param = torch.nn.Parameter(torch.zeros_like(grad))
+        param.grad = grad
+        params.append(param)
+    expected = torch.cat([p.grad.double() for p in params]).norm().item()
+    counter = ScalarCounter()
+    with counter:
+        assert not has_non_finite_gradients(params)
+        norm = compute_grad_norm_with_offload(iter(params))
+        clipped = clip_grad_norm_with_offload(params, max_norm=2.0)
+    assert counter.reads == 3
+    assert abs(norm - expected) < 1e-10 and clipped == norm
+    for p in params:
+        original = torch.arange(1, p.numel() + 1, dtype=torch.float64)
+        torch.testing.assert_close(p.grad, (original * (2 / (expected + 1e-6))).to(p.dtype))
+    for bad in (float("inf"), float("nan")):
+        params[-1].grad[0] = bad
+        assert has_non_finite_gradients(params)
+
+
+def test_grouped_gradient_extremes_and_sparse():
+    from mirai.core.training.optim.gradients import (
+        clip_grad_norm_with_offload, compute_grad_norm_with_offload, has_non_finite_gradients,
+    )
+
+    p = torch.nn.Parameter(torch.zeros(2))
+    assert compute_grad_norm_with_offload([p]) == 0 and not has_non_finite_gradients([])
+    for size in (1e20, 1e30):
+        p.grad = torch.tensor([3 * size, 4 * size])
+        expected = p.grad.double().norm().item()
+        assert not has_non_finite_gradients([p])
+        assert abs(clip_grad_norm_with_offload([p], max_norm=5) / expected - 1) < 1e-12
+        torch.testing.assert_close(p.grad, torch.tensor([3., 4.]))
+    p.grad = None
+    p._mirai_cpu_grad = torch.tensor([3., 4.])
+    q = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+    q.grad = torch.tensor([12.], dtype=q.dtype)
+    assert clip_grad_norm_with_offload([p, q], max_norm=6.5) == 13
+    torch.testing.assert_close(p._mirai_cpu_grad, torch.tensor([1.5, 2.]))
+    assert q.grad.item() == 6
+    del p._mirai_cpu_grad
+    p.grad = torch.sparse_coo_tensor([[0, 0, 1]], [1., 2., 4.], (2,))
+    assert clip_grad_norm_with_offload([p], max_norm=2.5) == 5
+    torch.testing.assert_close(p.grad.to_dense(), torch.tensor([1.5, 2.]))
+
+
+def test_pinned_slots_reused_across_microbatches(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from mirai.core.training.optim import gradients
+
+    allocations = []
+    empty = torch.empty
+
+    def allocate(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            allocations.append(args)
+        return empty(*args, **kwargs)
+
+    stream = Mock()
+    monkeypatch.setattr(gradients, "training_cuda_copy_streams", lambda device: (stream, None))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(torch, "empty", allocate)
+    p = torch.nn.Parameter(torch.zeros(3))
+    transfers = PendingGradientOffload()
+    for i in range(16):
+        assert transfers.submit(p, torch.full((3,), i, dtype=torch.bfloat16))
+        transfers.finish()
+    assert len(allocations) == 1
+    torch.testing.assert_close(p._mirai_cpu_grad, torch.full((3,), 120.))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -314,10 +314,16 @@ class MaskDiTContractTests(unittest.TestCase):
             rope_lengths.append(int(pos_ids.shape[0]))
             return orig_rope(pos_ids)
 
+        pairs = []
+        pipeline.transformer._mirai_joint_aux_enabled = True
+        hook = pipeline.transformer.register_forward_hook(
+            lambda model, args, result: pairs.append(model._mirai_joint_aux_token_pairs)
+        )
         pipeline.transformer.rope.forward = _spy_rope
         try:
             pred = pipeline.forward(latents, timesteps, text_embeds, loss_mask=base_loss_mask)
         finally:
+            hook.remove()
             pipeline.transformer.rope.forward = orig_rope
 
         plan = pipeline._last_token_mask_plan
@@ -326,6 +332,15 @@ class MaskDiTContractTests(unittest.TestCase):
         # 4*2*2 = 16 visual tokens: 4 protected (frame 0) + 6 kept of 12 maskable = 10 kept.
         self.assertEqual(plan.num_kept_tokens, 10)
         self.assertEqual(rope_lengths, [10 + 3, 10 + 4])
+        total, previous, following = pairs[0]
+        self.assertEqual(total, 27)
+        expected = []
+        for offset, kept in zip((0, 13), plan.keep_indices.tolist(), strict=True):
+            for i, token in enumerate(kept):
+                if token + 4 in kept:
+                    expected.append((offset + i, offset + kept.index(token + 4)))
+        self.assertTrue(expected)
+        self.assertEqual(list(zip(previous.tolist(), following.tolist(), strict=True)), expected)
         self.assertEqual(tuple(pred.shape), tuple(latents.shape))
 
         # Unreduced masked loss normalized strictly by loss_mask.sum().

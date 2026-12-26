@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from mirai.core.training.evaluation.early_stop import EarlyStopState
-from mirai.core.training.optim.ema import init_ema_state
+from mirai.core.training.optim.ema import init_ema_state, normalize_ema_state
 from mirai.core.training.optim.posthoc_ema import (
     init_posthoc_ema_state,
     normalize_posthoc_ema_state,
@@ -112,14 +112,7 @@ def restore_training_run_state(
         rng.setstate(rng_state)
     restore_torch_rng_state(payload.get("torch_rng_state"))
     if bool(config.training.ema_enabled) and isinstance(payload.get("ema_state"), dict):
-        if torch is None:  # pragma: no cover
-            state.ema_state = dict(payload["ema_state"])
-        else:
-            state.ema_state = {
-                str(k): v.detach().cpu().float()
-                for k, v in payload["ema_state"].items()
-                if isinstance(v, torch.Tensor)
-            }
+        state.ema_state = normalize_ema_state(payload["ema_state"])
     if bool(config.training.posthoc_ema_enabled) and isinstance(
         payload.get("posthoc_ema_state"),
         dict,
@@ -168,7 +161,10 @@ def build_checkpoint_payload(
         "skipped_steps": int(state.skipped_steps),
         "consecutive_skipped_steps": int(state.consecutive_skipped_steps),
         "early_stop_state": state.early_stop_state.to_dict(),
-        "ema_state": state.ema_state if config.training.ema_enabled else None,
+        "ema_state": (
+            normalize_ema_state(state.ema_state)
+            if config.training.ema_enabled and state.ema_state is not None else None
+        ),
         "ema_decay": float(config.training.ema_decay),
         "posthoc_ema_state": (
             state.posthoc_ema_state

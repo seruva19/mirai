@@ -1213,6 +1213,7 @@ class Magi2Refiner:
             # Refinement is inference-only, so no backward window exists to
             # keep a block resident for.
             block_swap_backward=False,
+            offload_after_forward=True,
             block_residency_planner=str(residency.block_residency_planner),
             block_swap_prefetch_depth=int(residency.block_swap_prefetch_depth),
             block_residency_priority=str(residency.block_residency_priority),

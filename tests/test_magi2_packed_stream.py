@@ -774,3 +774,47 @@ def test_pingpong_learned_rotation(tmp_path, monkeypatch, fmt, fused):
                                    full.materialize_segment(key, 0, 3, **args))
     finally:
         c.close()
+
+
+@pytest.mark.parametrize("marker", [1, 2])
+def test_unprofiled_replica(tmp_path, marker, monkeypatch):
+    from contextlib import nullcontext
+    from io import BytesIO
+    import json
+    from safetensors.torch import save_file
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+    primary = tmp_path / "weights.safetensors"
+    mirror = tmp_path / "mirror" / primary.name
+    mirror.parent.mkdir()
+    for path, value in ((primary, 1), (mirror, marker)):
+        save_file({"w": torch.tensor([value])}, path)
+    assert primary.stat().st_size == mirror.stat().st_size
+    index = tmp_path / "model.index.json"
+    index.write_text(json.dumps({
+        "weight_map": {"w": primary.name},
+        "shard_replicas": {primary.name: ["mirror/" + primary.name]},
+    }))
+    sources = {path: BytesIO(path.read_bytes()) for path in (primary, mirror)}
+    monkeypatch.setattr(
+        "mirai.core.models.compressed_weights.packed.packed_stream.PackedShardReader",
+        sources.__getitem__,
+    )
+    warning = pytest.warns(RuntimeWarning, match="SHA256 mismatch") if marker != 1 else nullcontext()
+    with warning, StreamingPackedTensorMapping(index) as reader:
+        assert reader._replica_validation_bytes == 2 * primary.stat().st_size
+        if marker != 1:
+            assert not reader._replica_readers
+            assert reader._replica_dispatcher is None
+        else:
+            assert reader._replica_dispatcher.plan is None
+            # Simulate distinct SSDs on a single test volume.
+            reader._shard_candidates[primary.name] = tuple(
+                (dev, path, source) for dev, (_, path, source)
+                in enumerate(reader._shard_candidates[primary.name])
+            )
+        with reader._select_shard_reader(primary.name, 4096) as busy:
+            assert busy is sources[primary]
+            with reader._select_shard_reader(primary.name, 8) as selected:
+                assert selected is sources[mirror if marker == 1 else primary]
+                assert selected.getvalue() == sources[primary].getvalue()

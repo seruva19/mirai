@@ -324,3 +324,31 @@ def test_bucket_ema_uses_only_history_and_roundtrips():
     resumed.train()
     torch.testing.assert_close(reduce(resumed, 4.0), reduce(objective, 4.0))
     assert resumed.state_dict() == objective.state_dict()
+
+
+def test_session_places_uncertainty_before_optimizer():
+    from unittest.mock import Mock, patch
+
+    from mirai.core.training.lifecycle import training_session as lifecycle
+
+    register_builtin_components()
+    config = _tiny_testbed_config()
+    config.training.loss_weighting = "adaptive_uncertainty"
+    trainer = Trainer(config)
+    config.memory.trainable_parameter_offload = True
+    trainer.trainable_parameter_offload = True
+    head = trainer.objective._adaptive_weighting
+    head.half()
+    device = torch.device("meta")
+    with patch.multiple(
+        lifecycle, Trainer=Mock(return_value=trainer),
+        resolve_compute_device=Mock(return_value=device),
+        place_pipeline_on_device=Mock(), ensure_cache_artifacts_for_training=Mock(),
+        build_session_artifact_context=Mock(), resolve_training_batch_schema=Mock(side_effect=StopIteration),
+    ), unittest.TestCase().assertRaises(StopIteration):
+        lifecycle.create_training_session(config=config, config_path="", runtime_policy_notes=[], output_dir=".")
+    assert next(iter(trainer.pipeline.get_trainable_parameters())).device.type == "cpu"
+    assert all(t.device == device and t.dtype == torch.float32
+               for t in (*head.parameters(), *head.buffers()))
+    optimizer = build_training_runtime_components(trainer=trainer, config=config).optimizer_result.optimizer
+    assert any(p is head.output_weight for group in optimizer.param_groups for p in group["params"])

@@ -80,6 +80,54 @@ def initialize_from_principal_weight(
             )
 
 
+GA_SUFFIXES = (".lora_ga_init_a", ".lora_ga_init_b", ".lora_ga_scale")
+
+
+@dataclass(frozen=True, eq=False)
+class LoRAGACompensation:
+    """Immutable CPU factors of the update subtracted from the dense base."""
+
+    a: torch.Tensor
+    b: torch.Tensor
+    scale: torch.Tensor
+
+    @classmethod
+    def capture(cls, a, b, scale) -> LoRAGACompensation:
+        return cls(
+            a.detach().to(device="cpu", dtype=torch.float32, copy=True),
+            b.detach().to(device="cpu", dtype=torch.float32, copy=True),
+            torch.tensor([scale], dtype=torch.float64, device="cpu"),
+        )
+
+    @classmethod
+    def from_state(cls, state, name, module) -> LoRAGACompensation | None:
+        keys = [name + suffix for suffix in GA_SUFFIXES]
+        if not any(key in state for key in keys):
+            return None
+        a, b, scale = (state.get(key) for key in keys)
+        if (
+            not all(isinstance(t, torch.Tensor) and t.is_floating_point()
+                    and t.layout == torch.strided and torch.isfinite(t).all()
+                    for t in (a, b, scale))
+            or a.ndim != 2 or b.ndim != 2
+            or a.shape != module.lora_a.shape or b.shape != module.lora_b.shape
+            or scale.shape != (1,) or scale.item() <= 0
+        ):
+            raise ValueError(f"Invalid LoRA-GA compensation for '{name}'.")
+        return cls.capture(a, b, scale.item())
+
+    def matches(self, other: LoRAGACompensation) -> bool:
+        return (torch.equal(self.scale, other.scale) and torch.equal(self.a, other.a)
+                and torch.equal(self.b, other.b))
+
+    def delta(self, weight):
+        delta = self.b.to(weight.device) @ self.a.to(weight.device)
+        result = delta.mul_(self.scale.item()).to(weight.dtype)
+        if not torch.isfinite(result).all():
+            raise ValueError("Non-finite LoRA-GA compensation delta.")
+        return result
+
+
 def initialize_from_gradient_approximation(
     *,
     lora_a: Any,
@@ -88,7 +136,7 @@ def initialize_from_gradient_approximation(
     gradient: Any,
     scale: float,
     stable_gamma: float,
-) -> None:
+) -> LoRAGACompensation:
     """LoRA-GA A2rBr initialization from an averaged full-weight gradient."""
     if torch is None:  # pragma: no cover
         raise RuntimeError("LoRA-GA initialization requires torch.")
@@ -109,12 +157,7 @@ def initialize_from_gradient_approximation(
     with torch.no_grad():
         lora_a.copy_(a.to(device=lora_a.device, dtype=lora_a.dtype))
         lora_b.copy_(b.to(device=lora_b.device, dtype=lora_b.dtype))
-        delta = lora_b.detach().float() @ lora_a.detach().float()
-        base_weight.sub_(
-            (delta * resolved_scale).to(
-                device=base_weight.device, dtype=base_weight.dtype
-            )
-        )
+        return LoRAGACompensation.capture(lora_a, lora_b, resolved_scale)
 
 
 def register_lora_initializer(

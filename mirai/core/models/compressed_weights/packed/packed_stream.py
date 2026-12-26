@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import warnings
 import time
 import os
 from collections import deque
@@ -819,25 +820,40 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         paths = chain(shard_paths.values(), chain.from_iterable(raw_replicas.values()))
         self._io_affinity = worker_affinity("IO", devices=(p.stat().st_dev for p in paths if p.is_file()))
         self._replica_validation_bytes = 0
-        if plan is not None:
+        if plan is not None and not raw_replicas:
+            raise ValueError("replica_io requires shard_replicas.")
+        if raw_replicas:
             from mirai.core.lineage import sha256_file
 
-            if not raw_replicas:
-                raise ValueError("replica_io requires shard_replicas.")
             for name, replicas in raw_replicas.items():
                 if name not in shard_paths or not replicas:
                     raise ValueError("Invalid replica_io shard.")
-                lanes = {plan.lane_id(shard_paths[name])}
-                original = sha256_file(shard_paths[name])
-                self._replica_validation_bytes += shard_paths[name].stat().st_size
+                primary = shard_paths[name]
+                lanes = {plan.lane_id(primary)} if plan is not None else set()
+                original = sha256_file(primary)
+                self._replica_validation_bytes += primary.stat().st_size
+                admitted = []
                 for replica in replicas:
-                    lane = plan.lane_id(replica)
-                    if lane in lanes:
-                        raise ValueError("Duplicate replica_io lane for one shard.")
-                    lanes.add(lane)
-                    if sha256_file(replica) != original:
-                        raise ValueError("replica_io requires byte-identical shard replicas.")
-                    self._replica_validation_bytes += replica.stat().st_size
+                    if plan is not None:
+                        lane = plan.lane_id(replica)
+                        if lane in lanes:
+                            raise ValueError("Duplicate replica_io lane for one shard.")
+                        lanes.add(lane)
+                    try:
+                        digest = sha256_file(replica)
+                        self._replica_validation_bytes += replica.stat().st_size
+                    except OSError:
+                        if plan is not None:
+                            raise
+                        warnings.warn(f"Skipping unreadable shard replica: {replica}", RuntimeWarning, stacklevel=2)
+                        continue
+                    if digest != original:
+                        if plan is not None:
+                            raise ValueError("replica_io requires byte-identical shard replicas.")
+                        warnings.warn(f"Skipping shard replica with SHA256 mismatch: {replica}", RuntimeWarning, stacklevel=2)
+                        continue
+                    admitted.append(replica)
+                raw_replicas[name] = tuple(admitted)
         try:
             for name, shard_path in shard_paths.items():
                 primary_dev, reader = _open_shard_reader(shard_path)

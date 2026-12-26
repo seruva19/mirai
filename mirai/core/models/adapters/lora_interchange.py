@@ -44,6 +44,7 @@ from mirai.core.models.adapters.expert_condenser import CONDENSER_A_SUFFIX
 from mirai.core.models.adapters.expert_condenser import CONDENSER_ALPHA_SUFFIX
 from mirai.core.models.adapters.expert_condenser import CONDENSER_B_SUFFIX
 from mirai.core.models.adapters.dora import DORA_MAGNITUDE_SUFFIX
+from mirai.core.models.adapters.lora_initialization import GA_SUFFIXES
 from mirai.core.models.adapters.sparse_expert_export import MASK_SUFFIX
 from mirai.core.models.adapters.sparse_expert_export import SPARSE_A_SUFFIX
 from mirai.core.models.adapters.sparse_expert_export import SPARSE_B_SUFFIX
@@ -150,6 +151,7 @@ def _group_fused(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list
     unknown: list[str] = []
     # Longest-suffix-first so ``.lora_a_selected`` beats ``.lora_a`` etc.
     ordered = (
+        *((suffix, suffix) for suffix in GA_SUFFIXES),
         (SPARSE_A_SUFFIX, "a_sel"),
         (SPARSE_B_SUFFIX, "b_sel"),
         (SPARSE_IDS_SUFFIX, "ids"),
@@ -231,6 +233,15 @@ def _emit_unfused_group(out: dict[str, Any], name: str, parts: dict[str, Any]) -
     _emit_condenser_passthrough(out, name, parts)
 
 
+def _copy_ga_compensation(out, name, parts):
+    if not any(suffix in parts for suffix in GA_SUFFIXES):
+        return
+    if not all(suffix in parts for suffix in GA_SUFFIXES):
+        raise LoRAInterchangeError(f"Incomplete LoRA-GA compensation for '{name}'.")
+    for suffix in GA_SUFFIXES:
+        out[name + suffix] = _clone(parts[suffix])
+
+
 def _emit_unfused_linear(
     out: dict[str, Any], name: str, parts: dict[str, Any], alpha: Any
 ) -> None:
@@ -243,6 +254,7 @@ def _emit_unfused_linear(
             f"Adapter '{name}' rank mismatch: lora_a rows {int(a.shape[0])} != "
             f"lora_b cols {int(b.shape[1])}."
         )
+    _copy_ga_compensation(out, name, parts)
     out[f"{name}{UNFUSED_A_SUFFIX}"] = _clone(a)
     out[f"{name}{UNFUSED_B_SUFFIX}"] = _clone(b)
     if alpha is not None:
@@ -382,6 +394,7 @@ def _group_unfused(
             continue
         matched = False
         for suffix, part in (
+            *((suffix, suffix) for suffix in GA_SUFFIXES),
             (MASK_SUFFIX, "mask"),
             (SPARSE_IDS_SUFFIX, "ids"),
             (CONDENSER_ALPHA_SUFFIX, "cond_alpha"),
@@ -460,6 +473,7 @@ def _emit_fused_linear(out: dict[str, Any], name: str, parts: dict[str, Any]) ->
             f"Adapter '{name}' rank mismatch: lora_A rows {int(a.shape[0])} != "
             f"lora_B cols {int(b.shape[1])}."
         )
+    _copy_ga_compensation(out, name, parts)
     out[f"{name}{FUSED_A_SUFFIX}"] = _clone(a)
     out[f"{name}{FUSED_B_SUFFIX}"] = _clone(b)
     if "alpha" in parts:

@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from mirai.core.models.adapters.lora_initialization import GA_SUFFIXES
 from mirai.core.persistence.checkpoints import load_checkpoint, save_checkpoint
 
 try:
@@ -80,7 +81,7 @@ def _split_state(
     static: dict[str, Any] = {}
     for key, value in state.items():
         name = str(key)
-        if isinstance(value, torch.Tensor) and torch.is_floating_point(value):
+        if isinstance(value, torch.Tensor) and torch.is_floating_point(value) and not name.endswith(GA_SUFFIXES):
             floating[name] = value.detach().cpu().float().clone()
         elif isinstance(value, torch.Tensor):
             static[name] = value.detach().cpu().clone()

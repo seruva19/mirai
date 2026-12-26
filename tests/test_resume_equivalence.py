@@ -16,6 +16,121 @@ except ModuleNotFoundError:  # pragma: no cover
 
 @unittest.skipIf(torch is None, "torch not installed")
 class ResumeEquivalenceTests(unittest.TestCase):
+    def test_ema_checkpoint_metadata(self):
+        import random
+        from unittest.mock import Mock
+        from mirai.config.schema import TrainingConfig
+        from mirai.core.persistence.checkpoints import save_checkpoint, load_checkpoint
+        from mirai.core.training.lifecycle.session_state import (
+            build_checkpoint_payload, init_training_run_state, restore_training_run_state,
+        )
+        from mirai.core.training.optim.ema import update_ema_state
+
+        config = TrainingConfig()
+        config.training.ema_enabled = True
+        key = "__mirai_adapter_lineage__"
+        live = {
+            "weight": torch.tensor([1.], dtype=torch.bfloat16),
+            key: torch.tensor([1, 2], dtype=torch.uint8),
+            "__mirai_magi2_pruning_digest__": torch.tensor([4], dtype=torch.uint8),
+            "a.topology": torch.tensor([1., 2.], dtype=torch.float64),
+            "a.schema_version": 2, "label": "adapter", "ids": torch.tensor([3]),
+        }
+        trainer = Mock(training_policies=None)
+        trainer.pipeline.state_dict.return_value = live
+        trainer.state_dict.return_value = {}
+        trainer.strategy.get_checkpoint_metadata.return_value = {}
+        state = init_training_run_state(trainer=trainer, config=config)
+        rng = random.Random(7)
+        payload = build_checkpoint_payload(
+            step=1, trainer=trainer, optimizer=trainer, scheduler=trainer, rng=rng,
+            state=state, config=config, manifest_sha256="",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ema.pt"
+            save_checkpoint(path, payload)
+            restore_training_run_state(state=state, payload=load_checkpoint(path), rng=rng, config=config)
+        live["weight"].fill_(3.)
+        updated = update_ema_state(state.ema_state, live, decay=0.5)
+        torch.testing.assert_close(updated["weight"], torch.tensor([2.]))
+        for name, value in live.items():
+            if name != "weight":
+                if torch.is_tensor(value):
+                    torch.testing.assert_close(updated[name], value, atol=0, rtol=0)
+                else:
+                    self.assertEqual(updated[name], value)
+        live[key][0] += 1
+        with self.assertRaisesRegex(ValueError, "Adapter lineage changed"):
+            update_ema_state(updated, live, decay=0.5)
+
+    def test_offload_master_resume(self):
+        from mirai.core.persistence.checkpoints import save_checkpoint, load_checkpoint
+        from mirai.core.training.optim.optimizer import CPUOffloadOptimizer
+
+        def make():
+            p = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+            return p, CPUOffloadOptimizer(torch.optim.AdamW([p], lr=0.00045, weight_decay=0.))
+
+        def advance(p, opt, count):
+            for _ in range(count):
+                p.grad = torch.ones_like(p)
+                opt.step()
+
+        reference, uninterrupted = make()
+        advance(reference, uninterrupted, 5)
+        for threshold in (1, 100000):
+            with self.subTest(threshold=threshold), tempfile.TemporaryDirectory() as tmp:
+                p, opt = make()
+                advance(p, opt, 1)
+                path = Path(tmp) / "state.pt"
+                save_checkpoint(path, {"optimizer_state": opt.state_dict()}, shard_threshold_bytes=threshold)
+                restored, resumed = make()
+                restored.detach().copy_(p.detach())
+                resumed.load_state_dict(load_checkpoint(path)["optimizer_state"])
+                advance(restored, resumed, 4)
+                self.assertTrue(torch.equal(uninterrupted.param_groups[0]["params"][0],
+                                            resumed.param_groups[0]["params"][0]))
+                self.assertTrue(torch.equal(reference, restored))
+
+    def test_offload_master_binding_and_validation(self):
+        from mirai.core.training.optim.optimizer import build_cpu_offload_optimizer
+
+        p = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+        opt = build_cpu_offload_optimizer(torch.optim.AdamW([p]), named_params=[("weight", p)])
+        snapshot = opt.state_dict()
+        p.detach().zero_()
+        opt.load_state_dict(snapshot)
+        self.assertTrue(torch.equal(p, torch.ones_like(p)))
+        for key, value in (("names", ["other"]), ("version", 0), ("weights", []),
+                           ("weights", [torch.zeros(3)]), ("weights", [p.detach()])):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "CPU master"):
+                opt.load_state_dict({
+                    **snapshot, "cpu_masters": {**snapshot["cpu_masters"], key: value},
+                })
+
+    def test_offload_master_legacy(self):
+        from mirai.core.training.optim.optimizer import CPUOffloadOptimizer
+
+        p = torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+        legacy = torch.optim.AdamW([p]).state_dict()
+        opt = CPUOffloadOptimizer(torch.optim.AdamW([p]))
+        p.detach().fill_(2.)
+        with self.assertLogs("mirai.core.training.optim.optimizer", level="WARNING"):
+            opt.load_state_dict(legacy)
+        torch.testing.assert_close(opt.param_groups[0]["params"][0], p.float())
+
+    def test_offload_state_types(self):
+        from mirai.core.training.optim.optimizer import offload_optimizer_state_to_cpu
+
+        p = torch.nn.Parameter(torch.ones(1))
+        opt = torch.optim.AdamW([p])
+        buffers = {str(dt): torch.ones(2, dtype=dt)
+                   for dt in (torch.uint8, torch.int64, torch.bfloat16, torch.float16)}
+        opt.state[p].update(buffers)
+        offload_optimizer_state_to_cpu(opt)
+        for name, value in buffers.items():
+            torch.testing.assert_close(opt.state[p][name], value)
+
     def _assert_state_tree_equal(self, left, right, *, path: str = "root") -> None:
         if torch.is_tensor(left) or torch.is_tensor(right):
             self.assertTrue(
@@ -319,3 +434,143 @@ class ResumeEquivalenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_lora_ga_resume_export_and_replacement(tmp_path):
+    from mirai.core.models.adapters.lora import LoRALinear, load_lora_state_dict, lora_state_dict
+    from mirai.core.persistence.checkpoints import load_checkpoint, save_checkpoint
+    from mirai.core.training.adapters import (
+        load_adapter_payload, normalize_adapter_state, save_kohya_adapter_safetensors,
+        save_diffusers_adapter_safetensors,
+    )
+    from mirai.core.training.optim.ema import normalize_ema_state, update_ema_state
+    from mirai.core.models.adapters.lora_interchange import fuse_lora_state_dict, unfuse_lora_state_dict
+    from mirai.core.training.lifecycle.session_resume import apply_resume_checkpoint
+    from mirai.core.training.lifecycle.session_state import init_training_run_state
+    from mirai.config.schema import TrainingConfig
+    from types import SimpleNamespace
+    import random
+
+    x = torch.eye(4)
+
+    def fresh(init="kaiming"):
+        base = torch.nn.Linear(4, 4, bias=False).requires_grad_(False)
+        base.weight.copy_(x)
+        model = torch.nn.Sequential(LoRALinear(base, rank=1, alpha=2, init=init))
+        return model, torch.optim.SGD([model[0].lora_a, model[0].lora_b], lr=0.01, momentum=0.9)
+
+    def step(model, optimizer):
+        optimizer.zero_grad()
+        model(x).sum().backward()
+        optimizer.step()
+
+    source, opt = fresh("lora_ga")
+    gradient = torch.diag(torch.tensor([4., 3., 2., 1.]))
+    original = source(x).detach()
+    source[0].initialize_from_full_gradient(gradient, stable_gamma=16)
+    assert torch.equal(source(x), original)
+    ema = normalize_ema_state(lora_state_dict(source))
+    step(source, opt)
+    expected = source(x).detach()
+    state = lora_state_dict(source)
+    path = save_checkpoint(tmp_path / "ga.pt", {"adapter_state": state})
+    restored, _ = fresh()
+    load_lora_state_dict(restored, load_checkpoint(path)["adapter_state"])
+    assert torch.equal(restored(x), expected)
+
+    resumed, resumed_opt = fresh("lora_ga")
+    config = TrainingConfig()
+    config.adapter.lora_init = "lora_ga"
+    trainer = SimpleNamespace(
+        pipeline=resumed,
+        load_state_dict=lambda saved: load_lora_state_dict(resumed, saved["pipeline"]),
+    )
+    checkpoint = save_checkpoint(tmp_path / "resume.pt", {
+        "trainer_state": {"pipeline": state}, "optimizer_state": opt.state_dict(), "global_step": 1,
+    }, shard_threshold_bytes=1)
+    for _ in range(2):
+        result = apply_resume_checkpoint(
+            resume_path=str(checkpoint), config=config, trainer=trainer, optimizer=resumed_opt,
+            scheduler=None, rng=random.Random(1),
+            run_state=init_training_run_state(trainer=trainer, config=config),
+            dataset_snapshot_id="", cache_snapshot_id="", model_snapshot_id="",
+        )
+        assert result.run_state.global_step == 1
+        assert torch.equal(resumed(x), expected)
+
+    from mirai.core.training.optim.posthoc_ema import init_posthoc_ema_state, update_posthoc_ema_state
+
+    posthoc = init_posthoc_ema_state(ema, profile_stds=[0.05, 0.1])
+    posthoc = update_posthoc_ema_state(posthoc, state, next_step=1)
+    updated = update_ema_state(ema, state, decay=0.93)
+    for suffix in ("lora_ga_init_a", "lora_ga_init_b", "lora_ga_scale"):
+        key = "0." + suffix
+        assert torch.equal(updated[key], state[key])
+        assert updated[key].dtype == state[key].dtype
+        assert torch.equal(posthoc["static_state"][key], state[key])
+    with unittest.TestCase().assertRaisesRegex(ValueError, "structural metadata"):
+        update_ema_state(ema, {**state, key: state[key] * 2}, decay=0.93)
+    for save in (save_kohya_adapter_safetensors, save_diffusers_adapter_safetensors):
+        file = save(tmp_path / (save.__name__ + ".safetensors"), adapter_state=state,
+                    rank=1, alpha=2, target_modules=["0"], model_path="")
+        restored, _ = fresh()
+        load_lora_state_dict(restored, normalize_adapter_state(load_adapter_payload(file)))
+        assert torch.equal(restored(x), expected)
+
+    converted = fuse_lora_state_dict(unfuse_lora_state_dict(state))
+    assert set(converted) == set(state)
+    assert all(torch.equal(value, converted[key]) for key, value in state.items())
+    step(source, opt)
+    step(resumed, resumed_opt)
+    assert torch.equal(source(x), resumed(x))
+    other, _ = fresh("lora_ga")
+    other[0].initialize_from_full_gradient(gradient.flip(0), stable_gamma=16)
+    load_lora_state_dict(resumed, lora_state_dict(other))
+    assert torch.equal(resumed(x), other(x))
+    plain, _ = fresh()
+    plain_state = lora_state_dict(plain)
+    assert set(plain_state) == {"0.lora_a", "0.lora_b", "0.lora_alpha"}
+    load_lora_state_dict(resumed, plain_state)
+    assert torch.equal(resumed(x), plain(x))
+    assert set(lora_state_dict(resumed)) == set(plain_state)
+
+
+def test_lora_ga_overflow_preserves_compensation():
+    import pytest
+    from mirai.core.models.adapters.lora import LoRALinear, load_lora_state_dict, lora_state_dict
+
+    base = torch.nn.Linear(2, 2)
+    model = torch.nn.Sequential(LoRALinear(base, rank=1, alpha=1, init="lora_ga"))
+    model[0].initialize_from_full_gradient(torch.eye(2), stable_gamma=16)
+    previous = model[0]._ga_compensation
+    before = base.weight.detach().clone()
+    state = lora_state_dict(model)
+    state["0.lora_ga_init_a"] = torch.tensor([[2.0**70, 0]])
+    state["0.lora_ga_init_b"] = torch.tensor([[2.0**70], [0]])
+    state["0.lora_ga_scale"] = torch.ones(1)
+    with pytest.raises(ValueError, match="Non-finite LoRA-GA compensation delta"):
+        load_lora_state_dict(model, state)
+    assert torch.equal(base.weight, before)
+    assert model[0]._ga_compensation is previous
+
+
+def test_lora_ga_rejects_compressed_and_incomplete_state():
+    import pytest
+    from mirai.core.models.adapters.lora import LoRALinear, load_lora_state_dict, lora_state_dict
+    from mirai.core.models.compressed_weights import CompressedLinear
+
+    base = torch.nn.Linear(4, 4)
+    packed = CompressedLinear(base)
+    with pytest.raises(ValueError, match="LoRA-GA"):
+        LoRALinear(packed, rank=1, alpha=1, init="lora_ga")
+    source = torch.nn.Sequential(LoRALinear(base, rank=1, alpha=1, init="lora_ga"))
+    source[0].initialize_from_full_gradient(torch.eye(4), stable_gamma=16)
+    state = lora_state_dict(source)
+    target = torch.nn.Sequential(LoRALinear(packed, rank=1, alpha=1))
+    with pytest.raises(ValueError, match="LoRA-GA"):
+        load_lora_state_dict(target, state)
+    before = base.weight.detach().clone()
+    state.pop("0.lora_ga_init_a")
+    with pytest.raises(ValueError, match="LoRA-GA"):
+        load_lora_state_dict(source, state)
+    assert torch.equal(base.weight, before)

@@ -147,6 +147,7 @@ class CheckpointSaver:
         save_every_n_steps: int,
         build_payload: Callable[[int], dict[str, Any]],
         on_checkpoint_saved: Callable[[int, Path], None] | None = None,
+        run_id: str = "",
         policy: CheckpointPolicy | None = None,
         async_checkpoint: bool = False,
         async_checkpoint_max_gib: float = 0.0,
@@ -157,6 +158,8 @@ class CheckpointSaver:
         self.policy = policy or CheckpointPolicy.from_save_interval(save_every_n_steps)
         self.save_every_n_steps = self.policy.save_every_n_steps
         self.build_payload = build_payload
+        self.run_id = run_id
+        self._last_save: tuple[str, int] | None = None
         self.last_checkpoint_path = ""
         self.on_checkpoint_saved = on_checkpoint_saved
         limit = int(float(async_checkpoint_max_gib) * 1024**3) if async_checkpoint else 0
@@ -174,12 +177,12 @@ class CheckpointSaver:
         self._pending_notification: tuple[int, Path] | None = None
         self.reserve_snapshot: Callable[[int], Callable[[], None]] | None = None
 
-    def _finish_pending(self) -> None:
+    def flush(self) -> None:
         if self._async_writer is None or self._pending_notification is None:
             return
         step, path = self._pending_notification
-        self._pending_notification = None
         self._async_writer.wait()
+        self._pending_notification = None
         self.last_checkpoint_path = str(path)
         if self.on_checkpoint_saved is not None:
             self.on_checkpoint_saved(step, path)
@@ -188,21 +191,26 @@ class CheckpointSaver:
         _ = metrics
         if not self.policy.should_save(step):
             return
+        key = (self.run_id, int(step))
+        self.flush()
+        if key == self._last_save:
+            return
         path = self.policy.checkpoint_path(self.output_dir, step)
-        self._finish_pending()
         payload = self.build_payload(step)
         if self._async_writer is not None:
             self._async_writer.submit(self.policy, path, payload, reserve_snapshot=self.reserve_snapshot)
             self._pending_notification = (int(step), path)
+            self._last_save = key
         else:
             self.policy.save(path, payload)
+            self._last_save = key
             self.last_checkpoint_path = str(path)
             if self.on_checkpoint_saved is not None:
                 self.on_checkpoint_saved(int(step), path)
 
     def close(self) -> None:
         try:
-            self._finish_pending()
+            self.flush()
         finally:
             if self._async_writer is not None:
                 self._async_writer.close()

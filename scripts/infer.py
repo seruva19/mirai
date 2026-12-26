@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from mirai.core.inference.session import InferenceSession
+from mirai.core.inference.session import InferenceSession, validate_inference_paths
 from mirai.core.models.providers import resolve_family_generation_defaults
 
 # Family-agnostic fallbacks. They apply only to a model family that declares no
@@ -391,6 +391,36 @@ def main() -> int:
     config_path = str(args.config).strip()
     decode_latent_path = str(args.decode_latent).strip()
     timings_out_path = str(args.timings_out).strip()
+    routing_trace_out = str(args.routing_trace_out).strip()
+
+    def validate_paths(cfg=None):
+        inference = cfg.inference if cfg is not None else None
+        references = args.reference_image
+        if references is None:
+            references = inference.reference_images if inference else ()
+        artifacts = []
+        if cfg is not None:
+            from dataclasses import fields
+
+            for section in (cfg.model.params, cfg.memory, cfg.inference):
+                artifacts.extend(
+                    getattr(section, field.name) for field in fields(section)
+                    if field.name.endswith("_path")
+                )
+        validate_inference_paths(
+            inputs=(
+                config_path, args.checkpoint, adapter_path, decode_latent_path,
+                args.input_video, args.input_image, *references,
+                args.input_audio or (inference.input_audio if inference else ""),
+                cfg.model.path if cfg is not None else "", *artifacts,
+            ),
+            out_path=Path(args.out),
+            sidecars=(timings_out_path, routing_trace_out),
+            writes_latent=not decode_latent_path or bool(args.refine),
+            task=args.task or (inference.task if inference else None),
+        )
+
+    validate_paths()
     collect_timings = bool(timings_out_path)
     # Per-phase wall times (seconds). Left at 0.0 for phases a given run skips
     # (e.g. decode_latent skips the denoise phase).
@@ -417,7 +447,6 @@ def main() -> int:
         }
     if collect_timings and torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    routing_trace_out = str(args.routing_trace_out).strip()
     routing_trace_stride = 1
     session: InferenceSession | None = None
     try:
@@ -429,6 +458,7 @@ def main() -> int:
         session = InferenceSession.from_config(
             config_path,
             checkpoint=str(args.checkpoint),
+            validate_paths=validate_paths,
             adapter=adapter_path,
             lora_format=str(args.lora_format),
             lora_scale=float(args.lora_scale),
