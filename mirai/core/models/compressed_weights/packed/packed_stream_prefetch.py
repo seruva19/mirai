@@ -420,28 +420,22 @@ class PackedCudaSlotTransfer:
     def borrow(self):
         import torch
 
-        if self.slot_lease is not None:
-            try:
-                consumer = torch.cuda.current_stream(self.tensor.device)
-                consumer.wait_event(self.ready)
-                self.slot_lease.finish_on(consumer)
-                yield self.tensor
-            finally:
-                self.release()
-            return
-        consumer = torch.cuda.current_stream(self.tensor.device)
+        owner = self.producer
         try:
+            consumer = torch.cuda.current_stream(self.tensor.device)
             consumer.wait_event(self.ready)
+            if self.slot_lease is not None:
+                self.slot_lease.finish_on(consumer)
+            owner = consumer
             yield self.tensor
-        finally:
-            try:
+            if self.slot_lease is None:
                 consumed = torch.cuda.Event()
                 consumed.record(consumer)
                 self.producer.wait_event(consumed)
-            except Exception:
-                consumer.synchronize()
-                self.release()
-                raise
+        except BaseException:
+            owner.synchronize()
+            raise
+        finally:
             self.release()
 
 

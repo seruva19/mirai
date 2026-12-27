@@ -744,3 +744,68 @@ def test_session_topology_before_optimizer_and_ema(monkeypatch, tmp_path):
     run("")
     updated = update_ema_state(states[-1].ema_state, pipeline.state_dict(), decay=0.9)
     assert updated["rows"].shape == (2, 3)
+
+
+def test_sharded_stream_hash_and_aliases(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from safetensors import safe_open
+    from safetensors.torch import save, save_file
+    from mirai.core.persistence.checkpoints import save_checkpoint, load_checkpoint
+
+    base = torch.arange(12, dtype=torch.float32)
+    values = [base, base, base[2:6], base.reshape(3, 4).T, base.view(torch.int32), base[1:2:2],
+              torch.tensor(5), torch.empty(0), torch.ones(3, dtype=torch.bfloat16),
+              torch.arange(1100000, dtype=torch.int32)]
+    original_open = Path.open
+    original_clone = torch.Tensor.clone
+    clones = []
+
+    def guard(path, mode="r", *args, **kwargs):
+        if path.suffix == ".safetensors":
+            assert mode == "wb"
+        return original_open(path, mode, *args, **kwargs)
+
+    def header_only(tensors):
+        assert all(tensor.nbytes == 0 for tensor in tensors.values())
+        return save(tensors)
+
+    def clone(tensor, *args, **kwargs):
+        clones.append(tensor.data_ptr())
+        return original_clone(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("safetensors.torch.save", header_only)
+        patch.setattr(Path, "open", guard)
+        patch.setattr(torch.Tensor, "clone", clone)
+        path = save_checkpoint(tmp_path / "run.pt", {"values": values},
+                               shard_threshold_bytes=1, shard_size_bytes=1024)
+    assert values[-1].data_ptr() not in clones
+    bundle, = tmp_path.glob("run.pt.bundle-*")
+    records = json.loads((bundle / "manifest.json").read_text())["shards"]
+    assert len(records) == 2
+    for record in records:
+        shard = bundle / record["file"]
+        data = shard.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == record["sha256"]
+        expected = {key: values[int(key.split("_")[1])].contiguous().clone() for key in record["tensor_keys"]}
+        reference = tmp_path / "reference.safetensors"
+        save_file(expected, str(reference))
+        assert data == reference.read_bytes()
+        with safe_open(str(shard), framework="pt") as handle:
+            for key, tensor in expected.items():
+                torch.testing.assert_close(handle.get_tensor(key), tensor)
+    restored = load_checkpoint(path)["values"]
+    torch.testing.assert_close(restored, values)
+    assert restored[0].data_ptr() != restored[1].data_ptr()
+
+
+def test_shard_materializes_negative_view(tmp_path):
+    from safetensors.torch import load_file
+    from mirai.core.persistence.checkpoints import _write_tensor_shard
+
+    value = torch.tensor([1 + 2j]).conj().imag
+    assert value.is_neg() and value.is_contiguous()
+    path = tmp_path / "view.safetensors"
+    _write_tensor_shard(path, {"value": value})
+    torch.testing.assert_close(load_file(path)["value"], torch.tensor([-2.0]))

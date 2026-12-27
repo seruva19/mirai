@@ -318,3 +318,29 @@ def test_sampler_graph_matches_native_trajectory_and_drains_on_failure(monkeypat
                    if type(m) is native.CoreMultiHeadMoE)
     finally:
         binding.close()
+
+
+def test_sampler_step_checks_all_static_values_together(monkeypatch):
+    from mirai.core.models.magi2_preview.sampler_graph import _CapturedLayout, _Layout, native
+
+    x = torch.zeros(4, 2)
+    offsets = torch.tensor([0, 4], dtype=torch.int32)
+    packed = (x, x.clone(), torch.zeros(4), native.VarlenHandler(offsets, offsets.clone(), 4, 4), None)
+    captured = _CapturedLayout(_Layout.from_packed(packed), packed[1].clone(), packed[2].clone(),
+                               x.clone(), None, None, offsets.clone(), offsets.clone())
+    reads = []
+    original = torch.Tensor.__bool__
+
+    def observe(value):
+        reads.append(value)
+        return original(value)
+
+    monkeypatch.setattr(torch.Tensor, "__bool__", observe)
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda *_: pytest.fail("unexpected host copy"))
+    step = captured.validate_step(packed)
+    assert step.x is x and len(reads) == 1
+    for field in (packed[1], packed[2], offsets, packed[3].cu_seqlens_k):
+        field[0] += 1
+        with pytest.raises(RuntimeError, match="layout changed"):
+            captured.validate_step(packed)
+        field[0] -= 1

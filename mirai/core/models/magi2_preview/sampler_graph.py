@@ -53,17 +53,30 @@ class _Layout:
 
     @classmethod
     def from_packed(cls, packed: tuple[Any, ...]) -> _Layout:
-        x, coords, modalities, varlen, time_values = packed
-        if type(varlen) is not native.VarlenHandler:
-            raise ValueError("MAGI sampler graph requires native attention boundaries.")
+        varlen = packed[3]
         return cls(
-            _metadata(x), None if time_values is None else _metadata(time_values),
-            _metadata(coords), _metadata(modalities),
-            _metadata(varlen.cu_seqlens_q), _metadata(varlen.cu_seqlens_k),
+            *cls.schema(packed),
             tuple(varlen.cu_seqlens_q.detach().cpu().tolist()),
             tuple(varlen.cu_seqlens_k.detach().cpu().tolist()),
             varlen.max_seqlen_q, varlen.max_seqlen_k,
         )
+
+    @staticmethod
+    def schema(packed):
+        x, coords, modalities, varlen, time_values = packed
+        if type(varlen) is not native.VarlenHandler:
+            raise ValueError("MAGI sampler graph requires native attention boundaries.")
+        return (
+            _metadata(x), None if time_values is None else _metadata(time_values),
+            _metadata(coords), _metadata(modalities),
+            _metadata(varlen.cu_seqlens_q), _metadata(varlen.cu_seqlens_k),
+        )
+
+
+@dataclass(frozen=True)
+class _SamplerStep:
+    x: torch.Tensor
+    time: torch.Tensor | None
 
 
 @dataclass
@@ -74,6 +87,24 @@ class _CapturedLayout:
     x: torch.Tensor
     time: torch.Tensor | None
     graph: Magi2PreparedTransformerGraph
+    q_offsets: torch.Tensor
+    k_offsets: torch.Tensor
+
+    def validate_step(self, packed) -> _SamplerStep:
+        x, coords, modalities, varlen, time = packed
+        layout = self.layout
+        expected = (layout.activation, layout.time, layout.coords, layout.modalities,
+                    layout.q_metadata, layout.k_metadata)
+        if (_Layout.schema(packed) != expected or varlen.max_seqlen_q != layout.max_q
+                or varlen.max_seqlen_k != layout.max_k):
+            raise RuntimeError("MAGI sampler graph input layout changed during sampling.")
+        comparisons = (
+            coords.eq(self.coords).all(), modalities.eq(self.modalities).all(),
+            varlen.cu_seqlens_q.eq(self.q_offsets).all(), varlen.cu_seqlens_k.eq(self.k_offsets).all(),
+        )
+        if not bool(torch.stack([check.to(x.device) for check in comparisons]).all()):
+            raise RuntimeError("MAGI sampler graph input layout changed during sampling.")
+        return _SamplerStep(x, time)
 
 
 class Magi2SamplerGraph:
@@ -181,7 +212,10 @@ class Magi2SamplerGraph:
                 activation_backend=self.binding.activation_backend, staging=self._staging,
             )
             graph.capture()
-        captured = _CapturedLayout(layout, coords_copy, modalities_copy, static_x, static_time, graph)
+        captured = _CapturedLayout(
+            layout, coords_copy, modalities_copy, static_x, static_time, graph,
+            varlen.cu_seqlens_q.detach().clone(), varlen.cu_seqlens_k.detach().clone(),
+        )
         self._layouts[kind] = captured
         return captured
 
@@ -209,18 +243,17 @@ class Magi2SamplerGraph:
             captured = self._layouts.get(kind)
             if captured is None:
                 captured = self._create(packed, caller, kind)
-            elif (_Layout.from_packed(packed) != captured.layout
-                  or not torch.equal(coords, captured.coords)
-                  or not torch.equal(modalities, captured.modalities)):
-                raise RuntimeError("MAGI sampler graph input layout changed during sampling.")
+                step = _SamplerStep(x, time_values)
+            else:
+                step = captured.validate_step(packed)
             for value in (x, coords, modalities, varlen.cu_seqlens_q, varlen.cu_seqlens_k, time_values):
                 if value is not None:
                     value.record_stream(self._stream)
             self._stream.wait_stream(caller)
             with torch.cuda.stream(self._stream):
-                captured.x.copy_(x)
+                captured.x.copy_(step.x)
                 if captured.time is not None:
-                    captured.time.copy_(time_values)
+                    captured.time.copy_(step.time)
                 output = captured.graph.replay(source_epoch=0, output_stream=caller)
             return self.proxy.process_output(output)
 

@@ -253,3 +253,51 @@ def test_config_validation_and_unsupported_combinations():
     ):
         with pytest.raises(ConfigError):
             TrainingConfig.from_dict({"inference": inference})
+
+
+@pytest.mark.parametrize("kv_heads", [8, 2])
+def test_batched_sparse_selection_matches_independent_packed_heads(monkeypatch, kv_heads):
+    from mirai.core.inference import sparse_cache_coupling as sparse
+
+    rng = torch.Generator().manual_seed(19)
+    q = torch.randn(43, 8, 4, generator=rng)
+    k, v = (torch.randn(43, kv_heads, 4, generator=rng) for _ in range(2))
+    v[1::2] += 100
+    samples = []
+    expected = torch.empty_like(q)
+    for start in range(2):
+        ids = torch.arange(start, len(q), 2)
+        samples.append(BasaSample(ids[:-2], ids[-2:], ids[-2:-1], (1, 1, len(ids)-2)))
+        keys = ids[:-1].split(4)
+        for rows in ids.split(4):
+            for h in range(8):
+                g = h // (8 // kv_heads)
+                scores = q[rows, h] @ k[ids[:-1], g].T / 2
+                mass = torch.stack([x.sum() for x in scores.softmax(-1).split(4, -1)])
+                order = mass.argsort(descending=True, stable=True)
+                count = int((mass[order].cumsum(0) < .68 * mass.sum()).sum()) + 1
+                keep = torch.cat([keys[i] for i in order[:count]])
+                expected[rows, h] = (q[rows, h] @ k[keep, g].T / 2).softmax(-1) @ v[keep, g]
+
+    calls = []
+    reads = []
+    def dispatch(query, *args, **kwargs):
+        calls.append(query.shape[0])
+        return dispatch_attention(query, *args, **kwargs)
+
+    monkeypatch.setattr(sparse, "dispatch_attention", dispatch)
+    for name in ("item", "tolist", "__bool__"):
+        original = getattr(torch.Tensor, name)
+        def record(self, method=original):
+            reads.append(method)
+            return method(self)
+        monkeypatch.setattr(torch.Tensor, name, record)
+    controller = SparseCacheCoupling(SparseCachePolicy(mode="losa", mass=.68, block_size=4))
+    layout = BasaLayout(tuple(samples), len(q))
+    controller._begin("cond", "anchor")
+    controller.attention(q, k, v, layout=layout, layer=0, backend="auto")
+    controller._begin("cond", "sparse")
+    actual = controller.attention(q, k, v, layout=layout, layer=0, backend="auto")
+    assert len(calls) <= 22 and max(calls) > 1
+    assert len(reads) <= 16
+    torch.testing.assert_close(actual, expected, atol=3e-5, rtol=1e-5)

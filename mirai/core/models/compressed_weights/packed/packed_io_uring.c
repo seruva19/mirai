@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <time.h>
 
 #define MIRAI_FIXED_BYTES (2U * 1024U * 1024U)
@@ -352,23 +354,79 @@ uint32_t mirai_uring_queue_depth(void *handle)
     return ((struct mirai_ring *)handle)->queue_depth;
 }
 
+int mirai_uring_is_ready(void *handle)
+{
+    struct mirai_ring *state = handle;
+    return state != NULL && state->ready;
+}
+
+static int quiesce_failed(struct mirai_ring *state, int error)
+{
+    /* Never submit again: the published SQ tail may contain unaccepted entries.
+       Wait only for accepted operations, including earlier rolling submissions. */
+    state->ready = 0;
+    while (state->inflight_ops) {
+        struct io_uring_cqe *cqe = NULL;
+        int rc = io_uring_wait_cqe(&state->ring, &cqe);
+        if (rc == -EINTR)
+            continue;
+        if (rc < 0 || !cqe)
+            break;
+        io_uring_cqe_seen(&state->ring, cqe);
+        state->inflight_ops--;
+    }
+    if (state->buffers_registered && io_uring_unregister_buffers(&state->ring) == 0)
+        state->buffers_registered = 0;
+    io_uring_queue_exit(&state->ring);
+    return error;
+}
+
+static int flush_prepared(struct mirai_ring *state, uint32_t count)
+{
+    const struct timespec pause = {.tv_nsec = 1000000L};
+    uint32_t submitted = 0;
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        int rc = io_uring_submit(&state->ring);
+        if (rc > 0) {
+            uint32_t accepted = (uint32_t)rc;
+            if (accepted > count - submitted)
+                accepted = count - submitted;
+            submitted += accepted;
+            state->inflight_ops += accepted;
+        }
+        /* SQPOLL can advance the shared head even when the wakeup failed. */
+        if (state->ring.flags & IORING_SETUP_SQPOLL) {
+            unsigned queued = io_uring_sq_ready(&state->ring);
+            if (queued < count - submitted) {
+                state->inflight_ops += count - submitted - queued;
+                submitted = count - queued;
+            }
+        }
+        if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
+            return quiesce_failed(state, rc);
+        if (submitted == count)
+            return (int)count;
+        if (rc <= 0)
+            nanosleep(&pause, NULL);
+    }
+    return quiesce_failed(state, -ETIMEDOUT);
+}
+
 static int submit_and_wait(struct mirai_ring *state)
 {
-    int rc = io_uring_submit(&state->ring);
-    if (rc == 1) {
-        struct io_uring_cqe *completion;
-        do {
-            rc = io_uring_wait_cqe(&state->ring, &completion);
-        } while (rc == -EINTR);
-        if (rc == 0) {
-            rc = completion->res;
-            io_uring_cqe_seen(&state->ring, completion);
-            return rc;
-        }
-    }
-    io_uring_queue_exit(&state->ring);
-    state->ready = 0;
-    return rc < 0 ? rc : -EIO;
+    int rc = flush_prepared(state, 1);
+    if (rc < 0)
+        return rc;
+    struct io_uring_cqe *completion;
+    do {
+        rc = io_uring_wait_cqe(&state->ring, &completion);
+    } while (rc == -EINTR);
+    if (rc < 0)
+        return quiesce_failed(state, rc);
+    rc = completion->res;
+    io_uring_cqe_seen(&state->ring, completion);
+    state->inflight_ops--;
+    return rc;
 }
 
 int mirai_uring_read(void *handle, int fd, void *buffer, unsigned length,
@@ -396,27 +454,6 @@ int mirai_uring_read_fixed(void *handle, int fd, unsigned length, uint64_t offse
         return -EBUSY;
     io_uring_prep_read_fixed(sqe, fd, state->fixed_buffer, length, offset, 0);
     return submit_and_wait(state);
-}
-
-/* A flushed SQE may still be visible to SQPOLL after a zero return.
-   Retry the published tail only, never prepare the same operation twice. */
-static int flush_prepared(struct mirai_ring *state, uint32_t count)
-{
-    const struct timespec pause = {.tv_nsec = 1000000L};
-    uint32_t submitted = 0;
-    for (unsigned attempt = 0; attempt < 64; ++attempt) {
-        int rc = io_uring_submit(&state->ring);
-        if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
-            return rc;
-        if (rc > 0)
-            submitted += (uint32_t)rc;
-        if (submitted >= count ||
-            ((state->ring.flags & IORING_SETUP_SQPOLL) && io_uring_sq_ready(&state->ring) == 0))
-            return (int)count;
-        if (rc <= 0)
-            nanosleep(&pause, NULL);
-    }
-    return -ETIMEDOUT;
 }
 
 int mirai_uring_submit_batch(
@@ -456,7 +493,7 @@ int mirai_uring_submit_batch(
         const struct mirai_uring_read_op *op = ops + index;
         struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
         if (sqe == NULL)
-            return -EBUSY;
+            return quiesce_failed(state, -EBUSY);
         if (use_fixed)
             io_uring_prep_read_fixed(sqe, op->fd, op->buffer, op->length, op->offset, op->slot_index);
         else
@@ -465,14 +502,7 @@ int mirai_uring_submit_batch(
         if (op->ioprio != 0)
             sqe->ioprio = packed_ioprio(op->ioprio);
     }
-    int rc = flush_prepared(state, count);
-    if (rc < 0) {
-        io_uring_queue_exit(&state->ring);
-        state->ready = 0;
-    } else {
-        state->inflight_ops += count;
-    }
-    return rc;
+    return flush_prepared(state, count);
 }
 
 int mirai_uring_finish_batch(void *handle, struct mirai_uring_read_op *ops, uint32_t count)
@@ -524,19 +554,11 @@ int mirai_uring_read_batch(void *handle, struct mirai_uring_read_op *ops, uint32
         int submitted = mirai_uring_submit_batch(handle, ops + start, wave, use_fixed);
         if (submitted < 0)
             return submitted;
-        if (submitted != (int)wave) {
-            if (submitted > 0)
-                mirai_uring_finish_batch(handle, ops + start, (uint32_t)submitted);
-            io_uring_queue_exit(&state->ring);
-            state->ready = 0;
-            return -EIO;
-        }
+        if (submitted != (int)wave)
+            return quiesce_failed(state, -EIO);
         int finished = mirai_uring_finish_batch(handle, ops + start, wave);
-        if (finished < 0) {
-            io_uring_queue_exit(&state->ring);
-            state->ready = 0;
-            return finished;
-        }
+        if (finished < 0)
+            return quiesce_failed(state, finished);
     }
     return 0;
 }
@@ -714,7 +736,7 @@ int mirai_uring_submit_rolling(void *handle, const struct mirai_uring_rolling_op
         const struct mirai_uring_read_op *op = &ops[i].read;
         struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
         if (!sqe)
-            return -EBUSY;
+            return quiesce_failed(state, -EBUSY);
         if (ops[i].fixed_buf)
             io_uring_prep_read_fixed(sqe, op->fd, op->buffer, op->length, op->offset, op->slot_index);
         else
@@ -725,10 +747,7 @@ int mirai_uring_submit_rolling(void *handle, const struct mirai_uring_rolling_op
         if (op->ioprio)
             sqe->ioprio = packed_ioprio(op->ioprio);
     }
-    int rc = flush_prepared(state, count);
-    if (rc >= 0)
-        state->inflight_ops += count;
-    return rc;
+    return flush_prepared(state, count);
 }
 
 int mirai_uring_submit_one(
@@ -746,8 +765,12 @@ int mirai_uring_submit_one(
 int mirai_uring_quiesce(void *handle)
 {
     struct mirai_ring *state = handle;
-    if (!state || !state->ready || !state->buffers_registered)
-        return -EIO;
+    if (!state)
+        return -EINVAL;
+    if (!state->ready)
+        return state->buffers_registered || state->inflight_ops ? -EIO : 0;
+    if (!state->buffers_registered)
+        return 0;
     /* Unregistration waits for every reference to the external slab. */
     int rc = io_uring_unregister_buffers(&state->ring);
     if (rc == 0)
@@ -871,7 +894,9 @@ int mirai_uring_readv_contiguous(
 
     /* Issue IORING_OP_READV only when the ring is quiescent so CQEs cannot collide with batch ops. */
     struct mirai_ring *state = handle;
-    if (state != NULL && state->ready && state->inflight_ops == 0
+    if (state != NULL && !state->ready)
+        return -EIO;
+    if (state != NULL && state->inflight_ops == 0
             && io_uring_cq_ready(&state->ring) == 0 && io_uring_sq_ready(&state->ring) == 0
             && io_uring_sq_space_left(&state->ring) > 0) {
         struct io_uring_sqe *sqe = io_uring_get_sqe(&state->ring);
@@ -880,76 +905,22 @@ int mirai_uring_readv_contiguous(
             io_uring_prep_readv(sqe, fd, iov, (unsigned)iovcnt, offset);
             sqe->user_data = readv_tag;
             int sub = flush_prepared(state, 1);
-            if (sub < 0) {
-                /* Tear down ring synchronously so no stranded SQE can touch caller buffers after return. */
-                if (state->registered_fd_count > 0) {
-                    io_uring_unregister_files(&state->ring);
-                    state->registered_fd_count = 0;
-                }
-                if (state->buffers_registered) {
-                    io_uring_unregister_buffers(&state->ring);
-                    state->buffers_registered = 0;
-                }
-                io_uring_queue_exit(&state->ring);
-                state->ready = 0;
-                state->inflight_ops = 0;
+            if (sub < 0)
                 return sub;
-            }
             for (;;) {
                 struct io_uring_cqe *cqe = NULL;
                 int ret = io_uring_wait_cqe(&state->ring, &cqe);
                 if (ret == -EINTR)
                     continue;
-                if (ret < 0 || cqe == NULL || cqe->user_data != readv_tag) {
-                    int err = (ret < 0) ? ret : ((cqe == NULL) ? -EIO : -EPROTO);
-                    /* Attempt async cancel + drain for readv_tag; if anything fails, teardown ring
-                       synchronously (close(ring_fd) waits for all kernel buffer refs to complete). */
-                    int drained = 0;
-                    struct io_uring_sqe *cancel_sqe = io_uring_get_sqe(&state->ring);
-                    if (cancel_sqe != NULL) {
-                        const uint64_t cancel_tag = readv_tag ^ UINT64_C(0x00FF000000000000);
-                        io_uring_prep_cancel(cancel_sqe, (void *)(uintptr_t)readv_tag, 0);
-                        cancel_sqe->user_data = cancel_tag;
-                        if (flush_prepared(state, 1) >= 0) {
-                            for (int drain_iter = 0; drain_iter < 64; ++drain_iter) {
-                                struct io_uring_cqe *dcqe = NULL;
-                                int dret = io_uring_wait_cqe(&state->ring, &dcqe);
-                                if (dret == -EINTR)
-                                    continue;
-                                if (dret < 0 || dcqe == NULL)
-                                    break;
-                                uint64_t dtag = dcqe->user_data;
-                                if (dtag == readv_tag) {
-                                    io_uring_cqe_seen(&state->ring, dcqe);
-                                    drained = 1;
-                                    break;
-                                }
-                                if (dtag == cancel_tag) {
-                                    io_uring_cqe_seen(&state->ring, dcqe);
-                                    continue;
-                                }
-                                /* Foreign CQE remains unconsumed; abort drain and tear down ring safely. */
-                                break;
-                            }
-                        }
-                    }
-                    if (!drained) {
-                        if (state->registered_fd_count > 0) {
-                            io_uring_unregister_files(&state->ring);
-                            state->registered_fd_count = 0;
-                        }
-                        if (state->buffers_registered) {
-                            io_uring_unregister_buffers(&state->ring);
-                            state->buffers_registered = 0;
-                        }
-                        io_uring_queue_exit(&state->ring);
-                        state->ready = 0;
-                        state->inflight_ops = 0;
-                    }
-                    return err;
+                if (ret < 0 || !cqe)
+                    return quiesce_failed(state, ret < 0 ? ret : -EIO);
+                if (cqe->user_data != readv_tag) {
+                    io_uring_cqe_seen(&state->ring, cqe);
+                    return quiesce_failed(state, -EPROTO);
                 }
                 int res = cqe->res;
                 io_uring_cqe_seen(&state->ring, cqe);
+                state->inflight_ops--;
                 if (res == (int)expected)
                     return res;
                 if (res < 0 && res != -EINTR && res != -EOPNOTSUPP && res != -EINVAL)

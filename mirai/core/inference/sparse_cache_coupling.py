@@ -64,10 +64,35 @@ class _Block:
 
 
 @dataclass(frozen=True)
+class _Bucket:
+    query_length: int
+    key_length: int
+    rows: torch.Tensor
+    selected: torch.Tensor
+
+
+@dataclass(frozen=True)
 class _Mask:
     metadata: tuple
     indices: tuple[tuple[torch.Tensor, torch.Tensor], ...]
-    blocks: tuple[_Block, ...]
+    selections: tuple[tuple[_Bucket, ...], ...]
+    block_size: int
+
+    @property
+    def blocks(self) -> tuple[_Block, ...]:
+        """Materialize the per-head diagnostic view only on explicit inspection."""
+        blocks = []
+        for (q, k), plan in zip(self.indices, self.selections, strict=True):
+            keys = k.split(self.block_size)
+            choices = {}
+            for bucket in plan:
+                choices.update(zip(bucket.rows.tolist(), bucket.selected.tolist(), strict=True))
+            queries = q.split(self.block_size)
+            heads = len(choices) // len(queries)
+            for i, rows in enumerate(queries):
+                selected = tuple(tuple(choices[i * heads + h]) for h in range(heads))
+                blocks.append(_Block(rows, keys, selected))
+        return tuple(blocks)
 
 
 @dataclass
@@ -212,37 +237,95 @@ def _select_mask(query, key, indices, metadata, policy):
                 or bool((k_indices < 0).any()) or bool((k_indices >= key.shape[0]).any())
                 or not bool(torch.isin(k_indices, q_indices).all())):
             raise ValueError("Sparse-cache keys must be distinct legal keys from their sample.")
-        key_blocks = tuple(block.detach().clone() for block in k_indices.split(policy.block_size))
-        for q_block in q_indices.split(policy.block_size):
-            chosen = []
-            for head in range(query.shape[1]):
-                kv_head = head // (query.shape[1] // key.shape[1])
-                q = query.index_select(0, q_block)[:, head].float()
-                k = key.index_select(0, k_indices)[:, kv_head].float()
-                probabilities = torch.softmax(q @ k.T * (query.shape[-1] ** -0.5), dim=-1)
-                if not bool(torch.isfinite(probabilities).all()):
-                    raise ValueError("Sparse-cache dense attention probabilities must be finite.")
-                masses = torch.stack([part.sum() for part in probabilities.split(
-                    [int(block.numel()) for block in key_blocks], dim=-1)])
-                masses = masses / masses.sum()
-                order = torch.argsort(masses, descending=True, stable=True)
-                count = min(len(key_blocks), int(torch.searchsorted(
-                    masses[order].cumsum(0), masses.new_tensor(policy.mass)).item()) + 1)
-                chosen.append(tuple(int(index) for index in order[:count].tolist()))
-            blocks.append(_Block(q_block.detach().clone(), key_blocks, tuple(chosen)))
+        blocks.append(_select_sample(query, key, q_indices, k_indices, policy))
     saved = tuple((q.detach().clone(), k.detach().clone()) for q, k in indices)
-    return _Mask(metadata, saved, tuple(blocks))
+    return _Mask(metadata, saved, tuple(blocks), policy.block_size)
+
+
+# Bound temporary scores and expanded KV rows independently of clip length.
+_TILE_ELEMENTS = 16 * 1024 * 1024
+
+
+@torch.no_grad()
+def _select_sample(query, key, queries, keys, policy):
+    size = policy.block_size
+    heads, width = query.shape[1:]
+    group = heads // key.shape[1]
+    rows = torch.arange(math.ceil(len(queries) / size) * heads, device=query.device)
+    offsets = torch.arange(min(size, len(queries)), device=query.device)
+    tile = max(1, _TILE_ELEMENTS // (len(keys) * max(len(offsets), width)))
+    orders, lengths = [], []
+    finite = []
+    for batch in rows.split(tile):
+        positions = (batch // heads)[:, None] * size + offsets
+        head = batch % heads
+        q = query[queries[positions.clamp_max(len(queries) - 1)], head[:, None]].float()
+        k = key[keys[None, :], (head // group)[:, None]].float()
+        scores = torch.bmm(q, k.transpose(1, 2)) * (width ** -0.5)
+        probs = scores.softmax(-1).masked_fill_((positions >= len(queries)).unsqueeze(-1), 0)
+        if len(keys) % size and len(keys) > size:
+            probs = torch.nn.functional.pad(probs, (0, -len(keys) % size))
+        mass = probs.unflatten(-1, (-1, min(size, len(keys)))).sum((1, 3))
+        finite.append(torch.isfinite(mass).all())
+        mass = mass / mass.sum(-1, keepdim=True)
+        order = mass.argsort(dim=-1, descending=True, stable=True)
+        cumulative = mass.gather(1, order).cumsum(-1)
+        counts = ((cumulative < policy.mass).sum(-1) + 1).clamp_max(order.size(1))
+        # A partial last KV block can occur anywhere in the retained prefix.
+        padding = -len(keys) % size
+        length = counts * size
+        if padding:
+            tail_rank = (order == order.size(1) - 1).long().argmax(-1)
+            length = length - padding * (tail_rank < counts)
+        lengths.append(length)
+        orders.append(order.int())
+    if not bool(torch.stack(finite).all()):
+        raise ValueError("Sparse-cache dense attention probabilities must be finite.")
+
+    # Group exact sequence lengths so even mask-free backends see only legal tokens.
+    q_lengths = (len(queries) - (rows // heads) * size).clamp_max(size)
+    stride = len(keys) + 1
+    codes, rows = (q_lengths * stride + torch.cat(lengths)).sort()
+    unique, frequencies = codes.unique_consecutive(return_counts=True)
+    order = torch.cat(orders)
+    buckets = []
+    start = 0
+    for code, count in torch.stack((unique, frequencies), 1).tolist():
+        q_len, k_len = divmod(code, stride)
+        batch = rows[start:start + count]
+        selected = order[:, :math.ceil(k_len / size)].index_select(0, batch)
+        buckets.append(_Bucket(q_len, k_len, batch, selected))
+        start += count
+    return tuple(buckets)
 
 
 def _sparse_attention(query, key, value, mask, backend):
+    heads, width = query.shape[1:]
     output = torch.empty_like(query)
-    for block in mask.blocks:
-        for head, selected in enumerate(block.selected):
-            keys = torch.cat([block.keys[index] for index in selected])
-            kv_head = head // (query.shape[1] // key.shape[1])
-            result = dispatch_attention(query[block.queries, head:head + 1].unsqueeze(0),
-                                        key[keys, kv_head:kv_head + 1].unsqueeze(0),
-                                        value[keys, kv_head:kv_head + 1].unsqueeze(0),
-                                        backend=backend).squeeze(0).squeeze(1)
-            output[block.queries, head] = result
+    group = heads // key.shape[1]
+    size = mask.block_size
+    for (queries, keys), plan in zip(mask.indices, mask.selections, strict=True):
+        for bucket in plan:
+            length = bucket.key_length
+            tile = max(1, _TILE_ELEMENTS // (max(length, bucket.query_length) * width))
+            columns = torch.arange(length, device=query.device)
+            offsets = torch.arange(bucket.query_length, device=query.device)
+            for start in range(0, len(bucket.rows), tile):
+                batch = bucket.rows[start:start + tile]
+                head = batch % heads
+                q_ids = queries[(batch // heads)[:, None] * size + offsets]
+                order = bucket.selected[start:start + tile].long()
+                slots = columns.expand(len(batch), -1)
+                padding = -length % size
+                if padding:
+                    # Skip the missing tokens without moving the short block out of mass order.
+                    tail = (order == (len(keys) - 1) // size).long().argmax(-1, keepdim=True)
+                    slots = slots + padding * (slots >= (tail + 1) * size - padding)
+                k_ids = keys[order.gather(1, slots // size) * size + slots % size]
+                kv = (head // group)[:, None]
+                result = dispatch_attention(
+                    query[q_ids, head[:, None]].unsqueeze(2),
+                    key[k_ids, kv].unsqueeze(2), value[k_ids, kv].unsqueeze(2), backend=backend,
+                ).squeeze(2)
+                output[q_ids, head[:, None]] = result
     return output

@@ -307,17 +307,62 @@ def _restore_tensors(value: Any, tensors: dict[str, torch.Tensor]) -> Any:
     return value
 
 
+def _write_tensor_shard(path: Path, tensors: dict[str, torch.Tensor]) -> str:
+    try:
+        from safetensors.torch import save as serialize_header
+    except ModuleNotFoundError as exc:  # pragma: no cover
+        raise RuntimeError("safetensors is required for sharded checkpoints.") from exc
+
+    # Ask safetensors for its canonical dtype names and ordering using only
+    # zero-length descriptors. No checkpoint data enters the bytes serializer.
+    dtypes = {tensor.dtype for tensor in tensors.values()}
+    template = serialize_header({str(dt): torch.empty(0, dtype=dt, device="cpu") for dt in dtypes})
+    formats = json.loads(template[8:])
+    order = {name: i for i, name in enumerate(formats)}
+    header = {}
+    offset = 0
+    for key in sorted(tensors, key=lambda k: (order[str(tensors[k].dtype)], k)):
+        tensor = tensors[key]
+        end = offset + tensor.nbytes
+        header[key] = {"dtype": formats[str(tensor.dtype)]["dtype"], "shape": list(tensor.shape),
+                       "data_offsets": [offset, end]}
+        offset = end
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    encoded += b" " * (-len(encoded) % 8)
+    digest = hashlib.sha256()
+    with path.open("wb") as output:
+        def write(chunk):
+            if output.write(chunk) != len(chunk):
+                raise OSError("Short checkpoint shard write.")
+            digest.update(chunk)
+
+        write(len(encoded).to_bytes(8, "little"))
+        write(encoded)
+        # Each logical view gets a distinct file extent, even for identical
+        # storage. Byte views require materialized conjugate and negative bits.
+        for key in header:
+            tensor = (
+                tensors[key].detach().resolve_conj().resolve_neg()
+                .to(device="cpu", memory_format=torch.contiguous_format).contiguous()
+            )
+            if not tensor.nbytes:
+                continue
+            flat = tensor.as_strided((tensor.numel(),), (1,))
+            data = memoryview(flat.view(torch.uint8).numpy())
+            for start in range(0, len(data), 1 << 20):
+                if start and start % (16 << 20) == 0:
+                    yield_to_reads(path)
+                write(data[start:start + (1 << 20)])
+            del data, flat, tensor
+    return digest.hexdigest()
+
+
 def _save_sharded_checkpoint(
     ckpt_path: Path,
     payload: dict[str, Any],
     *,
     shard_size_bytes: int,
 ) -> Path:
-    try:
-        from safetensors.torch import save_file
-    except ModuleNotFoundError as exc:  # pragma: no cover
-        raise RuntimeError("safetensors is required for sharded checkpoints.") from exc
-
     old_bundle = _read_existing_bundle_path(ckpt_path)
     bundle_name = f"{ckpt_path.name}.bundle-{uuid.uuid4().hex}"
     temp_dir = Path(
@@ -343,11 +388,11 @@ def _save_sharded_checkpoint(
             shard_name = f"tensors-{len(shard_records) + 1:05d}.safetensors"
             shard_path = temp_dir / shard_name
             yield_to_reads(shard_path)
-            save_file(pending, str(shard_path))
+            checksum = _write_tensor_shard(shard_path, pending)
             shard_records.append(
                 {
                     "file": shard_name,
-                    "sha256": _sha256_file(shard_path),
+                    "sha256": checksum,
                     "tensor_keys": list(pending),
                 }
             )
@@ -355,13 +400,10 @@ def _save_sharded_checkpoint(
             pending_bytes = 0
 
         for key, tensor in tensors.items():
-            # Optimizers commonly expose distinct tensor views over shared storage.
-            # Safetensors rejects such aliases, so each persisted entry owns storage.
-            cpu_tensor = tensor.detach().to(device="cpu").contiguous().clone()
-            tensor_bytes = int(cpu_tensor.numel()) * int(cpu_tensor.element_size())
+            tensor_bytes = tensor.nbytes
             if pending and pending_bytes + tensor_bytes > shard_size_bytes:
                 flush()
-            pending[key] = cpu_tensor
+            pending[key] = tensor
             pending_bytes += tensor_bytes
             if pending_bytes >= shard_size_bytes:
                 flush()

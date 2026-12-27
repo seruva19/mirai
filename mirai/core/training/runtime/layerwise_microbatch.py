@@ -1025,7 +1025,8 @@ class LayerwiseBoundaryStore:
             elif self.codec != "bf16":
                 q, s = _encode_boundary_blocks(src, self.codec)
                 if in_vram or device.type != "cuda":
-                    stored_t, stored_s = q.clone(), s.clone()
+                    # The codecs allocate their own payload and scale storage.
+                    stored_t, stored_s = q, s
                 else:
                     (stored_t, stored_s), event = self._offload(layer_idx, q, s)
                 if self._async_compress and not in_vram:
@@ -1038,6 +1039,7 @@ class LayerwiseBoundaryStore:
                 )
             else:
                 if in_vram or device.type != "cuda":
+                    # detach() still aliases the input, including through detached views.
                     stored_t = src.clone()
                 else:
                     (stored_t,), event = self._offload(layer_idx, src)
@@ -1065,16 +1067,25 @@ class LayerwiseBoundaryStore:
         entry = self._slots.get(key)
         if self._pending_return is not None or entry is None or entry.in_vram or entry.device.type != "cuda":
             return
+        if not torch.cuda.is_available():
+            return
         if self._return_stream is None:
             self._return_stream = torch.cuda.Stream(device=entry.device)
         with torch.cuda.stream(self._return_stream):
-            output = self._restore(entry)
+            output = self._restore(entry, prefetch=True)
             ready = torch.cuda.Event()
             ready.record(self._return_stream)
         self._pending_return = key, output, ready
 
+    def _discard_pending_return(self) -> None:
+        if self._pending_return is not None:
+            self._pending_return[2].synchronize()
+            self._pending_return = None
+
     def pop(self, layer_idx: int, micro_idx: int) -> torch.Tensor:
         key = (int(layer_idx), int(micro_idx))
+        if self._pending_return is not None and self._pending_return[0] != key:
+            self._discard_pending_return()
         if self.spill and key in self.spill.records:
             result = self.spill.restore(key)
             del self.spill.records[key]
@@ -1114,12 +1125,26 @@ class LayerwiseBoundaryStore:
         return self._restore(entry)
 
     @staticmethod
-    def _restore(entry: _StoredBoundary) -> torch.Tensor:
+    def _restore(entry: _StoredBoundary, *, prefetch: bool = False) -> torch.Tensor:
         if entry.event is not None:
             if entry.device.type == "cuda":
                 torch.cuda.current_stream(entry.device).wait_event(entry.event)
             else:
                 entry.event.synchronize()
+        elif not entry.in_vram and entry.device.type == "cuda" and not entry.tensor.is_pinned():
+            # Only synchronous offloads produce pageable entries. Keep the
+            # original slot pageable across repeated anchor reloads.
+            def stage(host):
+                if prefetch:
+                    return host.pin_memory()
+                return host.to(device=entry.device, non_blocking=False)
+
+            entry = copy(entry)
+            entry.tensor = stage(entry.tensor)
+            if entry.codec == "bf16" and not prefetch:
+                return entry.tensor
+            if entry.scales is not None:
+                entry.scales = stage(entry.scales)
         if entry.codec == "int8_block256":
             assert entry.scales is not None
             return _dequantize_int8_block(
@@ -1127,17 +1152,15 @@ class LayerwiseBoundaryStore:
             )
         if entry.codec != "bf16":
             return _decode_boundary_blocks(entry)
-        if entry.in_vram or entry.device.type != "cuda":
-            return entry.tensor
-        return entry.tensor.to(device=entry.device, non_blocking=True)
+        if not entry.in_vram and entry.device.type == "cuda":
+            return entry.tensor.to(device=entry.device, non_blocking=True)
+        return entry.tensor
 
     def clear(self) -> None:
         if self.spill:
             self.spill.file.close()
             self.spill = None
-        if self._pending_return is not None:
-            self._pending_return[2].synchronize()
-            self._pending_return = None
+        self._discard_pending_return()
         for idx, ring_slot in enumerate(self._save_ring):
             if ring_slot is not None:
                 if ring_slot[0] is not None:
@@ -1996,7 +2019,9 @@ def execute_layerwise_microbatches(
                                             if rebuilt is None:
                                                 store.prefetch(layer_idx, order[position + 1])
                                         elif layer_idx > first_layer:
-                                            store.prefetch(store.anchor(layer_idx - 1, first_layer), 0)
+                                            previous = layer_idx - 1
+                                            if store.anchor(previous, first_layer) == previous and orders[previous]:
+                                                store.prefetch(previous, orders[previous][0])
                                     grad_out = grad_hidden[local_m]
                                     if grad_out is None:
                                         continue

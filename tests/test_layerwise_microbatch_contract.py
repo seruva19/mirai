@@ -649,9 +649,9 @@ def test_sparse_checkpoint_reconstruction(device, interval, tail, stochastic):
     assert dense["loss_values"] == sparse["loss_values"]
     assert "layerwise_reconstruction_calls" not in dense["diagnostics"]
     assert sparse["diagnostics"]["layerwise_peak_boundary_host_bytes"] == cap
-    # Each window returns the first microbatch of every host-backed layer
-    # except the top layer. Only saved layers also return a second microbatch.
-    hits = 2 * min(host, 3) + len(range(0, host, interval))
+    # Cross-layer returns target saved boundaries only. The larger window
+    # also returns the second microbatch of each saved host boundary.
+    hits = 2 * len(range(0, min(host, 3), interval)) + len(range(0, host, interval))
     assert sparse["diagnostics"]["layerwise_boundary_prefetch_hits"] == (hits if device == "cuda" else 0)
     assert sparse["diagnostics"]["layerwise_reconstruction_calls"] == 3 * sum(i % interval for i in range(host))
     for a, b in zip(reference.trainable_parameters(), candidate.trainable_parameters(), strict=True):
@@ -2689,3 +2689,86 @@ def test_layerwise_loss_step_mean_uses_unscaled_loss_pre_accum():
         abs=1e-7,
     )
     assert last_metrics["loss_step_mean"] == pytest.approx(sum(expected_raw) / len(expected_raw), rel=1e-2, abs=1e-3)
+
+
+@pytest.mark.parametrize("interval", [1, 2])
+@torch.random.fork_rng(devices=[])
+def test_boundary_return_replay_order(monkeypatch, interval):
+    from mirai.core.training.runtime import layerwise_microbatch as runtime
+
+    model, _ = make_model_pair()
+    batches = make_batches(2)
+    calls = []
+    monkeypatch.setattr(runtime, "_route_replay_order", lambda records: (1, 0))
+    monkeypatch.setattr(LayerwiseBoundaryStore, "prefetch", lambda self, i, m: calls.append((i, m)))
+    execute_layerwise_microbatches(
+        adapter=SyntheticLayerwiseAdapter(model), grad_accum=2, params=model.trainable_parameters(),
+        build_batch=batches.__getitem__,
+        config=LayerwiseMicrobatchConfig(window=2, route_local_replay=True, checkpoint_interval=interval,
+                                         boundary_prefetch=True),
+    )
+    assert calls == [(i, m) for i in reversed(range(0, 4, interval)) for m in (1, 0) if (i, m) != (3, 1)]
+
+
+def test_boundary_return_stale_prediction():
+    store = LayerwiseBoundaryStore(num_layers=1, window=2)
+    value = torch.ones(8)
+    store.save(0, 0, value)
+    store.save(0, 1, value)
+    ready = mock.Mock()
+    store._pending_return = (0, 1), value, ready
+    store.pop(0, 0)
+    assert store._pending_return is None
+    ready.synchronize.assert_called_once()
+    assert torch.equal(store.pop(0, 1), value)
+
+
+def test_boundary_return_storage_ownership(monkeypatch):
+    from mirai.core.training.runtime import layerwise_microbatch as runtime
+
+    store = LayerwiseBoundaryStore(num_layers=1, window=1, vram_tail_layers=1, codec="int8_block256")
+    value = torch.arange(256, dtype=torch.bfloat16)
+    encoded = runtime._encode_boundary_blocks(value, store.codec)
+    monkeypatch.setattr(runtime, "_encode_boundary_blocks", lambda src, codec: encoded)
+    store.save(0, 0, value)
+    entry = store._slots[0, 0]
+    assert entry.tensor is encoded[0] and entry.scales is encoded[1]
+    raw = LayerwiseBoundaryStore(num_layers=1, window=2, vram_tail_layers=1, codec="bf16")
+    expected = value.clone()
+    raw.save(0, 0, value.detach())
+    raw.save(0, 1, value[1:])
+    value.zero_()
+    assert torch.equal(raw.pop(0, 0), expected)
+    assert torch.equal(raw.pop(0, 1), expected[1:])
+
+
+@pytest.mark.parametrize("codec", ["bf16", "int8_block256"])
+def test_boundary_return_pins_pageable_input(monkeypatch, codec):
+    from contextlib import nullcontext
+
+    store = LayerwiseBoundaryStore(num_layers=1, window=1, codec=codec)
+    store.save(0, 0, torch.ones(4))
+    entry = store._slots[0, 0]
+    entry.device = torch.device("cuda")
+    host = entry.tensor = mock.Mock()
+    host.is_pinned.return_value = False
+    host.pin_memory.return_value.to.return_value = torch.ones(1, 256)
+    if codec == "int8_block256":
+        entry.scales = mock.Mock()
+        entry.scales.pin_memory.return_value.to.return_value = torch.ones(1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    store.prefetch(0, 0)
+    assert store._pending_return is None
+    host.pin_memory.assert_not_called()
+    store._return_stream = object()
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", mock.Mock)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    store.prefetch(0, 0)
+    host.pin_memory.assert_called_once()
+    host.pin_memory.return_value.to.assert_called_once_with(device=entry.device, non_blocking=True)
+    if entry.scales is not None:
+        entry.scales.pin_memory.assert_called_once()
+        entry.scales.pin_memory.return_value.to.assert_called_once_with(device=entry.device, non_blocking=True)
+    assert entry.tensor is host
+    store.clear()

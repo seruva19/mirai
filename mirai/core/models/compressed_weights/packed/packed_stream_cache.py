@@ -296,6 +296,7 @@ class PackedStreamHostCache:
         if not 0 <= self._pinned_fraction <= 1:
             raise ValueError("Packed stream cache pinned fraction must be between 0 and 1.")
         self._eviction_policy = eviction_policy
+        self.victim_selector = None
         self._static = eviction_policy == "static_pin"
         self._static_skips = 0
         self._pin_prefixes = None
@@ -1638,6 +1639,13 @@ class PackedStreamHostCache:
                         and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
                     ):
                         incoming_credit_available = False
+                elif self.victim_selector is not None:
+                    victim = self.victim_selector(
+                        self._prefer_device_copies(self._entries, speculative=speculative),
+                        self._reserved_counts, self._tail_protected_keys,
+                    )
+                    if victim is None and self._tail_protected_keys:
+                        victim = self.victim_selector(self._entries, self._reserved_counts, ())
                 else:
                     victim = next(
                         (

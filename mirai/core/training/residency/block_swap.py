@@ -858,9 +858,18 @@ class BlockSwapManager:
         self._prelude_prefetch_events.pop(idx, None)
         unit.offload()
 
-    def _finish_routed_retirements(self) -> None:
+    def _finish_routed_retirements(self, *, on_current: bool = False) -> None:
+        if not self._routed_retirement_events:
+            return
+        stream = self._transfer_stream
+        if on_current:
+            stream = torch.cuda.current_stream(self._device) if self._device.type == "cuda" else None
+        wait = getattr(stream, "wait_event", None)
         for retired in self._routed_retirement_events:
-            retired.synchronize()
+            if callable(wait):
+                wait(retired)
+            else:
+                retired.synchronize()
         self._routed_retirement_events.clear()
 
     def _prefetch_prelude(self, nxt: int) -> None:
@@ -886,7 +895,7 @@ class BlockSwapManager:
                 if prelude.device != "cpu":
                     prelude.record_stream(current)
             if prelude.device == "cpu":
-                self._finish_routed_retirements()
+                self._finish_routed_retirements(on_current=True)
                 prelude.load(self._device)
         self.events.append(BlockSwapEvent(kind="prelude_swap_in", block_idx=idx))
 
@@ -1012,10 +1021,11 @@ class BlockSwapManager:
             # forward runs, and the compute that follows must not read host
             # tensors.
             if unit.device == "cpu":
-                self._finish_routed_retirements()
                 if self._host_staging_pool is None:
+                    self._finish_routed_retirements(on_current=True)
                     unit.load(self._device)
                 else:
+                    self._finish_routed_retirements()
                     event = unit.load(self._device, stream=self._transfer_stream)
                     current = torch.cuda.current_stream(self._device)
                     current.wait_event(event)

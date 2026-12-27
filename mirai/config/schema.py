@@ -1303,6 +1303,9 @@ class MemoryConfig:
         ):
             if type(getattr(self, bool_name)) is not bool:
                 raise ConfigError(f"memory.{bool_name} must be a boolean.")
+        for flag in ("packed_stream_readv_slot_bank", "packed_stream_native_victim_select"):
+            if getattr(self, flag) and backend != "io_uring":
+                raise ConfigError(f"memory.{flag} requires memory.packed_stream_backend='io_uring'.")
         if not isinstance(self.packed_stream_per_layer_slot_quotas_path, str):
             raise ConfigError("memory.packed_stream_per_layer_slot_quotas_path must be a string path.")
         if type(self.packed_stream_share_host_runs) is not bool or (

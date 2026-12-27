@@ -365,6 +365,8 @@ def load_magi2_nf4_packed_state(
     stream_prefetch_depth: int = 0,
     stream_overlap_telemetry: bool = False,
     stream_persistent_wave_arena: bool = False,
+    stream_readv_slot_bank: bool = False,
+    stream_native_victim_select: bool = False,
     stream_zero_copy_reads: bool = False,
     stream_cache_eviction: str = "lru",
     expert_read_gap_bytes: int = 0,
@@ -723,6 +725,8 @@ def load_magi2_nf4_packed_state(
             prefetch_depth=stream_prefetch_depth, backend=range_read_backend, cache_expert_slices=True,
             overlap_telemetry=stream_overlap_telemetry,
             persistent_wave_arena=stream_persistent_wave_arena,
+            readv_slot_bank=stream_readv_slot_bank,
+            native_victim_select=stream_native_victim_select,
             zero_copy_reads=stream_zero_copy_reads,
             cache_eviction=stream_cache_eviction,
             scale_fields=tuple(

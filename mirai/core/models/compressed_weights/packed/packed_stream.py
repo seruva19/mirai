@@ -33,7 +33,7 @@ from .packed_stream_prefetch import _layer_fields, bind_packed_reuse
 from .packed_stream_prefetch import packed_prefetch_identity
 from .packed_stream_cache import PackedStreamCacheKey, PackedStreamHostCache
 from .packed_stream_cache import packed_stream_cache_key, snapshot_delta
-from .packed_stream_gds import GdsBatchReadRequest, _SpeculationCancelled, validate_gds_options
+from .packed_stream_gds import GdsBatchReadRequest, _SpeculationCancelled, check_gds_destinations, validate_gds_options
 from .packed_stream_io import contiguous_runs as _contiguous_runs
 from .packed_stream_io import (
     DirectPackedShardReader,
@@ -680,6 +680,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         expert_read_gap_bytes: int = 0,
         overlap_telemetry: bool = False,
         persistent_wave_arena: bool = False,
+        readv_slot_bank: bool = False,
+        native_victim_select: bool = False,
         zero_copy_reads: bool = False,
         cache_eviction: str = "lru",
         scale_fields: Sequence[str] = (),
@@ -709,6 +711,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             share_host_runs and (not cache_expert_slices or cache_capacity_bytes <= 0 or self._backend == "gds")
         ):
             raise ValueError("share_host_runs requires a positive host expert cache.")
+        if (readv_slot_bank or native_victim_select) and self._backend != "io_uring":
+            raise ValueError("Packed READV and native victim selection require the io_uring backend.")
         if type(lossless_pages) is not bool or (lossless_pages and self._backend != "staged"):
             raise ValueError("lossless_pages requires staged reads.")
         if type(adaptive_backward) is not bool or (
@@ -792,7 +796,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                 reader = IoUringPackedShardReader(
                     target_path, shared=shared_for_dev, persistent_wave_arena=persistent_wave_arena,
                     zero_copy_reads=zero_copy_reads, opt_flags=self._io_uring_opt_flags,
+                    readv_slot_bank=readv_slot_bank,
                 )
+                if native_victim_select and self._cache.victim_selector is None:
+                    self._cache.victim_selector = reader.victim_selector()
                 if reader.mode != "legacy" and shared_for_dev is None:
                     fixed_readers_by_dev[dev_id] = reader
                 rolling = getattr(reader, "_rolling_ring", None)
@@ -986,6 +993,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         self._prefetch_packed_arena = None
         self._prefetch_packed_device = None
         self._staging_unavailable = False
+        self._readv_reserve = 0
+        if readv_slot_bank:
+            spare = self._pin_cap_bytes - self._host_staging_plan()[0]
+            for reader in fixed_readers_by_dev.values():
+                reserved = reader.reserve_readv_pinning(spare)
+                spare -= reserved
+                self._readv_reserve += reserved
         self._pinned_in_flight = 0
         self._pinned_peak = 0
         self._read_ops = 0
@@ -1350,12 +1364,12 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         checked = getattr(arena, "lease_checked", None)
         checked_context = checked(stream) if callable(checked) else None
         if not isinstance(checked_context, AbstractContextManager):
-            with arena.lease(stream) as slot:
+            with arena.lease(stream) as slot, StreamingPackedTensorMapping._drain_on_error(stream):
                 yield slot, None
             return
 
         scope = current_scoped_weight_borrow_scope()
-        with checked_context as lease:
+        with checked_context as lease, StreamingPackedTensorMapping._drain_on_error(stream):
             if scope is not None:
                 scope.enter_lease(lease)
             try:
@@ -1601,9 +1615,10 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             lease = ownership.enter_context(arena.lease_checked(producer, wait=False, prefer_ready=True))
             if lease is None:
                 return None
-            tensor = self._fill_packed_slot(key, region, indices, lease.storage, target, nbytes)
-            ready = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
-            ready.record(producer)
+            with self._drain_on_error(producer):
+                tensor = self._fill_packed_slot(key, region, indices, lease.storage, target, nbytes)
+                ready = torch.cuda.Event(enable_timing=self._cache.adaptive_backward)
+                ready.record(producer)
             return PackedCudaSlotTransfer(tensor, ready, producer, ownership.pop_all().close, lease)
 
     def _try_borrow_gds_field_group(self, keys, indices, target, leases: ExitStack):
@@ -1940,17 +1955,21 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             self._read_gds_run_batch(key, runs, device, destination=destination)
             return destination.view(torch_dtype(region.dtype_name)).reshape(len(requested), *region.shape[1:])
         cursor = 0
+        transfers = []
         for start, count in runs:
             nbytes = count * slice_bytes
             with self._demand(region.shard):
-                self._gds.read_device(
+                transfer = self._gds.read_device(
                     region.shard, offset=region.offset + start * slice_bytes, nbytes=nbytes, device=device,
                     destination=destination[cursor:cursor + nbytes],
                 )
+                if transfer is not None:
+                    transfers.append(transfer)
             cursor += nbytes
             with self._stats_lock:
                 self._read_ops += 1
                 self._read_bytes += nbytes
+        check_gds_destinations(transfers)
         return destination.view(torch_dtype(region.dtype_name)).reshape(len(requested), *region.shape[1:])
 
     def _read_gds_run_batch(self, key, runs, device, *, destination=None, cancelled=None):
@@ -2711,15 +2730,18 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             else:
                 slice_bytes = region.nbytes // region.shape[0]
                 cursor = 0
+                transfers = []
                 for start, count in runs:
                     if cancelled.is_set():
                         raise _SpeculationCancelled("Speculative GDS read was reclaimed for demand.")
                     size = count * slice_bytes
-                    self._gds.read_device(
+                    transfer = self._gds.read_device(
                         region.shard, offset=region.offset + start * slice_bytes, nbytes=size, device=target,
                         destination=storage[cursor:cursor + size], speculative=True,
                     )
+                    transfers.append(transfer)
                     cursor += size
+                check_gds_destinations(transfers)
                 with self._stats_lock:
                     self._read_ops += len(runs)
                     self._read_bytes += cursor
@@ -3294,10 +3316,13 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
 
     def _host_staging_plan(self):
         requested = self._staging_capacity_bytes
-        budget = min(self._pin_cap_bytes, 3 * _MAX_RANGE_BYTES if requested is None else requested)
+        preferred = 4 if self._cuda_batch_copy else 3
+        budget = min(self._pin_cap_bytes, preferred * _MAX_RANGE_BYTES if requested is None else requested)
         if budget < 3 or self._staging_unavailable:
             return 0, 0
         candidates = (3,) if requested is None else (3, 2)
+        if preferred == 4 and budget >= 4:
+            candidates = (4,) if requested is None else (4, 3, 2)
         capacity = {slots: slots * (1 << ((budget // slots).bit_length() - 1)) for slots in candidates}
         slots = max(capacity, key=capacity.get)
         return capacity[slots], slots
@@ -3360,7 +3385,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         """Include fixed io_uring buffers and the lazy pinned pool without allocating it."""
         with self._staging_lock:
             pool = self._staging_pool
-            return self._uring_fixed_bytes + (pool.pinned_bytes if pool is not None else self._host_staging_plan()[0])
+            staging = pool.pinned_bytes if pool is not None else self._host_staging_plan()[0]
+            return self._uring_fixed_bytes + self._readv_reserve + staging
 
     def _pinned_staging_pool(self):
         from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
@@ -3394,7 +3420,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
         with self._staging_lock:
             pool = self._pinned_staging_pool()
             if self._raw_staging:
-                return self._copy_through_cuda_arena(host_tensors, target, dtype, stream)
+                return self._copy_owned_to_device(host_tensors, target, dtype, stream)
             if pool is not None:
                 copies = pool.copy_to_device(list(host_tensors), device=target, stream=stream)
                 return copies if dtype is None else [tensor.to(dtype=dtype) for tensor in copies]
@@ -3437,32 +3463,8 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             offsets = range(0, total_bytes, stride) if stride else [0] * len(slices)
             shape = (len(slices), *slices[0].shape)
             assemble = torch.stack
-        with self._staging_lock:
+        with self._staging_lock, self._drain_on_error(stream):
             pool = self._pinned_staging_pool()
-            if self._raw_staging:
-                if total_bytes <= _MAX_RANGE_BYTES and pool is not None:
-                    stacked = torch.empty(
-                        shape,
-                        dtype=slices[0].dtype,
-                        device=target,
-                    )
-                    arena = self._cuda_staging_arena(target, stream)
-                    with arena.lease(stream) as storage:
-                        slot = storage[:total_bytes]
-                        ops = pool.copy_coalesced_into(
-                            slices,
-                            slot,
-                            offsets,
-                            stream=stream,
-                            total_bytes=total_bytes,
-                        )
-                        stacked.view(-1).view(torch.uint8).copy_(slot)
-                    return (
-                        stacked if dtype is None else stacked.to(dtype=dtype),
-                        max(int(ops), 1),
-                    )
-                copies = self._copy_through_cuda_arena(slices, target, dtype, stream)
-                return assemble(copies, dim=0), len(slices)
             if pool is not None:
                 stacked = torch.empty(
                     shape,
@@ -3480,6 +3482,16 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
                     stacked if dtype is None else stacked.to(dtype=dtype),
                     max(int(ops), 1),
                 )
+        if self._raw_staging:
+            with self._drain_on_error(stream), self._h2d_scope(stream):
+                stacked = torch.empty(shape, dtype=dtype or slices[0].dtype, device=target)
+                if slab_rows:
+                    destinations = stacked.split([source.shape[0] for source in slices])
+                else:
+                    destinations = stacked.unbind()
+                for source, dest in zip(slices, destinations, strict=True):
+                    dest.copy_(source, non_blocking=bool(source.is_pinned()))
+                return stacked, len(slices)
         with self._h2d_scope(stream):
             copies = [
                 tensor.to(device=target, dtype=dtype, non_blocking=bool(tensor.is_pinned()))
@@ -3505,7 +3517,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             total_bytes += int(source.numel()) * int(source.element_size())
         if not same_dtype or total_bytes > _MAX_RANGE_BYTES:
             with self._staging_lock:
-                copies = self._copy_through_cuda_arena(tensors, target, dtype, stream)
+                copies = self._copy_owned_to_device(tensors, target, dtype, stream)
             yield copies
             return
         stream_ctx = (
@@ -3513,7 +3525,7 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             if stream is not None and torch.device(target).type == "cuda"
             else nullcontext()
         )
-        with stream_ctx, ExitStack() as leases:
+        with stream_ctx, ExitStack() as leases, self._drain_on_error(stream):
             with self._staging_lock:
                 arena = self._cuda_staging_arena(target, stream)
                 storage = leases.enter_context(arena.lease(stream))
@@ -3535,31 +3547,32 @@ class StreamingPackedTensorMapping(PackedStreamPrefetchHost, Mapping[str, Any]):
             ]
             yield views
 
-    def _copy_through_cuda_arena(self, host_tensors, target, dtype, stream):
-        arena = self._cuda_staging_arena(target, stream)
+    @staticmethod
+    @contextmanager
+    def _drain_on_error(stream):
+        try:
+            yield
+        except BaseException:
+            if stream is not None:
+                stream.synchronize()
+            raise
+
+    def _copy_owned_to_device(self, host_tensors, target, dtype, stream):
         stream_ctx = (
             torch.cuda.stream(stream)
             if stream is not None and torch.device(target).type == "cuda"
             else nullcontext()
         )
-        copies = []
-        with stream_ctx:
-            for source in host_tensors:
-                result = torch.empty_like(source, device=target)
-                source_bytes = source.view(-1).view(torch.uint8)
-                result_bytes = result.view(-1).view(torch.uint8)
-                for start in range(0, source_bytes.numel(), _MAX_RANGE_BYTES):
-                    chunk = source_bytes[start:start + _MAX_RANGE_BYTES]
-                    with arena.lease(stream) as storage:
-                        slot = storage[:chunk.numel()]
-                        if self._staging_pool is not None:
-                            self._staging_pool.copy_into([chunk], [slot], stream=stream)
-                        else:
-                            with self._h2d_scope(stream):
-                                slot.copy_(chunk)
-                        result_bytes[start:start + chunk.numel()].copy_(slot)
-                copies.append(result if dtype is None else result.to(dtype=dtype))
-        return copies
+        with stream_ctx, self._drain_on_error(stream):
+            sources = list(host_tensors)
+            copies = [torch.empty_like(source, device=target) for source in sources]
+            if self._staging_pool is not None:
+                self._staging_pool.copy_into(sources, copies, stream=stream)
+            else:
+                with self._h2d_scope(stream):
+                    for source, result in zip(sources, copies, strict=True):
+                        result.copy_(source)
+            return copies if dtype is None else [tensor.to(dtype=dtype) for tensor in copies]
 
     def _cuda_stream(self, device: Any) -> Any:
         from mirai.core.training.residency.activation_compression import training_cuda_copy_streams

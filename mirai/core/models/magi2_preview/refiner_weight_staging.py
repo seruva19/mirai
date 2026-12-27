@@ -274,6 +274,12 @@ class Magi2RefinerWeightStaging:
             raise RuntimeError("Refiner staging sources or module structure changed.")
 
     def stage(self, index: int, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return self.stage_branches(index, ((args, kwargs),))[0]
+
+    def stage_branches(
+        self, index: int, calls: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...],
+    ) -> tuple[torch.Tensor, ...]:
+        """Consume one staged layer payload for every branch before slot reuse."""
         if self._inspected is None:
             raise RuntimeError("Refiner weight staging is closed.")
         if type(index) is not int or not 0 <= index < len(self._inspected.layers):
@@ -281,9 +287,12 @@ class Magi2RefinerWeightStaging:
         layer = self._inspected.layers[index]
         names = tuple(field.name for field in self.layout.layers[index].fields)
 
-        def execute(payload: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        def execute(payload: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
             state = dict(zip(names, payload, strict=True))
-            return torch.func.functional_call(layer, state, args=args, kwargs=kwargs, strict=True)
+            return tuple(
+                torch.func.functional_call(layer, state, args=args, kwargs=kwargs, strict=True)
+                for args, kwargs in calls
+            )
 
         return self._staging.stage(index, execute)
 

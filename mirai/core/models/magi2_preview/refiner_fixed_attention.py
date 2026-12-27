@@ -52,13 +52,12 @@ def _tensor_schema(tensor: torch.Tensor) -> tuple[Any, ...]:
     return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device)
 
 
-def _same_static(source: torch.Tensor, frozen: torch.Tensor) -> bool:
-    return (
-        tuple(source.shape) == tuple(frozen.shape)
-        and source.dtype == frozen.dtype
-        and source.device == frozen.device
-        and torch.equal(source, frozen)
-    )
+def _all_static(checks: list[torch.Tensor]) -> bool:
+    # Offsets may be CPU tensors even when coordinates are on CUDA.
+    by_device: dict[torch.device, list[torch.Tensor]] = {}
+    for check in checks:
+        by_device.setdefault(check.device, []).append(check)
+    return all(bool(torch.stack(group).all()) for group in by_device.values())
 
 
 def _clone_metadata(tensor: torch.Tensor, name: str) -> torch.Tensor:
@@ -310,6 +309,27 @@ class _RefinerBranchLayout:
     max_seqlen_q: int
 
     def matches(self, packed: tuple[Any, Any, Any, Any, Any]) -> bool:
+        checks = []
+        return self._collect_checks(packed, checks) and _all_static(checks)
+
+    def _collect_checks(self, packed, checks: list[torch.Tensor]) -> bool:
+        def same(source, frozen):
+            if (source.shape != frozen.shape or source.dtype != frozen.dtype
+                    or source.device != frozen.device):
+                return False
+            checks.append(source.eq(frozen).all())
+            return True
+
+        def equal_length(value, expected):
+            if isinstance(value, torch.Tensor):
+                if value.numel() != 1 or value.dtype not in {
+                    torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64
+                }:
+                    return False
+                checks.append(value.reshape(()).to(torch.int64).eq(expected))
+                return True
+            return _host_int(value, "max sequence length") == expected
+
         try:
             probe = _inspect_packed_branch(
                 packed, require_window=self.local_attn_handler is not None
@@ -319,24 +339,24 @@ class _RefinerBranchLayout:
         if probe["signature"] != self.signature:
             return False
         x, coords, modality, varlen, local = packed
-        if not _same_static(coords, self.coords_mapping):
+        if not same(coords, self.coords_mapping):
             return False
-        if not _same_static(modality, self.modality_mapping):
+        if not same(modality, self.modality_mapping):
             return False
         source_order = x.token_order
         if (source_order is None) != (self.token_order is None):
             return False
-        if source_order is not None and not _same_static(source_order, self.token_order):
+        if source_order is not None and not same(source_order, self.token_order):
             return False
         if type(varlen) is not type(self.varlen_handler):
             return False
-        if not _same_static(varlen.cu_seqlens_q, self.varlen_handler.cu_seqlens_q):
+        if not same(varlen.cu_seqlens_q, self.varlen_handler.cu_seqlens_q):
             return False
-        if not _same_static(varlen.cu_seqlens_k, self.varlen_handler.cu_seqlens_k):
+        if not same(varlen.cu_seqlens_k, self.varlen_handler.cu_seqlens_k):
             return False
         if (
-            _host_int(varlen.max_seqlen_q, "varlen max_seqlen_q") != self.varlen_handler.max_seqlen_q
-            or _host_int(varlen.max_seqlen_k, "varlen max_seqlen_k") != self.varlen_handler.max_seqlen_k
+            not equal_length(varlen.max_seqlen_q, self.varlen_handler.max_seqlen_q)
+            or not equal_length(varlen.max_seqlen_k, self.varlen_handler.max_seqlen_k)
         ):
             return False
         if self.local_attn_handler is None:
@@ -347,13 +367,13 @@ class _RefinerBranchLayout:
         if hasattr(self.local_attn_handler, "bwd_q_ranges"):
             names += ("bwd_q_ranges", "bwd_k_ranges", "bwd_attn_type_map")
         for name in names:
-            if not _same_static(getattr(local, name), getattr(self.local_attn_handler, name)):
+            if not same(getattr(local, name), getattr(self.local_attn_handler, name)):
                 return False
         frozen = self.local_attn_handler
         return (
             getattr(local, "softmax_scale", None) is None
-            and _host_int(local.max_seqlen_q, "window max_seqlen_q") == frozen.max_seqlen_q
-            and _host_int(local.max_seqlen_k, "window max_seqlen_k") == frozen.max_seqlen_k
+            and equal_length(local.max_seqlen_q, frozen.max_seqlen_q)
+            and equal_length(local.max_seqlen_k, frozen.max_seqlen_k)
             and bool(getattr(local, "auto_range_merge", False)) == frozen.auto_range_merge
             and bool(getattr(local, "sparse_load", False)) == frozen.sparse_load
         )
@@ -753,6 +773,12 @@ class Magi2RefinerFixedAttentionBackend:
         return execution.execute(query, key, value)
 
 
+@dataclass(frozen=True)
+class _FrozenBranch:
+    layout: _RefinerBranchLayout
+    packed: tuple[Any, Any, Any, Any, Any]
+
+
 class _FixedAttentionPreparer:
     def __init__(self, *, query_chunk_size: int, require_window: bool) -> None:
         self.query_chunk_size = int(query_chunk_size)
@@ -761,11 +787,30 @@ class _FixedAttentionPreparer:
         self.layouts: list[_RefinerBranchLayout] = []
 
     def prepare(self, packed: tuple[Any, Any, Any, Any, Any]) -> tuple[Any, Any, Any, Any, Any]:
+        return self._freeze(packed).packed
+
+    def freeze_step(self, packeds, expected) -> tuple[_FrozenBranch, ...]:
+        """Validate all known branches before any graph input is updated."""
+        checks = []
+        branches = []
+        for packed, layout in zip(packeds, expected, strict=True):
+            if layout is None:
+                branches.append(self._freeze(packed))
+            else:
+                _reject_capture(layout.device)
+                if not layout._collect_checks(packed, checks):
+                    raise RuntimeError("MAGI-2 refiner graph branch layout changed.")
+                branches.append(_FrozenBranch(layout, layout.rebind(packed)))
+        if not _all_static(checks):
+            raise RuntimeError("MAGI-2 refiner graph branch layout changed.")
+        return tuple(branches)
+
+    def _freeze(self, packed) -> _FrozenBranch:
         probe = _inspect_packed_branch(packed, require_window=self.require_window)
         _reject_capture(probe["device"])
         for layout in self.layouts:
             if layout.matches(packed):
-                return layout.rebind(packed)
+                return _FrozenBranch(layout, layout.rebind(packed))
         if len(self.layouts) >= MAGI2_REFINER_FIXED_ATTENTION_MAX_LAYOUTS:
             raise Magi2RefinerAttentionUnsupported(
                 "MAGI-2 refiner fixed attention exceeded its bounded static layout set; "
@@ -777,7 +822,7 @@ class _FixedAttentionPreparer:
         )
         self.layouts.append(layout)
         self.backend.register_window(layout)
-        return layout.rebind(packed)
+        return _FrozenBranch(layout, layout.rebind(packed))
 
 
 def _fixed_attention_modules(transformer: Any) -> tuple[list[Any], bool]:

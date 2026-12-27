@@ -238,13 +238,16 @@ class _ResidentGraphCapture:
         self.last_use.record(self.stream)
 
     def replay(self, *, output_stream: torch.cuda.Stream | None) -> tuple[torch.Tensor, ...]:
+        self.validate_state()
+        return self._replay_validated(output_stream=output_stream)
+
+    def _replay_validated(self, *, output_stream: torch.cuda.Stream | None) -> tuple[torch.Tensor, ...]:
         if self.closed or self.graph is None or self.outputs is None or self.inputs is None:
             raise RuntimeError("Resident refiner graph has no usable capture.")
         if torch.cuda.current_stream(self.device).cuda_stream != self.stream.cuda_stream:
             raise RuntimeError("Resident refiner graph replay requires the owning stream.")
         if torch.cuda.is_current_stream_capturing() or torch.is_grad_enabled():
             raise RuntimeError("Resident refiner graph replay requires no-grad outside capture.")
-        self.validate_state()
         assert self.input_signatures is not None
         if any(_input_signature(value) != signature
                for value, signature in zip(self.inputs, self.input_signatures, strict=True)):
@@ -285,7 +288,6 @@ class _GraphBranchState:
     inputs: tuple[torch.Tensor, ...]
     input_bytes: int
     metadata_bytes: int
-    capture_index: int | None = None
     resident_capture: _ResidentGraphCapture | None = None
     output_bytes: int = 0
 
@@ -322,6 +324,7 @@ class Magi2RefinerGraph:
         self.stream = torch.cuda.Stream(device=self.device)
         self.fixed_attention = Magi2RefinerFixedAttentionBinding(transformer, query_chunk_size=int(query_chunk_size))
         self._branches: dict[int, _GraphBranchState] = {}
+        self._staged_captures: dict[int, int] = {}
         self._closed = self._failed = False
         self._pool = self._planner = self._weight_staging = None
         self._resident_inspected = None
@@ -467,12 +470,6 @@ class Magi2RefinerGraph:
     def memory_report(self) -> dict[str, int | None]:
         return self._memory.as_dict()
 
-    def _layout_for(self, packed: tuple[Any, Any, Any, Any, Any]) -> Any:
-        for layout in self.fixed_attention.preparer.layouts:
-            if layout.matches(packed):
-                return layout
-        raise RuntimeError("MAGI-2 refiner fixed attention did not freeze this branch layout.")
-
     def _copy_inputs(self, state: _GraphBranchState, source_compact: Any) -> None:
         if len(source_compact.groups) != len(state.static_compact.groups):
             raise RuntimeError("MAGI-2 refiner compact group count changed.")
@@ -487,13 +484,12 @@ class Magi2RefinerGraph:
             destination.copy_(source, non_blocking=True)
             source.record_stream(self.stream)
 
-    def _new_branch_state(self, packed: tuple[Any, Any, Any, Any, Any]) -> _GraphBranchState:
+    def _new_branch_state(self, layout: Any, packed: tuple[Any, Any, Any, Any, Any]) -> _GraphBranchState:
         if len(self._branches) >= MAGI2_REFINER_GRAPH_MAX_BRANCHES:
             raise MemoryError("MAGI-2 refiner CUDA graph exceeds its two-layout CFG bound.")
         from mirai.core.models.magi2_preview.refiner import _prepare_refiner_branch
         from mirai.vendors.magi2_preview.model.magi2_refiner import CompactRefinerTokens
 
-        layout = self._layout_for(packed)
         if layout.device != self.device:
             raise RuntimeError(f"MAGI-2 refiner graph input device {layout.device} does not match {self.device}.")
         compact = packed[0]
@@ -530,44 +526,65 @@ class Magi2RefinerGraph:
             input_bytes=input_bytes, metadata_bytes=metadata_bytes,
         )
 
-    def _compute_branch(self, state: _GraphBranchState) -> tuple[torch.Tensor]:
+    def _compute_branches(self, states: tuple[_GraphBranchState, ...]) -> tuple[torch.Tensor, ...]:
         from mirai.vendors.magi2_preview.model.magi2_refiner import ModalityDispatcher, embed_compact_refiner_tokens
 
         transformer = self.transformer
-        value = embed_compact_refiner_tokens(transformer.pre_adapter, state.static_compact)
-        value = ModalityDispatcher.permute(value.to(transformer.config.params_dtype), state.permute_mapping)
+        values = tuple(
+            ModalityDispatcher.permute(
+                embed_compact_refiner_tokens(transformer.pre_adapter, state.static_compact)
+                .to(transformer.config.params_dtype), state.permute_mapping,
+            ) for state in states
+        )
+        metadata = tuple(dict(
+            permute_mapping=state.permute_mapping, inv_permute_mapping=state.inv_permute_mapping,
+            varlen_handler=state.varlen_handler, local_attn_handler=state.local_attn_handler,
+            modality_dispatcher=state.modality_dispatcher, cp_split_sizes=state.cp_split_sizes,
+        ) for state in states)
         for index, layer in enumerate(transformer.block.layers):
-            kwargs = {
-                "permute_mapping": state.permute_mapping,
-                "inv_permute_mapping": state.inv_permute_mapping,
-                "varlen_handler": state.varlen_handler,
-                "local_attn_handler": state.local_attn_handler,
-                "modality_dispatcher": state.modality_dispatcher,
-                "cp_split_sizes": state.cp_split_sizes,
-            }
+            calls = tuple(((value, state.rope), kwargs)
+                          for value, state, kwargs in zip(values, states, metadata, strict=True))
             if self.mode is Magi2RefinerGraphMode.STAGED:
                 assert self._weight_staging is not None
-                value = self._weight_staging.stage(index, value, state.rope, **kwargs)
+                values = self._weight_staging.stage_branches(index, calls)
             else:
-                value = layer(value, state.rope, **kwargs)
-        value = ModalityDispatcher.inv_permute(value, state.inv_permute_mapping)
-        return (_post_adapter_static_indices(transformer.post_adapter, value, state.video_indices, state.audio_indices),)
+                values = tuple(layer(*args, **kwargs) for args, kwargs in calls)
+            del calls
+        return tuple(
+            _post_adapter_static_indices(
+                transformer.post_adapter, ModalityDispatcher.inv_permute(value, state.inv_permute_mapping),
+                state.video_indices, state.audio_indices,
+            ) for value, state in zip(values, states, strict=True)
+        )
 
-    def _capture_branch(self, state: _GraphBranchState) -> None:
-        if self.mode is Magi2RefinerGraphMode.STAGED:
-            assert self._weight_staging is not None
-            capture_index = self._weight_staging.capture_shared(
-                lambda: self._compute_branch(state), inputs=state.inputs, source_epoch=self.source_epoch,
+    def _replay_staged(self, states: tuple[_GraphBranchState, ...], caller_stream) -> tuple[torch.Tensor, ...]:
+        staging = self._weight_staging
+        assert staging is not None
+        # Conditional-only and paired graphs share the same immutable weight slot.
+        count = len(states)
+        if count not in self._staged_captures:
+            index = staging.capture_shared(
+                lambda: self._compute_branches(states),
+                inputs=tuple(value for state in states for value in state.inputs),
+                source_epoch=self.source_epoch,
             )
-            state.capture_index = capture_index
-            capture = self._weight_staging._staging._captures[capture_index]
-            state.output_bytes = sum(value.untyped_storage().nbytes() for value in capture.outputs)
-        else:
+            self._staged_captures[count] = index
+            capture = staging._staging._captures[index]
+            for state, output in zip(states, capture.outputs, strict=True):
+                state.output_bytes += output.untyped_storage().nbytes()
+            self._update_memory_measurement()
+        return staging.replay(source_epoch=self.source_epoch, output_stream=caller_stream,
+                              capture_index=self._staged_captures[count])
+
+    def _replay_resident(self, state: _GraphBranchState, caller_stream) -> torch.Tensor:
+        if state.resident_capture is None:
             resident = _ResidentGraphCapture(stream=self.stream, device=self.device, validate_state=self._validate_resident_state)
-            resident.capture(lambda: self._compute_branch(state), inputs=state.inputs)
+            resident.capture(lambda: self._compute_branches((state,)), inputs=state.inputs)
             state.resident_capture = resident
             state.output_bytes = sum(value.untyped_storage().nbytes() for value in resident.outputs or ())
-        self._update_memory_measurement()
+            self._update_memory_measurement()
+        output, = state.resident_capture._replay_validated(output_stream=caller_stream)
+        return output
 
     def _update_memory_measurement(self) -> None:
         allocated = torch.cuda.memory_allocated(self.device) - self._baseline_allocated
@@ -576,9 +593,8 @@ class Magi2RefinerGraph:
         metadata_bytes = sum(state.metadata_bytes for state in self._branches.values())
         output_bytes = sum(state.output_bytes for state in self._branches.values())
         exact_known = input_bytes + metadata_bytes + output_bytes
-        capture_count = sum(
-            1 for state in self._branches.values()
-            if state.capture_index is not None or state.resident_capture is not None
+        capture_count = len(self._staged_captures) + sum(
+            state.resident_capture is not None for state in self._branches.values()
         )
         self._memory = replace(
             self._memory,
@@ -591,17 +607,6 @@ class Magi2RefinerGraph:
             capture_count=capture_count,
         )
 
-    def _branch_state(self, index: int, packed: tuple[Any, Any, Any, Any, Any]) -> _GraphBranchState:
-        state = self._branches.get(index)
-        if state is None:
-            state = self._new_branch_state(packed)
-            self._branches[index] = state
-        elif state.layout is not self._layout_for(packed):
-            raise RuntimeError(
-                "MAGI-2 refiner CUDA graph branch layout changed; dynamic conditioning requires a new refiner load."
-            )
-        return state
-
     def _execute(self, packeds: tuple[tuple[Any, Any, Any, Any, Any], ...]) -> tuple[torch.Tensor, ...]:
         if self._closed or self._failed:
             raise RuntimeError("MAGI-2 refiner CUDA graph owner is closed or failed.")
@@ -611,26 +616,23 @@ class Magi2RefinerGraph:
         self.stream.wait_stream(caller_stream)
         try:
             with torch.inference_mode(False), torch.no_grad(), torch.cuda.stream(self.stream):
-                with self.fixed_attention.bind(packeds) as frozen:
-                    outputs = []
-                    for index, packed in enumerate(frozen):
-                        state = self._branch_state(index, packed)
-                        self._copy_inputs(state, packed[0])
-                        if state.capture_index is None and state.resident_capture is None:
-                            self._capture_branch(state)
-                        if self.mode is Magi2RefinerGraphMode.STAGED:
-                            assert self._weight_staging is not None
-                            result = self._weight_staging.replay(
-                                source_epoch=self.source_epoch, output_stream=caller_stream,
-                                capture_index=state.capture_index,
-                            )
-                        else:
-                            assert state.resident_capture is not None
-                            result = state.resident_capture.replay(output_stream=caller_stream)
-                        if len(result) != 1:
-                            raise RuntimeError("MAGI-2 refiner graph capture returned an unexpected output count.")
-                        outputs.append(result[0])
-            return tuple(outputs)
+                expected = tuple(self._branches[i].layout if i in self._branches else None
+                                 for i in range(len(packeds)))
+                step = self.fixed_attention.preparer.freeze_step(packeds, expected)
+                for index, branch in enumerate(step):
+                    if index not in self._branches:
+                        self._branches[index] = self._new_branch_state(branch.layout, branch.packed)
+                    else:
+                        self._copy_inputs(self._branches[index], branch.packed[0])
+                states = tuple(self._branches[i] for i in range(len(step)))
+                if self.mode is Magi2RefinerGraphMode.STAGED:
+                    outputs = self._replay_staged(states, caller_stream)
+                else:
+                    self._validate_resident_state()
+                    outputs = tuple(self._replay_resident(state, caller_stream) for state in states)
+                if len(outputs) != len(step):
+                    raise RuntimeError("MAGI-2 refiner graph capture returned an unexpected output count.")
+                return outputs
         except BaseException:
             self._failed = True
             try:
@@ -646,8 +648,10 @@ class Magi2RefinerGraph:
 
     @torch.compiler.disable
     def forward_pair(self, first: tuple[Any, Any, Any, Any, Any],
-                     second: tuple[Any, Any, Any, Any, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+                     second: tuple[Any, Any, Any, Any, Any] | None) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Replay the normal conditional and unconditional B=1 CFG branches."""
+        if second is None:
+            return self.forward(first), None
         first_out, second_out = self._execute((first, second))
         return first_out, second_out
 
@@ -671,6 +675,7 @@ class Magi2RefinerGraph:
                 state.resident_capture.closed = True
                 state.resident_capture.graph = state.resident_capture.outputs = state.resident_capture.inputs = None
         self._branches.clear()
+        self._staged_captures.clear()
         self._restore_attention_backend()
         self._weight_staging = self._pool = self._planner = self._resident_inspected = self.transformer = None
         if first_error is not None and not self._failed:

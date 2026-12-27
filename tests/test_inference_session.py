@@ -1814,3 +1814,21 @@ def test_flow_step_host_schedule(monkeypatch):
                 spy.setattr(torch.Tensor, "__float__", forbid)
                 actual = solver.step(velocity, t, actual, generator=rng).prev_sample
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_session_rejects_unsupported_ring_flags(tmp_path):
+    import pytest
+    from mirai.core.inference.session import InferenceSession
+
+    path = tmp_path / "config.toml"
+    _write_config(path)
+    session = InferenceSession.from_config(str(path), place_on_device=False)
+    try:
+        session.cfg.memory.packed_stream_backend = "io_uring"
+        for flag in ("packed_stream_readv_slot_bank", "packed_stream_native_victim_select"):
+            setattr(session.cfg.memory, flag, True)
+            with pytest.raises(NotImplementedError, match=flag):
+                session.generate(prompt="a cube", out_path=tmp_path / "sample.mp4", **_RUN_KW)
+            setattr(session.cfg.memory, flag, False)
+    finally:
+        session.close()

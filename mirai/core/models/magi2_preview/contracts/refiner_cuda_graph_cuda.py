@@ -168,6 +168,9 @@ def _exercise_mode(mode: str) -> dict[str, int | None]:
             torch.testing.assert_close(actual_first, expected_first, rtol=2e-2, atol=2e-2)
             torch.testing.assert_close(actual_second, expected_second, rtol=2e-2, atol=2e-2)
 
+            conditional = owner.forward(first)
+            torch.testing.assert_close(conditional, expected_first, rtol=2e-2, atol=2e-2)
+
             # New values must flow through the same fixed input addresses on
             # replay; metadata object identity and shapes remain unchanged.
             _mutate_video(first, 0.5)

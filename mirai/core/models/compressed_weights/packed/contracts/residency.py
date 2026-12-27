@@ -427,40 +427,81 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         second_done.record.assert_called_once_with(producer)
         third_done.record.assert_called_once_with(consumer)
 
-    def test_raw_staged_upload_reuses_slots_without_aliasing_results(self) -> None:
-        from contextlib import nullcontext
-        from itertools import cycle
-        from types import SimpleNamespace
-
+    def test_raw_upload_targets_owned_storage(self) -> None:
+        from threading import Lock
         from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
 
         reader = StreamingPackedTensorMapping.__new__(StreamingPackedTensorMapping)
+        reader._closed = reader._raw_staging = True
+        reader._staging_lock = Lock()
+        pool = reader._staging_pool = mock.Mock()
+        reader._pinned_staging_pool = lambda: pool
+        reader._cuda_staging_arena = mock.Mock(side_effect=AssertionError("unexpected arena"))
+        stream = mock.Mock()
+        source = torch.arange(5, dtype=torch.int32)
+        pool.copy_into.side_effect = lambda src, dst, **kw: dst[0].copy_(src[0])
+        result, = reader._copy_staged_to_device([source], "cpu", None, stream)
+        self.assertEqual(pool.copy_into.call_args.args[1][0].data_ptr(), result.data_ptr())
+        torch.testing.assert_close(result, source)
+        self.assertNotEqual(result.data_ptr(), source.data_ptr())
+        pool.copy_coalesced_into.return_value = 1
+        slab, ops = reader._copy_slices_to_contiguous_device([source, source], "cpu", None, stream)
+        self.assertEqual(pool.copy_coalesced_into.call_args.args[1].data_ptr(), slab.data_ptr())
+        self.assertEqual(ops, 1)
+        stream.synchronize.assert_not_called()
+        pool.copy_into.side_effect = RuntimeError("transfer")
+        with self.assertRaisesRegex(RuntimeError, "transfer"):
+            reader._copy_staged_to_device([source], "cpu", None, stream)
+        stream.synchronize.assert_called_once()
+
+        reader._staging_pool = None
+        reader._pinned_staging_pool = lambda: None
+        reader._overlap_telemetry = None
+        values = [source[:2], source[2:]]
+        slab, ops = reader._copy_slices_to_contiguous_device(values, "cpu", torch.float64, stream, slab_rows=5)
+        torch.testing.assert_close(slab, source.double())
+        self.assertEqual(ops, 2)
+
+    def test_prefetched_slot_error_synchronizes_owner_before_release(self) -> None:
+        from mirai.core.models.compressed_weights.packed.packed_stream_prefetch import PackedCudaSlotTransfer
+
+        for wait_error in (True, False):
+            calls = mock.Mock()
+            transfer = PackedCudaSlotTransfer(torch.ones(1), calls.ready, calls.producer, calls.release, calls.lease)
+            if wait_error:
+                calls.consumer.wait_event.side_effect = RuntimeError("wait")
+            with mock.patch("torch.cuda.current_stream", return_value=calls.consumer):
+                with self.assertRaisesRegex(RuntimeError, "wait" if wait_error else "consume"):
+                    with transfer.borrow():
+                        raise RuntimeError("consume")
+            sync = mock.call.producer.synchronize() if wait_error else mock.call.consumer.synchronize()
+            self.assertEqual(calls.mock_calls[-2:], [sync, mock.call.release()])
+
+    def test_raw_borrow_failure_drains_before_release(self) -> None:
+        from contextlib import contextmanager, nullcontext
+        from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+        events = []
+
+        @contextmanager
+        def lease(stream):
+            try:
+                yield torch.empty(64, dtype=torch.uint8)
+            finally:
+                events.append("release")
+
+        reader = StreamingPackedTensorMapping.__new__(StreamingPackedTensorMapping)
         reader._closed = True
-        reader._staging_arena = None
-        reader._staging_arena_device = None
+        reader._staging_lock = nullcontext()
+        reader._cuda_staging_arena = mock.Mock(return_value=mock.Mock(lease=lease))
         reader._staging_pool = mock.Mock()
-
-        def copy_into(sources, targets, *, stream):
-            targets[0].copy_(sources[0])
-
-        reader._staging_pool.copy_into.side_effect = copy_into
-        storage = torch.zeros(2, 8, dtype=torch.uint8)
-        arena = mock.Mock()
-        arena.slot.side_effect = lambda index: storage[index]
-        positions = cycle(range(2))
-        arena.lease.side_effect = lambda _: nullcontext(arena.slot(next(positions)))
-        device = torch.device("cpu")
-        stream = SimpleNamespace(device=device)
-        module = "mirai.core.models.compressed_weights.packed"
-        with mock.patch(f"{module}.fixed_cuda_arena.FixedCudaArena", return_value=arena) as allocate, mock.patch(
-            f"{module}.packed_stream._MAX_RANGE_BYTES", 8,
-        ):
-            first = reader._copy_through_cuda_arena([torch.arange(5, dtype=torch.int32)], device, None, stream)[0]
-            second = reader._copy_through_cuda_arena([torch.tensor([23], dtype=torch.int32)], device, torch.float64, stream)[0]
-        allocate.assert_called_once()
-        self.assertEqual(arena.slot.call_args_list, [mock.call(0), mock.call(1), mock.call(0), mock.call(1)])
-        torch.testing.assert_close(first, torch.arange(5, dtype=torch.int32))
-        torch.testing.assert_close(second, torch.tensor([23], dtype=torch.float64))
+        reader._staging_pool.copy_coalesced_into.side_effect = RuntimeError("transfer")
+        stream = mock.Mock()
+        stream.synchronize.side_effect = lambda: events.append("sync")
+        with self.assertRaisesRegex(RuntimeError, "transfer"):
+            with reader.borrow_through_cuda_arena([torch.ones(2)], "cpu", None, stream):
+                self.fail("failed upload yielded a view")
+        self.assertEqual(events, ["sync", "release"])
 
     def test_raw_borrowed_fields_alias_aligned_slot_during_consumer(self) -> None:
         from contextlib import contextmanager
@@ -687,11 +728,9 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
             pointers.append(buffer.data_ptr())
             fills.append(len(fills) * 7)
 
-            def complete():
-                buffer.copy_((torch.arange(size, dtype=torch.int64) + fills[-1]).to(torch.uint8))
-                return size
-
-            pending.check_bytes_done.side_effect = complete
+            # Simulate the stream-ordered write independently of the host status check.
+            buffer.copy_((torch.arange(size, dtype=torch.int64) + fills[-1]).to(torch.uint8))
+            pending.check_bytes_done.return_value = size
             return pending
 
         handle.raw_read_async.side_effect = submit
@@ -707,6 +746,7 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
             result = _run_read(trace, lambda: reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0"))
             second = reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0")
             borrowed = reader.read_device("shard", offset=4093, nbytes=12, device="cuda:0", destination=destination)
+            borrowed.ready.synchronize()
             allocate.assert_called_once()
             trace.read.assert_called_once_with("shard", 0, 12, 8192, mock.ANY)
         torch.testing.assert_close(result.tensor, torch.arange(4093, 4105).to(torch.uint8))
@@ -835,6 +875,8 @@ class PackedStateResidencyPolicyTests(unittest.TestCase):
         reader._closed = True
         reader._staging_arena = None
         reader._staging_arena_device = None
+        reader._staging_lock = nullcontext()
+        reader._overlap_telemetry = None
         reader._staging_pool = None
         storage = torch.zeros(64, dtype=torch.uint8)
         arena = mock.Mock()

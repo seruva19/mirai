@@ -279,6 +279,26 @@ def attach_refiner_mlp_chunking(
     return attached
 
 
+@contextmanager
+def _host_transfers(enabled: bool, device: torch.device):
+    """Fence a group of D2H writes before exposing the buffers to CPU operations."""
+    pending = False
+
+    def enqueue(destination, source):
+        nonlocal pending
+        asynchronous = enabled and destination.is_pinned()
+        destination.copy_(source, non_blocking=asynchronous)
+        pending |= asynchronous
+
+    try:
+        yield enqueue
+    finally:
+        if pending:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(device))
+            event.synchronize()
+
+
 @torch.compiler.disable
 @_projection_cache()
 def _chunked_refiner_attention_forward(
@@ -331,26 +351,29 @@ def _chunked_refiner_attention_forward(
     staging_device = torch.device("cpu") if cpu_activations else compute_device
     offloaded = staging_device != compute_device
 
-    q = torch.empty(
-        (tokens, heads_q, int(module.config.head_dim)),
-        device=staging_device,
-        dtype=torch.bfloat16,
-    )
-    k = torch.empty(
-        (tokens, heads_kv, int(module.config.head_dim)),
-        device=staging_device,
-        dtype=torch.bfloat16,
-    )
-    v = torch.empty_like(k)
-    gate = (
-        torch.empty(
-            (tokens, heads_q, 1),
-            device=staging_device,
-            dtype=torch.float32,
-        )
-        if bool(module.config.enable_attn_gating)
-        else None
-    )
+    pin = offloaded and compute_device.type == "cuda"
+
+    def allocate(shape, dtype=torch.bfloat16):
+        nonlocal pin
+        if pin:
+            try:
+                return torch.empty(shape, device="cpu", dtype=dtype, pin_memory=True)
+            except RuntimeError:
+                pin = False
+        return torch.empty(shape, device=staging_device, dtype=dtype)
+
+    dim = int(module.config.head_dim)
+    q_shape = (heads_q, tokens, dim) if cpu_activations else (tokens, heads_q, dim)
+    kv_shape = (heads_kv, tokens, dim) if cpu_activations else (tokens, heads_kv, dim)
+    q = allocate(q_shape)
+    k = allocate(kv_shape)
+    v = allocate(kv_shape)
+    gate = allocate((tokens, heads_q, 1), torch.float32) if module.config.enable_attn_gating else None
+    positions = permute_mapping
+    if offloaded:
+        positions = allocate(permute_mapping.shape, permute_mapping.dtype)
+        with _host_transfers(pin, compute_device) as enqueue:
+            enqueue(positions, permute_mapping)
     sin_emb, cos_emb = rope.tensor_split(2, -1)
     group_offset = 0
     for modality, group_tokens in enumerate(group_sizes):
@@ -401,24 +424,27 @@ def _chunked_refiner_attention_forward(
                 cos_emb[original_positions],
                 sin_emb[original_positions],
             ).squeeze(0)
-            positions_staging = (
-                original_positions.to(staging_device) if offloaded else original_positions
-            )
-            q.index_copy_(
-                0, positions_staging, q_chunk.to(device=staging_device, dtype=torch.bfloat16)
-            )
-            k.index_copy_(
-                0, positions_staging, k_chunk.to(device=staging_device, dtype=torch.bfloat16)
-            )
-            v.index_copy_(
-                0, positions_staging, v_chunk.to(device=staging_device, dtype=torch.bfloat16)
-            )
+            chunks = (q_chunk.bfloat16(), k_chunk.bfloat16(), v_chunk.bfloat16())
             if gate is not None:
-                gate[start:end].copy_(
-                    module.linear_g(
-                        normalized, modality_dispatcher=dispatcher
-                    ).to(device=staging_device, dtype=torch.float32).unsqueeze(-1)
-                )
+                gating = module.linear_g(normalized, modality_dispatcher=dispatcher).float().unsqueeze(-1)
+            if offloaded:
+                staging = tuple(allocate(part.shape) for part in chunks)
+                with _host_transfers(pin, compute_device) as enqueue:
+                    for dst, src in zip(staging, chunks, strict=True):
+                        enqueue(dst, src.contiguous())
+                    if gate is not None:
+                        enqueue(gate[start:end], gating)
+                del dst, src
+                chunks = staging
+                del staging
+            elif gate is not None:
+                gate[start:end].copy_(gating)
+            for buffer, part in zip((q, k, v), chunks, strict=True):
+                if cpu_activations:
+                    buffer.index_copy_(1, positions[start:end], part.transpose(0, 1))
+                else:
+                    buffer.index_copy_(0, positions[start:end], part)
+            del buffer, part, chunks
         group_offset = group_end
     del normalized, qkv, q_chunk, k_chunk, v_chunk
 
@@ -447,28 +473,34 @@ def _chunked_refiner_attention_forward(
             getattr(module, "_mirai_refiner_dense_attention_backend", None),
         )
 
-    if head_chunk_size == 0 and not offloaded:
+    if head_chunk_size == 0 and not cpu_activations:
         attended = _run_attention(q, k, v)
         del q, k, v
     else:
         step_q = min(head_chunk_size, heads_q) if head_chunk_size > 0 else heads_q
         inplace_reuse = not torch.is_grad_enabled()
-        attended = q if inplace_reuse else torch.empty_like(q)
-        for q_start in range(0, heads_q, step_q):
-            q_end = min(q_start + step_q, heads_q)
-            kv_start = q_start // group_size
-            kv_end = q_end // group_size
-            if step_q < heads_q or offloaded:
-                q_in = q[:, q_start:q_end, :].to(device=compute_device).contiguous()
-                k_in = k[:, kv_start:kv_end, :].to(device=compute_device).contiguous()
-                v_in = v[:, kv_start:kv_end, :].to(device=compute_device).contiguous()
-            else:
-                q_in, k_in, v_in = q, k, v
-            chunk_attended = _run_attention(q_in, k_in, v_in)
-            attended[:, q_start:q_end, :].copy_(
-                chunk_attended.to(device=staging_device, dtype=attended.dtype)
-            )
-            del q_in, k_in, v_in, chunk_attended
+        attended = q if inplace_reuse else allocate(q_shape)
+
+        def head_slice(buffer, start, end):
+            if cpu_activations:
+                return buffer[start:end].to(compute_device, non_blocking=pin).transpose(0, 1)
+            return buffer[:, start:end].contiguous()
+
+        with _host_transfers(pin, compute_device) as enqueue:
+            for q_start in range(0, heads_q, step_q):
+                q_end = min(q_start + step_q, heads_q)
+                kv_start, kv_end = q_start // group_size, q_end // group_size
+                chunk_attended = _run_attention(
+                    head_slice(q, q_start, q_end),
+                    head_slice(k, kv_start, kv_end),
+                    head_slice(v, kv_start, kv_end),
+                )
+                if cpu_activations:
+                    # Same-stream H2D precedes reuse of these query heads for D2H.
+                    enqueue(attended[q_start:q_end], chunk_attended.transpose(0, 1).contiguous())
+                else:
+                    attended[:, q_start:q_end].copy_(chunk_attended)
+                del chunk_attended
         del k, v
         if not inplace_reuse:
             del q
@@ -492,17 +524,15 @@ def _chunked_refiner_attention_forward(
                 if modalities > 1
                 else modality_dispatcher
             )
-            original_positions = permute_mapping[start:end]
-            positions_staging = (
-                original_positions.to(staging_device) if offloaded else original_positions
-            )
-            attended_chunk = attended[positions_staging]
-            if offloaded:
-                attended_chunk = attended_chunk.to(device=compute_device)
+            if cpu_activations:
+                gathered = allocate((end - start, heads_q, dim)) if pin and not attended.requires_grad else None
+                attended_chunk = torch.index_select(
+                    attended.transpose(0, 1), 0, positions[start:end], out=gathered
+                ).to(compute_device, non_blocking=pin)
+            else:
+                attended_chunk = attended[positions[start:end]]
             if gate is not None:
-                gate_chunk = gate[start:end]
-                if offloaded:
-                    gate_chunk = gate_chunk.to(device=compute_device)
+                gate_chunk = gate[start:end].to(compute_device, non_blocking=pin)
                 attended_chunk = attended_chunk * torch.sigmoid(gate_chunk)
             attended_chunk = attended_chunk.reshape(
                 -1, heads_q * module.config.head_dim
@@ -1015,9 +1045,21 @@ class Magi2Refiner:
     def forward_pair(
         self,
         first: tuple[Any, Any, Any, Any, Any],
-        second: tuple[Any, Any, Any, Any, Any],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        second: tuple[Any, Any, Any, Any, Any] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Evaluate two CFG branches while staging each transformer layer once."""
+        from mirai.vendors.magi2_preview.infra.parallelism.context_parallel.ulysses_scheduler import (
+            ulysses_scheduler,
+        )
+
+        try:
+            if second is None:
+                return self.forward(first), None
+            return self._forward_pair(first, second)
+        finally:
+            ulysses_scheduler().reset()
+
+    def _forward_pair(self, first, second) -> tuple[torch.Tensor, torch.Tensor]:
         owner = self._cuda_graph_owner
         if owner is not None:
             if self._block_swap_manager is not None:
@@ -1025,15 +1067,15 @@ class Magi2Refiner:
             return owner.forward_pair(first, second)
         transformer = self.transformer
         with self._bind_fixed_attention((first, second)) as frozen:
-            branches = [
-                _prepare_refiner_branch(transformer, frozen[0]),
-                _prepare_refiner_branch(transformer, frozen[1]),
-            ]
-            compute_device = branches[0].x.device
-            stage_x_on_cpu = self.cpu_activations and compute_device.type != "cpu"
-            if stage_x_on_cpu:
-                for branch in branches:
+            branches = []
+            for packed in frozen:
+                branch = _prepare_refiner_branch(transformer, packed)
+                if not branches:
+                    compute_device = branch.x.device
+                    stage_x_on_cpu = self.cpu_activations and compute_device.type != "cpu"
+                if stage_x_on_cpu:
                     branch.x = branch.x.to(device="cpu")
+                branches.append(branch)
             manager = self._block_swap_manager
             self._paired_staging = True
             try:
@@ -1058,11 +1100,8 @@ class Magi2Refiner:
                                 cp_split_sizes=branch.cp_split_sizes,
                             )
                             del x_in
-                            if stage_x_on_cpu:
-                                branch.x = x_out.to(device="cpu")
-                                del x_out
-                            else:
-                                branch.x = x_out
+                            branch.x = x_out.to(device="cpu") if stage_x_on_cpu else x_out
+                            del x_out
                     if manager is not None:
                         manager.after_block(index)
             finally:

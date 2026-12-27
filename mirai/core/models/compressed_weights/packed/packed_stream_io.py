@@ -158,6 +158,41 @@ class _PersistentWaveArena:
                 self.arena_bytes = 0
 
 
+class _VictimSelector:
+    """Reusable index and reservation arrays, serialized by the host cache lock."""
+
+    def __init__(self, select):
+        self._select = select
+        self._keys = []
+
+    def __call__(self, candidates, reserved, protected):
+        count = 0
+        for key in candidates:
+            if count == len(self._keys):
+                capacity = max(16, 2 * count)
+                self._keys.extend([None] * (capacity - count))
+                self._order = (ctypes.c_uint32 * capacity)(*range(capacity))
+                mask = (ctypes.c_uint8 * capacity)()
+                if count:
+                    ctypes.memmove(mask, self._mask, count)
+                self._mask = mask
+            self._keys[count] = key
+            self._mask[count] = bool(reserved.get(key) or key in protected)
+            count += 1
+        if not count:
+            return None
+        index = self._select(self._order, self._mask, None, count, 0)
+        if index == -1:
+            return None
+        if not 0 <= index < count or self._mask[index]:
+            raise RuntimeError("Invalid native eviction candidate.")
+        return self._keys[index]
+
+
+class _IOVec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+
 class MiraiUringReadOp(ctypes.Structure):
     _fields_ = [
         ("fd", ctypes.c_int),
@@ -1632,7 +1667,7 @@ class DirectPackedShardReader:
             scratch = iter(buffers)
             reads = [(target if use else next(scratch)[0], w.file_offset)
                      for target, use, w in zip(targets, direct, windows, strict=True)]
-            counts = self._windows_file.read_wave(reads)
+            counts = self._windows_file.read_wave(reads, direct=direct)
             for (source, _), target, use, w in zip(reads, targets, direct, windows, strict=True):
                 if use:
                     self._record_zero_copy(len(target))
@@ -1646,7 +1681,7 @@ class DirectPackedShardReader:
 
     def _read_aligned(self, buffer: memoryview, offset: int) -> int:
         if getattr(self, "_windows_file", None) is not None:
-            return self._windows_file.read_at(buffer, offset)
+            return self._windows_file.read_at(buffer, offset, direct=self._zero_copy_reads)
         return os.preadv(self.fd, [buffer], offset)
 
     def close(self) -> None:
@@ -1661,13 +1696,24 @@ class DirectPackedShardReader:
         return False
 
 
+# Ring teardown may leave kernel references to an unfinished READV.
+_URING_DMA_QUARANTINE: list[PinnedSlotBank] = []
+
+
 class IoUringPackedShardReader(DirectPackedShardReader):
+    _disabled_opt_flags = 0
+    _readv_pin_limit: int | None = None
     _supports_windows = False
     _FIXED_BYTES = 2 * 1024 * 1024
     _FIXED_MODES = {"fixed", "fixed_sqpoll", "fixed_sqpoll_hugepages"}
     _BATCH_MODES = {"batch", "batch_sqpoll", "batch_sqpoll_hugepages"}
     _ROLLING_MODES = {"rolling", "rolling_sqpoll"}
     _MODES = {"legacy", *_FIXED_MODES, *_BATCH_MODES, *_ROLLING_MODES}
+
+    def reserve_readv_pinning(self, available: int) -> int:
+        size = self._FIXED_BYTES + self.alignment.alignment_bytes - 1
+        self._readv_pin_limit = size if size <= available else 0
+        return self._readv_pin_limit
 
     @property
     def fixed_buffer_bytes(self) -> int:
@@ -1682,6 +1728,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         persistent_wave_arena: bool = False, zero_copy_reads: bool = False,
         opt_flags: int | str | Sequence[str] | None = None,
         dual_register_cuda: bool | None = None,
+        readv_slot_bank: bool = False,
     ) -> None:
         super().__init__(
             path, persistent_wave_arena=persistent_wave_arena and shared is None,
@@ -1689,6 +1736,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         )
         try:
             self._owns_ring = shared is None
+            self._ring_owner = shared if shared is not None else self
+            self._readv_slot_bank = readv_slot_bank
+            self._readv_bank = None
             if shared is not None:
                 for name in (
                     "_bridge", "_handle", "_ring_lock", "_fixed", "mode", "_queue_depth",
@@ -1703,7 +1753,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             library = os.environ.get("MIRAI_PACKED_IO_URING_LIBRARY")
             if not library:
                 raise RuntimeError("Set MIRAI_PACKED_IO_URING_LIBRARY to the compiled liburing bridge path.")
-            self.mode = os.environ.get("MIRAI_PACKED_IO_URING_MODE", "legacy")
+            self.mode = os.environ.get("MIRAI_PACKED_IO_URING_MODE", "batch" if readv_slot_bank else "legacy")
+            if readv_slot_bank and self.mode not in self._BATCH_MODES:
+                raise ValueError("Packed READV requires a batched io_uring mode.")
             if self.mode not in self._MODES:
                 raise ValueError(f"Unsupported MIRAI_PACKED_IO_URING_MODE {self.mode!r}.")
             depth = int(os.environ.get("MIRAI_PACKED_IO_URING_DEPTH", "64"))
@@ -1718,6 +1770,16 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             self._bridge.mirai_uring_read.restype = ctypes.c_int
             self._bridge.mirai_uring_close.argtypes = [ctypes.c_void_p]
             self._bridge.mirai_uring_close.restype = None
+            ready = getattr(self._bridge, "mirai_uring_is_ready", None)
+            if ready is not None:
+                ready.argtypes = [ctypes.c_void_p]
+                ready.restype = ctypes.c_int
+            readv = getattr(self._bridge, "mirai_uring_readv_contiguous", None)
+            if readv is not None:
+                readv.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_IOVec), ctypes.c_int, ctypes.c_uint64,
+                ]
+                readv.restype = ctypes.c_int
             self._handle = ctypes.c_void_p()
             self._ring_lock = threading.RLock() if persistent_wave_arena else threading.Lock()
             self._fixed = None
@@ -1856,14 +1918,8 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 if probe_rc < 0 and (-probe_rc) in _IO_URING_FLAG_FALLBACK_ERRNOS:
                     self._bridge.mirai_uring_close(self._handle)
                     self._handle = ctypes.c_void_p()
-                    orig_requested = self._requested_opt_flags
-                    self._opt_flags_fallback = True
-                    self._requested_opt_flags = orig_requested & ~IO_URING_OPT_IOPOLL
-                    try:
-                        result = self._open_batched(depth)
-                    finally:
-                        self._requested_opt_flags = orig_requested
-                    self._opt_flags_fallback = True
+                    self._disabled_opt_flags |= IO_URING_OPT_IOPOLL
+                    result = self._open_batched(depth)
             if result < 0:
                 raise OSError(-result, f"io_uring {self.mode} initialization failed: {os.strerror(-result)}")
         except BaseException:
@@ -1943,7 +1999,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         # readers; Linux IORING_SETUP_SINGLE_ISSUER rejects submissions from any
         # thread other than the creator (-EEXIST) even when serialized by a lock.
         # Reserve SINGLE_ISSUER for dedicated-issuer rolling rings.
-        effective_opt_flags = requested_opt_flags & ~IO_URING_OPT_SINGLE_ISSUER
+        effective_opt_flags = requested_opt_flags & ~IO_URING_OPT_SINGLE_ISSUER & ~self._disabled_opt_flags
         if effective_opt_flags != requested_opt_flags:
             self._opt_flags_fallback = True
 
@@ -2059,7 +2115,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             offset=offset, nbytes=len(target), file_size=self.alignment.file_size,
             alignment_bytes=self.alignment.alignment_bytes,
         )
-        with self._ring_lock, memoryview(self._fixed).cast("B") as fixed:
+        with self._ring_lock, ExitStack() as stack:
+            self._ensure_ready()
+            fixed = stack.enter_context(memoryview(getattr(self, "_ring_owner", self)._fixed).cast("B"))
             payload_start = window.payload_offset
             payload_end = payload_start + len(target)
             for start in range(0, window.read_bytes, self._FIXED_BYTES):
@@ -2097,6 +2155,8 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 self._record_read(count)
             self._batch_waves += 1
         else:
+            if getattr(self, "_readv_slot_bank", False) and priority == "high":
+                windows = self._readv_runs(windows)
             fixed = [w for w in windows if w.read_bytes <= self._fixed_slot_bytes]
             large = [w for w in windows if w.read_bytes > self._fixed_slot_bytes]
             if fixed:
@@ -2126,12 +2186,13 @@ class IoUringPackedShardReader(DirectPackedShardReader):
             )
             start = aligned.file_offset
             end = start + aligned.read_bytes
-            direct = (
-                not split and getattr(self, "_zero_copy_reads", False)
-                and aligned.read_bytes == len(target)
-                and is_aligned_buffer(target, self.alignment.alignment_bytes)
+            separate_target = aligned.read_bytes == len(target) and (
+                getattr(self, "_readv_slot_bank", False) or (
+                    getattr(self, "_zero_copy_reads", False)
+                    and is_aligned_buffer(target, self.alignment.alignment_bytes)
+                )
             )
-            if direct or (not split and aligned.read_bytes > limit):
+            if not split and (separate_target or aligned.read_bytes > limit):
                 separate.append(_PhysicalRead(start, aligned.read_bytes, [(aligned.payload_offset, target)]))
                 physical[index] = aligned.read_bytes
                 continue
@@ -2156,6 +2217,126 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         windows.extend(separate)
         return windows, physical
 
+    def victim_selector(self):
+        select = getattr(self._bridge, "mirai_select_victim", None)
+        if select is None:
+            return None
+        select.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int,
+        ]
+        select.restype = ctypes.c_int
+        return _VictimSelector(select)
+
+    def _ensure_ready(self):
+        # The owner and its shard readers share the same c_void_p and lock.
+        probe = getattr(self._bridge, "mirai_uring_is_ready", None)
+        if probe is None or (self._handle and probe(self._handle)):
+            return
+        owner = getattr(self, "_ring_owner", self)
+        if owner._handle:
+            owner._bridge.mirai_uring_close(owner._handle)
+            owner._handle.value = None
+        if owner.mode in self._BATCH_MODES:
+            rc = owner._open_batched(owner._queue_depth)
+        elif owner.mode in self._FIXED_MODES:
+            rc = owner._open_legacy_fixed()
+        else:
+            rc = owner._bridge.mirai_uring_open(ctypes.byref(owner._handle))
+        if rc < 0:
+            raise OSError(-rc, "Could not reopen failed io_uring ring.")
+
+    def _direct_window(self, window):
+        return (
+            (getattr(self, "_zero_copy_reads", False) or getattr(self, "_readv_slot_bank", False))
+            and len(window.parts) == 1 and window.parts[0][0] == 0
+            and window.read_bytes == len(window.parts[0][1])
+            and window.file_offset % self.alignment.alignment_bytes == 0
+            and window.read_bytes % self.alignment.alignment_bytes == 0
+            and is_aligned_buffer(window.parts[0][1], self.alignment.alignment_bytes)
+        )
+
+    def _readv_runs(self, windows):
+        native = getattr(self._bridge, "mirai_uring_readv_contiguous", None)
+        if native is None and not hasattr(os, "preadv"):
+            return windows
+        ordered = sorted(windows, key=lambda w: w.file_offset)
+        if any(a.file_offset + a.read_bytes > b.file_offset for a, b in zip(ordered, ordered[1:])):
+            # Duplicate and nested requests are valid independent batch operations.
+            return windows
+        runs = split_contiguous_read_runs(
+            [ReadExtent(str(idx), w.file_offset, w.read_bytes) for idx, w in enumerate(ordered)]
+        )
+        remaining = []
+        cursor = 0
+        for run in runs:
+            group = ordered[cursor:cursor + len(run.extents)]
+            cursor += len(group)
+            total = run.total_bytes
+            if not 2 <= len(group) <= 16 or total > 2**31 - 1:
+                remaining.extend(group)
+                continue
+            direct = [self._direct_window(w) for w in group]
+            bounce = sum(w.read_bytes for w, skip in zip(group, direct, strict=True) if not skip)
+            if bounce > self._FIXED_BYTES:
+                remaining.extend(group)
+                continue
+            with self._ring_lock, ExitStack() as stack:
+                self._ensure_ready()
+                if bounce:
+                    owner = getattr(self, "_ring_owner", self)
+                    if getattr(owner, "_readv_bank", None) is None:
+                        limit = owner._readv_pin_limit
+                        if limit is None:
+                            limit = max(0, pin_budget_bytes() - getattr(owner, "_registered_buffer_bytes", 0))
+                        owner._readv_bank = PinnedSlotBank(
+                            1, self._FIXED_BYTES, alignment=self.alignment.alignment_bytes, pin_limit=limit
+                        )
+                    bank = owner._readv_bank
+                    slot = bank.acquire_for_io()
+                    stack.callback(bank.cancel_or_fail, slot, io_done=True)
+                    scratch = bank.buffer(slot)
+                views = []
+                pos = 0
+                for w, skip in zip(group, direct, strict=True):
+                    if skip:
+                        views.append(w.parts[0][1])
+                    else:
+                        views.append(scratch[pos:pos + w.read_bytes])
+                        pos += w.read_bytes
+                offset = group[0].file_offset
+                if native is not None:
+                    vectors = (_IOVec * len(group))(*(_IOVec(buffer_address(v), len(v)) for v in views))
+                    count = native(self._handle, self.fd, vectors, len(group), offset)
+                else:
+                    count = os.preadv(self.fd, views, offset)
+                if count < 0:
+                    ready = getattr(self._bridge, "mirai_uring_is_ready", None)
+                    if bounce and native is not None and ready is not None and not ready(self._handle):
+                        stack.pop_all()
+                        bank.cancel_or_fail(slot, io_done=False)
+                        _URING_DMA_QUARANTINE.append(bank)
+                        owner._readv_bank = None
+                        owner._readv_pin_limit = 0
+                    raise OSError(-count, "io_uring READV failed.")
+                if count != total:
+                    raise EOFError(f"Packed READV returned {count} of {total} bytes.")
+                if bounce:
+                    bank.mark_ready(slot, bytes_read=bounce, expected_bytes=bounce)
+                for w, view, skip in zip(group, views, direct, strict=True):
+                    if skip:
+                        self._record_zero_copy(w.read_bytes)
+                    else:
+                        w.copy_from(view)
+                if bounce:
+                    bank.release(slot)
+                if bounce and getattr(self, "_zero_copy_reads", False):
+                    with self._count_lock:
+                        self.zero_copy_fallbacks += direct.count(False)
+                self._record_read(count)
+                self._batch_waves += 1
+        return remaining
+
     def _read_waves(self, windows: list[_PhysicalRead], priority: str, *, use_fixed: bool) -> None:
         count = len(windows)
         # Use best-effort class (2) for both paths with distinct levels (0 vs 7)
@@ -2167,43 +2348,40 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         while wave_start < count:
             wave_windows = windows[wave_start:wave_start + wave_limit]
             wave_count = len(wave_windows)
-            zero_copy = getattr(self, "_zero_copy_reads", False) and all(
-                len(window.parts) == 1 and window.read_bytes == len(window.parts[0][1])
-                and is_aligned_buffer(window.parts[0][1], self.alignment.alignment_bytes)
-                for window in wave_windows
-            )
-            wave_fixed = use_fixed and not zero_copy
+            direct = [self._direct_window(window) for window in wave_windows]
             arena = getattr(self, "_wave_arena", None)
-            if arena is not None and not wave_fixed and not zero_copy:
-                # Direct-read window sizes already include alignment padding.
-                wave_bytes = wave_windows[0].read_bytes
-                wave_count = 1
-                for window in wave_windows[1:]:
-                    wave_bytes += window.read_bytes
-                    if wave_bytes > arena.max_bytes:
+            if arena is not None and not use_fixed:
+                wave_bytes = 0
+                for index, window in enumerate(wave_windows):
+                    if not direct[index]:
+                        wave_bytes += window.read_bytes
+                    if index and wave_bytes > arena.max_bytes:
+                        wave_count = index
+                        wave_windows = wave_windows[:index]
+                        direct = direct[:index]
                         break
-                    wave_count += 1
-                wave_windows = wave_windows[:wave_count]
+            bounce_sizes = [w.read_bytes for w, skip in zip(wave_windows, direct, strict=True) if not skip]
+            # The batch ABI has a single READ_FIXED flag. Mixed waves can still use
+            # registered slot addresses as ordinary READ destinations.
             ops = (MiraiUringReadOp * wave_count)()
             with ExitStack() as stack:
-                if getattr(self, "_persistent_wave_arena", False):
-                    stack.enter_context(self._ring_lock)
-                if not wave_fixed and not zero_copy:
-                    scratches = stack.enter_context(
-                        self._scratch_wave([window.read_bytes for window in wave_windows])
-                    )
+                stack.enter_context(self._ring_lock)
+                self._ensure_ready()
+                use_fixed = use_fixed and bool(getattr(self, "_ring_owner", self)._fixed_slot_bytes)
+                wave_fixed = use_fixed and not any(direct)
+                if not use_fixed and bounce_sizes:
+                    scratches = iter(stack.enter_context(self._scratch_wave(bounce_sizes)))
                 for index, window in enumerate(wave_windows):
-                    if wave_fixed:
+                    slot_index = 0
+                    if direct[index]:
+                        address = buffer_address(window.parts[0][1])
+                    elif use_fixed:
                         slot_index = index
                         address = int(self._bridge.mirai_uring_fixed_slot(self._handle, slot_index))
                         if not address:
                             raise RuntimeError("io_uring bridge returned no registered batch slot.")
-                    elif zero_copy:
-                        address = buffer_address(window.parts[0][1])
-                        slot_index = 0
                     else:
-                        address = scratches[index][1]
-                        slot_index = 0
+                        address = next(scratches)[1]
                     ops[index].fd = self.fd
                     ops[index].length = window.read_bytes
                     ops[index].offset = window.file_offset
@@ -2211,13 +2389,9 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                     ops[index].result = 0
                     ops[index].ioprio = ioprio
                     ops[index].slot_index = slot_index
-                # Hold _ring_lock across both read_batch and fixed-slot copyout so
-                # concurrent threads sharing the ring cannot overwrite fixed slots.
-                if not getattr(self, "_persistent_wave_arena", False):
-                    stack.enter_context(self._ring_lock)
-                if getattr(self, "_zero_copy_reads", False) and not zero_copy:
+                if getattr(self, "_zero_copy_reads", False) and bounce_sizes:
                     with self._count_lock:
-                        self.zero_copy_fallbacks += wave_count
+                        self.zero_copy_fallbacks += len(bounce_sizes)
                 result = self._bridge.mirai_uring_read_batch(
                     self._handle, ops, wave_count, int(wave_fixed)
                 )
@@ -2231,7 +2405,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                         raise EOFError(
                             f"Packed io_uring batch read returned {read} of {window.read_bytes} bytes."
                         )
-                    if zero_copy:
+                    if direct[index]:
                         self._record_zero_copy(read)
                     else:
                         for start, target in window.parts:
@@ -2245,6 +2419,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
         if getattr(self, "_rolling_ring", None) is not None or not getattr(self, "_handle", None):
             return super()._read_aligned(buffer, offset)
         with self._ring_lock:
+            self._ensure_ready()
             address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
             result = self._bridge.mirai_uring_read(self._handle, self.fd, address, len(buffer), offset)
         if result < 0:
@@ -2261,6 +2436,7 @@ class IoUringPackedShardReader(DirectPackedShardReader):
                 if getattr(self, "_handle", None):
                     self._bridge.mirai_uring_close(self._handle)
                     self._handle = ctypes.c_void_p()
+                self._readv_bank = None
                 super().close()
             else:
                 if self.fd >= 0:
@@ -2345,7 +2521,9 @@ class SlotState:
 class PinnedSlotBank:
     """Preallocated slot bank enforcing FREE -> FILLING_IO -> READY -> IN_USE_H2D -> FREE."""
 
-    def __init__(self, slot_count: int, slot_bytes: int) -> None:
+    def __init__(
+        self, slot_count: int, slot_bytes: int, *, alignment: int = 0, pin_limit: int | None = None
+    ) -> None:
         if type(slot_count) is not int or slot_count < 1:
             raise ValueError("slot_count must be a positive integer.")
         if type(slot_bytes) is not int or slot_bytes < 1:
@@ -2353,7 +2531,28 @@ class PinnedSlotBank:
         self.slot_count = slot_count
         self.slot_bytes = slot_bytes
         self._states: list[str] = [SlotState.FREE] * slot_count
-        self._buffers: list[bytearray] = [bytearray(slot_bytes) for _ in range(slot_count)]
+        if alignment:
+            import torch
+
+            self._buffers = []
+            remaining = pin_budget_bytes()
+            if pin_limit is not None:
+                remaining = min(remaining, pin_limit)
+            size = slot_bytes + alignment - 1
+            for _ in range(slot_count):
+                if size <= remaining and torch.cuda.is_available():
+                    try:
+                        storage = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+                    except (RuntimeError, MemoryError):
+                        pass
+                    else:
+                        remaining -= size
+                        start = -storage.data_ptr() % alignment
+                        self._buffers.append(storage[start:start + slot_bytes].numpy())
+                        continue
+                self._buffers.append(allocate_aligned_uint8_tensor(slot_bytes, alignment).numpy())
+        else:
+            self._buffers = [bytearray(slot_bytes) for _ in range(slot_count)]
         self._generations: list[int] = [0] * slot_count
 
     def state(self, slot_idx: int) -> str:

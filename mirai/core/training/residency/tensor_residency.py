@@ -129,12 +129,10 @@ class PinnedHostStagingPool:
         self,
         budget_bytes: int,
         *,
-        slots: int = 3,
+        slots: int | None = None,
         write_combined: bool | None = None,
         batch_copy: bool | None = None,
     ) -> None:
-        if slots < 2 or int(budget_bytes) < slots:
-            raise ValueError("Pinned staging requires at least two nonempty slots.")
         if batch_copy is None:
             mode = os.environ.get("MIRAI_CUDA_BATCH_COPY", "0")
             if mode not in {"0", "1"}:
@@ -142,6 +140,10 @@ class PinnedHostStagingPool:
             use_batch_copy = mode == "1"
         else:
             use_batch_copy = bool(batch_copy)
+        if slots is None:
+            slots = 4 if use_batch_copy and budget_bytes >= 4 else 3
+        if slots < 2 or int(budget_bytes) < slots:
+            raise ValueError("Pinned staging requires at least two nonempty slots.")
         self._batch_copy = _cuda_batch_copy() if use_batch_copy else None
         self.batch_copy_requested = use_batch_copy
         self.batch_submissions = self.batched_chunks = 0
@@ -253,14 +255,27 @@ class PinnedHostStagingPool:
                 for index, (target, segments) in zip(slots, wave, strict=True)
             ]
 
-        # Leave a slot for CPU packing while the previous wave is in flight.
-        width = max(2, len(self._buffers) - 1)
+        # A two-slot pool can batch a pair only after fencing the previous pair.
+        count = len(self._buffers)
+        width = 2 if count == 2 else count // 2
+        overlap = count >= 2 * width
+
+        def submit(start):
+            wave = list(islice(plans, width))
+            if not wave:
+                return (), None
+            slots = [(start + i) % count for i in range(len(wave))]
+            return slots, self._worker.submit(stage, slots, wave)
+
         transfers = 0
         with torch.cuda.stream(stream):
-            while wave := list(islice(plans, width)):
-                slots = [(self._next_slot + i) % len(self._buffers) for i in range(len(wave))]
-                pairs = self._worker.submit(stage, slots, wave).result()
-                try:
+            slots, pending = submit(self._next_slot)
+            try:
+                while pending is not None:
+                    pairs = pending.result()
+                    next_slot = (slots[-1] + 1) % count
+                    if overlap:
+                        next_slots, pending = submit(next_slot)
                     with self.h2d_scope(stream):
                         submitted = False
                         if len(pairs) > 1 and self._batch_copy is not None:
@@ -281,11 +296,17 @@ class PinnedHostStagingPool:
                             event = torch.cuda.Event()
                         event.record(stream)
                         self._events[index] = event
-                except BaseException:
-                    stream.synchronize()
-                    raise
-                self._next_slot = (slots[-1] + 1) % len(self._buffers)
-                transfers += len(wave)
+                    transfers += len(slots)
+                    self._next_slot = next_slot
+                    if overlap:
+                        slots = next_slots
+                    else:
+                        slots, pending = submit(next_slot)
+            except BaseException:
+                if pending is not None:
+                    pending.exception()
+                stream.synchronize()
+                raise
         return transfers
 
     def copy_coalesced_into(
@@ -457,9 +478,9 @@ class PinnedHostStagingPool:
                 event.record(stream)
                 self._events[slot_idx] = event
         except BaseException:
-            stream.synchronize()
             if pending is not None:
                 pending.exception()
+            stream.synchronize()
             raise
         return transfers
 
@@ -538,9 +559,9 @@ class PinnedHostStagingPool:
                 event.record(stream)
                 self._events[index] = event
         except BaseException:
-            stream.synchronize()
             if pending is not None:
                 pending.exception()
+            stream.synchronize()
             raise
 
     def close(self) -> None:

@@ -365,6 +365,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     supports_native_cfg_schedule = True
     supports_native_diffusion_cache = True
+    supports_packed_stream_ring_options = True
     native_block_sparse_cfg_modes = ("batched",)
     rhymeflow_cfg_modes = ("batched",)
     rhymeflow_default_cfg_mode = "batched"
@@ -448,6 +449,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._packed_stream_persistent_wave_arena = bool(
             getattr(memory_config, "packed_stream_persistent_wave_arena", False)
         )
+        self._packed_stream_readv_slot_bank = bool(getattr(memory_config, "packed_stream_readv_slot_bank", False))
+        self._packed_stream_native_victim_select = bool(getattr(memory_config, "packed_stream_native_victim_select", False))
         self._packed_stream_zero_copy_reads = bool(
             getattr(memory_config, "packed_stream_zero_copy_reads", False)
         )
@@ -1809,6 +1812,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             stream_prefetch_depth=getattr(self, "_packed_stream_prefetch_depth", 0),
             stream_overlap_telemetry=getattr(self, "_packed_stream_overlap_telemetry", False),
             stream_persistent_wave_arena=getattr(self, "_packed_stream_persistent_wave_arena", False),
+            stream_readv_slot_bank=getattr(self, "_packed_stream_readv_slot_bank", False),
+            stream_native_victim_select=getattr(self, "_packed_stream_native_victim_select", False),
             stream_zero_copy_reads=getattr(self, "_packed_stream_zero_copy_reads", False),
             stream_cache_eviction=getattr(self, "_packed_stream_cache_eviction", "lru"),
             expert_read_gap_bytes=getattr(self, "_expert_read_gap_bytes", 0),

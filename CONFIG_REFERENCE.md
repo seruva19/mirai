@@ -8256,14 +8256,14 @@ Optional path to a JSON manifest specifying per-layer `(floor, cap)` slot quotas
 - **Type:** bool
 - **Default:** `false`
 
-Enables opt-in scatter-gather reads (`io_uring READV` / `preadv` fallback) directly into a preallocated pinned host slot bank ([`packed_stream_io.py`](mirai/core/models/compressed_weights/packed/packed_stream_io.py)).
+Enables scatter-gather reads (`io_uring READV` with a `preadv` fallback). Scratch slots use aligned pageable memory when the pinned host budget or allocation is insufficient. Requires `packed_stream_backend="io_uring"` and a pipeline that forwards the option (MAGI-2 Preview).
 
 ### `packed_stream_native_victim_select`
 
 - **Type:** bool
 - **Default:** `false`
 
-Enables the optional C ring-index victim selector in `packed_io_uring.c` for low-overhead eviction decisions without Python allocations.
+Enables the optional C ring-index victim selector in `packed_io_uring.c` for low-overhead eviction decisions without Python allocations. Requires `packed_stream_backend="io_uring"` and a pipeline that forwards the option (MAGI-2 Preview).
 
 ### `packed_stream_caller_worker`
 

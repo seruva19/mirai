@@ -718,7 +718,7 @@ def test_refiner_attention_chunking_preserves_projection_and_rotary_outputs(
 @pytest.mark.parametrize("head_chunk_size", [0, 2, 4])
 @pytest.mark.parametrize("cpu_activations", [False, True])
 def test_refiner_head_chunking_and_cpu_activations_preserve_gqa_outputs_and_bound_buffers(
-    vendored_refiner_module,
+    vendored_refiner_module, monkeypatch,
     head_chunk_size: int,
     cpu_activations: bool,
 ) -> None:
@@ -735,6 +735,7 @@ def test_refiner_head_chunking_and_cpu_activations_preserve_gqa_outputs_and_boun
         enable_attn_gating=True,
     )
     attention = vendored_refiner_module.Attention(config).eval()
+    attention.requires_grad_(False)
     with torch.no_grad():
         for parameter in attention.parameters():
             parameter.copy_(
@@ -754,6 +755,7 @@ def test_refiner_head_chunking_and_cpu_activations_preserve_gqa_outputs_and_boun
     class RecordingBackend:
         @staticmethod
         def execute(query, key, value, **kwargs):
+            assert not any(t.requires_grad for t in (query, key, value))
             observed_calls.append((tuple(query.shape), tuple(key.shape)))
             return inner_backend.execute(query, key, value, **kwargs)
 
@@ -794,13 +796,50 @@ def test_refiner_head_chunking_and_cpu_activations_preserve_gqa_outputs_and_boun
             )
             == 1
         )
+        buffers = []
+        allocate = torch.empty
+
+        def track(shape, *args, **kwargs):
+            result = allocate(shape, *args, **kwargs)
+            buffers.append(result)
+            return result
+
+        gather = torch.index_select
+        sources = []
+
+        def observe_gather(value, *args, **kwargs):
+            sources.append(value.data_ptr())
+            return gather(value, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty", track)
+        monkeypatch.setattr(torch, "index_select", observe_gather)
         observed = attention(*args)
+        if cpu_activations:
+            query_buffer, = [t for t in buffers if t.shape == (4, 12, 8)]
+            assert query_buffer.data_ptr() in sources
+            assert sum(t.shape == (2, 12, 8) for t in buffers) >= 2
     assert observed.dtype == torch.bfloat16
     torch.testing.assert_close(observed, expected, rtol=0.0, atol=0.0)
     if head_chunk_size == 2:
         assert observed_calls == [((12, 2, 8), (12, 1, 8)), ((12, 2, 8), (12, 1, 8))]
     else:
         assert observed_calls == [((12, 4, 8), (12, 2, 8))]
+    if cpu_activations and head_chunk_size == 2:
+        buffers.clear()
+        sources.clear()
+        # Cached inference masks cannot be saved for backward.
+        inner_backend = Magi2RefinerFlexAttentionBackend(compile_kernel=False, compile_block_mask=False)
+        with torch.enable_grad():
+            separate = attention(*args)
+        query_buffer, result_buffer = [t for t in buffers if t.shape == (4, 12, 8)]
+        assert query_buffer.data_ptr() not in sources
+        assert result_buffer.data_ptr() in sources
+        torch.testing.assert_close(separate, expected, rtol=0, atol=0)
+        with torch.inference_mode(), monkeypatch.context() as dma:
+            staged, fences = _simulate_refiner_dma(dma, hidden)
+            simulated = attention(staged, *args[1:])
+            assert fences == [1, 4, 4, 4, 4, 2]
+            torch.testing.assert_close(simulated, expected, rtol=0, atol=0)
     if head_chunk_size == 0 and not cpu_activations:
         assert attention._mirai_head_chunk_size is None
         assert attention._mirai_cpu_activations is None
@@ -1217,3 +1256,204 @@ def test_refiner_cpu_activations_cuda_parity_and_paired_cfg(
         y_cpu = attn_cpu(*args)
     assert y_cpu.device == device
     torch.testing.assert_close(y_cpu, y_ref, rtol=3e-2, atol=3e-2)
+
+
+def test_refiner_pair_releases_hidden_before_next_prepare_and_resets(monkeypatch):
+    from mirai.core.models.magi2_preview import refiner
+    from mirai.vendors.magi2_preview.infra.parallelism.context_parallel.ulysses_scheduler import (
+        ulysses_scheduler,
+    )
+
+    owner = object.__new__(refiner.Magi2Refiner)
+    owner._cuda_graph_owner = owner._block_swap_manager = None
+    owner._transformer = object()
+    owner.cpu_activations = True
+    monkeypatch.delenv("MIRAI_MAGI2_REFINER_FIXED_ATTENTION", raising=False)
+    actions = []
+    class Hidden:
+        device = torch.device("cuda")
+
+        def to(self, device):
+            actions.append(str(device))
+            return torch.empty(0)
+
+    def prepare(model, packed):
+        actions.append("prepare")
+        if actions.count("prepare") == 2:
+            raise RuntimeError("failed preparation")
+        return types.SimpleNamespace(x=Hidden())
+
+    monkeypatch.setattr(refiner, "_prepare_refiner_branch", prepare)
+    monkeypatch.setattr(ulysses_scheduler(), "reset", lambda: actions.append("reset"))
+    with pytest.raises(RuntimeError, match="failed preparation"):
+        owner.forward_pair((), ())
+    assert actions == ["prepare", "cpu", "prepare", "reset"]
+
+
+def test_refiner_metadata_validated_once_per_pair(vendored_refiner_module, monkeypatch):
+    from mirai.core.models.magi2_preview import refiner_fixed_attention as fixed
+    from mirai.core.models.magi2_preview.contracts.refiner_fixed_attention_cpu import _synthetic_branch
+
+    pair = tuple(_synthetic_branch(vendored_refiner_module, seed=i) for i in (1, 2))
+    prep = fixed._FixedAttentionPreparer(query_chunk_size=0, require_window=True)
+    for packed in pair:
+        prep.prepare(packed)
+    reads = []
+    original = torch.Tensor.__bool__
+
+    def observe(value):
+        reads.append(value)
+        return original(value)
+
+    monkeypatch.setattr(torch.Tensor, "__bool__", observe)
+    monkeypatch.setattr(torch, "equal", lambda *_: pytest.fail("individual comparison"))
+    step = prep.freeze_step(pair, tuple(prep.layouts))
+    assert len(step) == 2 and len(reads) == 1
+    pair[1][1][0, 0] += 1
+    with pytest.raises(RuntimeError, match="layout changed"):
+        prep.freeze_step(pair, tuple(prep.layouts))
+    assert not prep.layouts[1].matches(pair[1])
+
+
+def test_refiner_staged_graph_consumes_each_payload_once(vendored_refiner_module, monkeypatch):
+    from mirai.core.models.magi2_preview import refiner_cuda_graph as graph
+    from mirai.core.models.magi2_preview.refiner_weight_staging import Magi2RefinerWeightStaging
+
+    ns = types.SimpleNamespace
+    loads = []
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x, rope, **kwargs):
+            return x * self.weight + rope
+
+    layers = [Layer(), Layer()]
+    staging = object.__new__(Magi2RefinerWeightStaging)
+    staging._inspected = ns(layers=layers)
+    staging._layout = ns(layers=[ns(fields=[ns(name="weight")])] * 2)
+
+    def stage(index, consume):
+        loads.append(index)
+        return consume((torch.tensor([index + 2.]),))
+
+    staging._staging = ns(stage=stage)
+    owner = object.__new__(graph.Magi2RefinerGraph)
+    owner.mode = graph.Magi2RefinerGraphMode.STAGED
+    owner._weight_staging = staging
+    owner.transformer = ns(pre_adapter=None, post_adapter=None, config=ns(params_dtype=torch.float32),
+                           block=ns(layers=layers))
+    monkeypatch.setattr(vendored_refiner_module, "embed_compact_refiner_tokens", lambda _, x: x)
+    monkeypatch.setattr(graph, "_post_adapter_static_indices", lambda _, x, *args: x)
+    pair = tuple(ns(static_compact=torch.tensor([i]), rope=i, permute_mapping=torch.arange(1),
+                    inv_permute_mapping=torch.arange(1), varlen_handler=None, local_attn_handler=None,
+                    modality_dispatcher=None, cp_split_sizes=[], video_indices=None, audio_indices=None)
+                 for i in (1, 2))
+    for states in (pair, pair[:1], pair):
+        loads.clear()
+        outputs = owner._compute_branches(states)
+        assert loads == [0, 1]
+        assert [x.item() for x in outputs] == [10, 20][:len(states)]
+
+    captures = []
+
+    def capture(compute, **kwargs):
+        captures.append(ns(outputs=compute()))
+        return len(captures) - 1
+
+    owner._staged_captures = {}
+    owner.source_epoch = 0
+    owner._update_memory_measurement = lambda: None
+    staging._staging._captures = captures
+    staging.capture_shared = capture
+    staging.replay = lambda capture_index, **kwargs: captures[capture_index].outputs
+    for state in pair:
+        state.inputs = (state.static_compact,)
+        state.output_bytes = 0
+    owner._execute = lambda states: owner._replay_staged(states, None)
+    for second in (pair[1], None, pair[1], None):
+        cond, uncond = owner.forward_pair(pair[0], second)
+        assert cond.item() == 10
+        assert uncond is None if second is None else uncond.item() == 20
+    assert len(captures) == 2
+
+
+def _simulate_refiner_dma(monkeypatch, hidden):
+    """Delay pinned writes until the event fence, retaining real CPU attention math."""
+    pending = []
+    fences = []
+    device = torch.device("cuda:1")
+    allocate, transfer, copy = torch.empty, torch.Tensor.to, torch.Tensor.copy_
+    scatter, gather = torch.Tensor.index_copy_, torch.index_select
+
+    class Input:
+        shape = hidden.shape
+
+        def __getitem__(self, index):
+            return hidden[index]
+
+    class Event:
+        def record(self, stream):
+            assert stream == device
+
+        def synchronize(self):
+            fences.append(len(pending))
+            for dst, src in pending:
+                copy(dst, src)
+            pending.clear()
+
+    def empty(*args, **kwargs):
+        if kwargs.get("device") == device:
+            kwargs["device"] = "cpu"
+        pinned = kwargs.pop("pin_memory", False)
+        result = allocate(*args, **kwargs)
+        if pinned:
+            result.zero_()
+        return result
+
+    def to(self, *args, **kwargs):
+        if args and isinstance(args[0], torch.device) and args[0] == device:
+            assert kwargs["non_blocking"]
+            return self.clone()
+        return transfer(self, *args, **kwargs)
+
+    def enqueue(self, source, non_blocking=False):
+        if non_blocking:
+            pending.append((self, source))
+            return self
+        return copy(self, source)
+
+    def checked_scatter(self, *args, **kwargs):
+        assert not pending
+        return scatter(self, *args, **kwargs)
+
+    def checked_gather(*args, **kwargs):
+        assert not pending
+        return gather(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: device)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch, "empty", empty)
+    monkeypatch.setattr(torch.Tensor, "copy_", enqueue)
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    monkeypatch.setattr(torch.Tensor, "index_copy_", checked_scatter)
+    monkeypatch.setattr(torch, "index_select", checked_gather)
+    Input.device = device
+    return Input(), fences
+
+
+@pytest.mark.parametrize("length", [torch.tensor(1, dtype=torch.int8), torch.tensor(257.0)])
+def test_refiner_rejects_invalid_window_length(vendored_refiner_module, length):
+    from dataclasses import replace
+    from mirai.core.models.magi2_preview import refiner_fixed_attention as fixed
+    from mirai.core.models.magi2_preview.contracts.refiner_fixed_attention_cpu import _synthetic_branch
+
+    *args, window = _synthetic_branch(vendored_refiner_module, seed=1)
+    packed = (*args, replace(window, max_seqlen_q=257))
+    prep = fixed._FixedAttentionPreparer(query_chunk_size=0, require_window=True)
+    prep.prepare(packed)
+    assert prep.layouts[0].matches(packed)
+    assert not prep.layouts[0].matches((*args, replace(window, max_seqlen_q=length)))

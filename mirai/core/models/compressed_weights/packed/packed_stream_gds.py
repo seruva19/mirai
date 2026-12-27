@@ -507,6 +507,52 @@ class _SpeculationCancelled(GdsUnavailableError):
     pass
 
 
+class _GdsCompletion:
+    """Keep KvikIO arguments alive and validate the byte count once at consumption."""
+
+    def __init__(self, event, pending, buffer, validate):
+        self.event = event
+        self._request = (pending, buffer, validate)
+        self._error = None
+        self._lock = threading.Lock()
+
+    def check(self, *, retire=False):
+        with self._lock:
+            if retire and self._request is None:
+                return
+            if self._request is not None:
+                pending, _, validate = self._request
+                try:
+                    validate(int(pending.check_bytes_done()))
+                except BaseException as exc:
+                    self._error = exc
+                finally:
+                    self._request = None
+            if self._error is not None and not retire:
+                raise self._error
+
+    def wait(self, stream=None):
+        self.event.wait(stream)
+        self.check()
+
+    def synchronize(self):
+        self.event.synchronize()
+        self.check()
+
+    def query(self):
+        if not self.event.query():
+            return False
+        self.check()
+        return True
+
+
+def check_gds_destinations(transfers):
+    """Destination streams already wait on the copy events. Validate only the storage reads."""
+    for transfer in transfers:
+        if isinstance(transfer.ready, _GdsCompletion):
+            transfer.ready.check()
+
+
 @dataclass
 class _GdsSlot:
     stream: Any | None = None
@@ -514,6 +560,19 @@ class _GdsSlot:
     busy: bool = False
     released_event: Any | None = None
     quarantined: bool = False
+    d2d_event: Any | None = None
+    completion: _GdsCompletion | None = None
+
+    def retire_read(self):
+        if self.completion is not None:
+            completion, self.completion = self.completion, None
+            completion.check(retire=True)
+
+    def drain_d2d(self):
+        if self.d2d_event is not None:
+            if not self.d2d_event.query():
+                self.d2d_event.synchronize()
+            self.d2d_event = None
 
 
 class KvikioGdsReader:
@@ -723,7 +782,7 @@ class KvikioGdsReader:
         destination: Any | None = None,
         speculative: bool = False,
     ) -> Any:
-        """Read one byte range and wait only for its issuing storage stream."""
+        """Queue a byte range. Waiting on the returned event validates native reads."""
 
         if getattr(self, "batch_depth", 0):
             return self.read_batch_device([GdsBatchReadRequest(shard, offset, nbytes, destination)], device=device)[0]
@@ -766,14 +825,43 @@ class KvikioGdsReader:
                 raise ValueError("GPUDirect Storage destination must be a contiguous CUDA byte range.")
             writable = torch.cuda.Event()
             writable.record(consumer)
+        trace = _request.get()
+
+        def validate(count):
+            with self._stats_lock:
+                self._read_bytes += max(count, 0)
+            if trace is not None and count > 0:
+                useful = min(window.payload_bytes, max(0, count - window.payload_offset))
+                trace.read(shard, window.file_offset, useful, count, started)
+            if count != window.read_bytes:
+                raise EOFError(
+                    f"GPUDirect Storage read returned {count} of {window.read_bytes} aligned bytes."
+                )
+
         with self._acquire_slot(device_index, speculative=speculative) as (index, slot):
+            slot.retire_read()
             if slot.stream is None:
                 slot.stream = torch.cuda.Stream(device=device_index)
             stream = slot.stream
             with torch.cuda.stream(stream):
-                if slot.buffer is None:
-                    slot.buffer = self._allocate_slot(index, target)
                 compat = getattr(self, "_compat_mode_active", False)
+                direct = not compat and window.read_bytes == window.payload_bytes and (
+                    destination is None or destination.data_ptr() % GDS_STORAGE_ALIGNMENT_BYTES == 0
+                )
+                if direct:
+                    if destination is None:
+                        allocation = torch.empty(
+                            window.read_bytes + GDS_STORAGE_ALIGNMENT_BYTES - 1, dtype=torch.uint8, device=target,
+                        )
+                        padding = -allocation.data_ptr() % GDS_STORAGE_ALIGNMENT_BYTES
+                        buffer = allocation[padding:padding + window.read_bytes]
+                    else:
+                        buffer = destination
+                        stream.wait_event(writable)
+                else:
+                    if slot.buffer is None:
+                        slot.buffer = self._allocate_slot(index, target)
+                    buffer = slot.buffer[:window.read_bytes]
                 if slot.released_event is not None:
                     if compat:
                         if not slot.released_event.query():
@@ -781,46 +869,37 @@ class KvikioGdsReader:
                     else:
                         stream.wait_event(slot.released_event)
                     slot.released_event = None
-                buffer = slot.buffer[:window.read_bytes]
+                pending = None
                 try:
                     if compat:
                         stream.synchronize()
-                        count = int(handle.raw_read(buffer, size=window.read_bytes, file_offset=window.file_offset))
+                        validate(int(handle.raw_read(buffer, size=window.read_bytes, file_offset=window.file_offset)))
                     else:
-                        # Keep the request arguments alive through local stream completion.
                         pending = handle.raw_read_async(
                             buffer, raw_stream=int(stream.cuda_stream),
                             size=window.read_bytes, file_offset=window.file_offset,
                         )
-                        count = int(pending.check_bytes_done())
-                    with self._stats_lock:
-                        self._read_bytes += max(count, 0)
-                except BaseException:
-                    stream.synchronize()
-                    raise
-                if count != window.read_bytes:
-                    if count > 0 and (trace := _request.get()) is not None:
-                        useful = min(window.payload_bytes, max(0, count - window.payload_offset))
-                        trace.read(shard, window.file_offset, useful, count, started)
-                    raise EOFError(
-                        f"GPUDirect Storage read returned {count} of {window.read_bytes} aligned bytes."
-                    )
-                if (trace := _request.get()) is not None:
-                    trace.read(shard, window.file_offset, window.payload_bytes, count, started)
-                view = buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
-                try:
-                    if writable is None:
-                        payload = view.clone()
-                    else:
-                        stream.wait_event(writable)
-                        destination.copy_(view)
-                        payload = destination
+                    payload = buffer
+                    if not direct:
+                        view = buffer[window.payload_offset:window.payload_offset + window.payload_bytes]
+                        if destination is None:
+                            payload = view.clone()
+                        else:
+                            stream.wait_event(writable)
+                            destination.copy_(view, non_blocking=True)
+                            payload = destination
                     ready = torch.cuda.Event()
                     ready.record(stream)
                     if consumer is not None:
                         consumer.wait_event(ready)
+                    if not compat:
+                        ready = slot.completion = _GdsCompletion(ready, pending, buffer, validate)
                 except BaseException:
-                    stream.synchronize()
+                    try:
+                        stream.synchronize()
+                    except BaseException:
+                        self._quarantine_slots((slot,))
+                        _GDS_DMA_QUARANTINE.append((buffer, destination, pending))
                     raise
         elapsed = time.perf_counter() - started
         with self._stats_lock:
@@ -891,6 +970,7 @@ class KvikioGdsReader:
                     yield None
                     return
                 index, slot = acquired
+                slot.retire_read()
                 if not cpu and slot.stream is None:
                     slot.stream = torch.cuda.Stream(device=device_index)
                 stream = slot.stream
@@ -1158,9 +1238,8 @@ class KvikioGdsReader:
                         if not slot.released_event.query():
                             slot.released_event.synchronize()
                         slot.released_event = None
-                    elif slot.stream is not None:
-                        # cuFile batch DMA is independent of the CUDA stream.
-                        slot.stream.synchronize()
+                    # cuFileBatchIOSubmit cannot see CUDA stream dependencies.
+                    slot.drain_d2d()
                 limit = backend.max_op_bytes if isinstance(backend, CtypesCuFileBatchBackend) else 0
                 chunk = limit or window.read_bytes
                 for offset in range(0, window.read_bytes, chunk):
@@ -1205,14 +1284,14 @@ class KvikioGdsReader:
                     else:
                         if writable is not None:
                             slot.stream.wait_event(writable)
-                        destination.copy_(view)
+                        destination.copy_(view, non_blocking=True)
                         payload = destination
                     ready = None
                     if slot.stream is not None:
-                        ready = torch.cuda.Event()
-                        ready.record(slot.stream)
-                        slot.released_event = ready
-                        if destination is not None:
+                        d2d_event = torch.cuda.Event()
+                        d2d_event.record(slot.stream)
+                        ready = slot.d2d_event = d2d_event
+                        if destination is not None and consumer is not None:
                             consumer.wait_event(ready)
                     transfers.append(PackedCudaTransfer(payload, ready))
         except BaseException as exc:
@@ -1233,7 +1312,11 @@ class KvikioGdsReader:
             finally:
                 for _, slot in slots:
                     if slot.stream is not None:
-                        slot.stream.synchronize()
+                        try:
+                            slot.stream.synchronize()
+                            slot.d2d_event = None
+                        except BaseException:
+                            self._quarantine_slots((slot,))
             if completed:
                 # Only operations acknowledged before cancellation contribute
                 # to the reader counter. Intersect each with its useful bytes.
@@ -1341,10 +1424,15 @@ class KvikioGdsReader:
     def _slot_available_for_acquire(slot: _GdsSlot, *, nonblocking: bool) -> bool:
         if slot.busy or getattr(slot, "quarantined", False):
             return False
-        if nonblocking and slot.released_event is not None:
+        if nonblocking:
             try:
-                if not slot.released_event.query():
-                    return False
+                for event in (slot.d2d_event, slot.released_event):
+                    if event is not None and not event.query():
+                        return False
+                if slot.completion is not None:
+                    if not slot.completion.event.query():
+                        return False
+                    slot.retire_read()
             except BaseException:
                 return False
         return True
@@ -1425,7 +1513,11 @@ class KvikioGdsReader:
                 chosen = None
             else:
                 self._slot_device = device_index
-                index = free[0]
+                # Rotate pending reads so a full pool retires the oldest submission first.
+                cursor = getattr(self, "_next_slot", 0)
+                index = min(free, key=lambda i: (self._slots[i].completion is not None, (i - cursor) % len(self._slots)))
+                if not speculative:
+                    self._next_slot = (index + 1) % len(self._slots)
                 slot = self._slots[index]
                 slot.busy = True
                 chosen = (index, slot)
@@ -1530,6 +1622,7 @@ class KvikioGdsReader:
                     sync_failed = True
                     continue
                 try:
+                    slot.drain_d2d()
                     if slot.released_event is not None:
                         if not slot.released_event.query():
                             slot.released_event.synchronize()
@@ -1541,6 +1634,12 @@ class KvikioGdsReader:
                     if first_exc is None:
                         first_exc = exc
                     self._quarantine_slots((slot,))
+                else:
+                    try:
+                        slot.retire_read()
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
             if first_exc is not None:
                 raise first_exc
         finally:

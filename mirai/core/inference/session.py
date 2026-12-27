@@ -1192,6 +1192,14 @@ class InferenceSession:
         transformer is released off the compute device before the refiner is
         loaded (VRAM realism).
         """
+        mem_cfg = getattr(self.cfg, "memory", None)
+        for flag in ("packed_stream_readv_slot_bank", "packed_stream_native_victim_select"):
+            if not getattr(mem_cfg, flag, False):
+                continue
+            if str(getattr(mem_cfg, "packed_stream_backend", "")).strip().lower() != "io_uring":
+                raise ValueError(f"memory.{flag} requires the io_uring backend.")
+            if not getattr(self.pipeline, "supports_packed_stream_ring_options", False):
+                raise NotImplementedError(f"This pipeline does not support memory.{flag}.")
         residency = resolve_inference_component_residency(
             config_text_encoder=getattr(self.cfg.inference, "keep_text_encoder_resident", False),
             config_vae=getattr(self.cfg.inference, "keep_vae_resident", False),
@@ -1654,15 +1662,12 @@ class InferenceSession:
                         "inference.lookahead_residual_mlp is not wired into the native session denoise loop; "
                         "use ResidualLookaheadCorrector explicitly or disable lookahead_residual_mlp."
                     )
-                mem_cfg = getattr(self.cfg, "memory", None)
                 if mem_cfg is not None:
                     _unwired_mem_flags = (
                         ("bitplane_routed_cuda", bool(getattr(mem_cfg, "bitplane_routed_cuda", False))),
                         ("bitplane_lut_dtype", str(getattr(mem_cfg, "bitplane_lut_dtype", "fp32")).strip().lower() != "fp32"),
                         ("require_disk_streaming_budget", bool(getattr(mem_cfg, "require_disk_streaming_budget", False))),
                         ("packed_stream_per_layer_slot_quotas_path", bool(str(getattr(mem_cfg, "packed_stream_per_layer_slot_quotas_path", "")).strip())),
-                        ("packed_stream_readv_slot_bank", bool(getattr(mem_cfg, "packed_stream_readv_slot_bank", False))),
-                        ("packed_stream_native_victim_select", bool(getattr(mem_cfg, "packed_stream_native_victim_select", False))),
                         ("packed_stream_caller_worker", bool(getattr(mem_cfg, "packed_stream_caller_worker", False))),
                     )
                     for _flag_name, _enabled in _unwired_mem_flags:

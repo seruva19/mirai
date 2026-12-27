@@ -194,3 +194,113 @@ def test_forward_hold_does_not_report_swap_out(backward):
     manager.after_block(2)
     assert unit.offloads == 0
     assert [event.kind for event in manager.events] == (["phase_pin_hold"] if backward else [])
+
+
+@pytest.mark.parametrize("strategy", ["routed_experts", "split_block"])
+@pytest.mark.parametrize("can_wait", [True, False])
+def test_retirement_precedes_transfer(monkeypatch, strategy, can_wait):
+    manager = BlockSwapManager(total_blocks=2, blocks_to_swap=2, mode="async",
+                               block_swap_transfer_strategy=strategy)
+    log = []
+    manager._device = torch.device("cuda")
+    transfer = SimpleNamespace()
+    if can_wait:
+        transfer.wait_event = lambda event: log.append(("wait", event))
+    manager._transfer_stream = transfer
+    retired = SimpleNamespace(record=lambda stream: log.append("record"),
+                              synchronize=lambda: log.append("sync"))
+    monkeypatch.setattr(torch.cuda, "Event", lambda: retired)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: object())
+    old = SimpleNamespace(device="cuda", offload=lambda: log.append("release"))
+    new = SimpleNamespace(device="cpu", load=lambda device, stream: log.append(("allocate", stream)))
+    if strategy == "split_block":
+        manager._offload_prelude_unit(0, old)
+        manager._prelude_units[1] = new
+        manager._prefetch_prelude(1)
+    else:
+        manager._offload_unit(0, old)
+        manager._units[1] = new
+        manager._prefetch_one(1)
+    assert log == ["record", "release", ("wait", retired) if can_wait else "sync", ("allocate", transfer)]
+    assert not manager._routed_retirement_events
+
+
+@pytest.mark.parametrize("slots,abort", [(4, False), (3, False), (2, False), (4, True)])
+def test_staging_wave_lifetimes(monkeypatch, slots, abort):
+    from contextlib import nullcontext
+    from threading import Event
+
+    from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda n, **kw: empty(n, dtype=kw["dtype"]))
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    pool = PinnedHostStagingPool(4 * slots, slots=slots, batch_copy=False)
+    started, staging, draining = Event(), Event(), Event()
+    busy, log = set(), []
+    source = torch.arange(36, dtype=torch.uint8)
+    dest = torch.zeros_like(source)
+
+    class Fence:
+        def record(self, stream):
+            busy.add(self)
+
+        def synchronize(self):
+            busy.discard(self)
+
+    monkeypatch.setattr(torch.cuda, "Event", Fence)
+    original = pool._stage_coalesced_chunk
+    submit = pool._worker.submit
+
+    def observe_submit(*args):
+        future = submit(*args)
+        wait = future.exception
+
+        def drain():
+            draining.set()
+            return wait()
+
+        future.exception = drain
+        return future
+
+    if abort:
+        monkeypatch.setattr(pool._worker, "submit", observe_submit)
+
+    def stage(index, segments, length):
+        if slots == 4 and segments[0][1] == 8:
+            assert started.wait(3)
+            staging.set()
+            if abort:
+                assert draining.wait(3)
+        host = original(index, segments, length)
+        assert pool._events[index] not in busy
+        if segments[0][1] == 12:
+            log.append("packed")
+        return host
+
+    def batch(pairs, stream):
+        started.set()
+        if slots == 4:
+            assert staging.wait(3)
+        if abort:
+            raise KeyboardInterrupt
+        for host, target in pairs:
+            target.copy_(host)
+        return True
+
+    pool._stage_coalesced_chunk = stage
+    pool._batch_copy = batch
+    plans = ((dest[i:i + 4], [(source, i, 0, 4)]) for i in range(0, 36, 4))
+    stream = SimpleNamespace(synchronize=lambda: log.append("sync"))
+    try:
+        if abort:
+            with pytest.raises(KeyboardInterrupt):
+                pool._copy_waves(plans, stream)
+            assert log == ["packed", "sync"]
+        else:
+            assert pool._copy_waves(plans, stream) == 9
+            assert torch.equal(source, dest)
+            if slots == 3:
+                assert not started.is_set()
+    finally:
+        pool.close()

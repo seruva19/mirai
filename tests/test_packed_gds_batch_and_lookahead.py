@@ -3344,11 +3344,17 @@ def test_io_uring_deferred_iopoll_eopnotsupp_probe_downgrades_preserving_other_f
             ("ex", io_mod.IO_URING_OPT_COOP_TASKRUN),
         ]
         assert len(close_calls) == 1
+        bridge.mirai_uring_is_ready = lambda _: False
+        reader._ensure_ready()
+        assert open_calls[-1] == ("ex", io_mod.IO_URING_OPT_COOP_TASKRUN)
+        assert reader._requested_opt_flags == expected_req
+        assert reader._opt_flags_fallback
     finally:
         reader.close()
 
 
-def test_gds_borrow_device_zero_copy_and_wait_false_contention(tmp_path):
+@pytest.fixture
+def cpu_borrow_reader():
     from mirai.core.models.compressed_weights.packed.packed_stream_gds import KvikioGdsReader
 
     data = (torch.arange(16384, dtype=torch.int64) % 251).to(torch.uint8)
@@ -3394,20 +3400,25 @@ def test_gds_borrow_device_zero_copy_and_wait_false_contention(tmp_path):
     gds._allocate_slot = lambda _index, _target: torch.empty(16384, dtype=torch.uint8)
 
     try:
-        with gds.borrow_device("shard", offset=17, nbytes=4100, device="cpu", wait=True) as transfer:
-            assert transfer is not None
-            slot = gds._slots[0]
-            assert slot.busy is True
-            assert slot.buffer is not None
-            base_ptr = slot.buffer.data_ptr()
-            end_ptr = base_ptr + slot.buffer.numel()
-            assert base_ptr <= transfer.tensor.data_ptr() < end_ptr
-            torch.testing.assert_close(transfer.tensor, data[17:17 + 4100], rtol=0, atol=0)
-            with gds.borrow_device("shard", offset=4096, nbytes=4100, device="cpu", wait=False) as contended:
-                assert contended is None
-        assert gds._slots[0].busy is False
+        yield gds, data
     finally:
         gds.close()
+
+
+def test_gds_borrow_device_zero_copy_and_wait_false_contention(cpu_borrow_reader):
+    gds, data = cpu_borrow_reader
+    with gds.borrow_device("shard", offset=17, nbytes=4100, device="cpu", wait=True) as transfer:
+        assert transfer is not None
+        slot = gds._slots[0]
+        assert slot.busy is True
+        assert slot.buffer is not None
+        base_ptr = slot.buffer.data_ptr()
+        end_ptr = base_ptr + slot.buffer.numel()
+        assert base_ptr <= transfer.tensor.data_ptr() < end_ptr
+        torch.testing.assert_close(transfer.tensor, data[17:17 + 4100], rtol=0, atol=0)
+        with gds.borrow_device("shard", offset=4096, nbytes=4100, device="cpu", wait=False) as contended:
+            assert contended is None
+    assert gds._slots[0].busy is False
 
 
 def test_prefetch_expert_tensors_all_formats_and_staging_pool_opt_in(monkeypatch):
@@ -3485,3 +3496,249 @@ def test_schema_io_optimization_flags_default_off_and_fail_closed():
         TrainingConfig.from_dict({"memory": {"packed_stream_write_combined_staging": "yes"}})
     with pytest.raises(ConfigError, match="packed_stream_cuda_batch_copy"):
         TrainingConfig.from_dict({"memory": {"packed_stream_cuda_batch_copy": 1}})
+
+
+def test_registered_ring_reuses_slots_and_recovers(monkeypatch):
+    from mirai.core.models.compressed_weights.packed import packed_stream_windows as win
+
+    api = mock.Mock()
+    queue = []
+    addresses = []
+    handles = []
+    failure = None
+    delayed = False
+
+    def query(caps):
+        caps[:4] = [1, 64, 128, 0]
+        return 0
+
+    def create(version, flags, capacity, completions, out):
+        handles.append(100 + len(handles))
+        out._obj.value = handles[-1]
+        return 0
+
+    def register(ring, count, buffers, tag):
+        addresses[:] = [buffers[i].address for i in range(count)]
+        assert all(address % 4096 == 0 for address in addresses)
+        queue.append((tag, 0, 0))
+        return 0
+
+    def read(ring, file, ref, size, offset, tag, flags):
+        assert ring.value == handles[-1]
+        address = addresses[ref.value] if ref.kind else ref.value
+        ctypes.memset(address, offset // 4096, size)
+        queue.insert(0, (tag, -1 if failure == "read" and tag == 1 else 0,
+                         size - int(failure == "short")))
+        return 0
+
+    def submit(ring, count, timeout, out):
+        nonlocal delayed
+        if failure == "partial":
+            queue.pop()
+        if failure == "submit" and delayed:
+            delayed = False
+            return 0
+        out._obj.value = len(queue)
+        if failure == "cancel":
+            raise InterruptedError("cancelled")
+        if failure == "submit":
+            delayed = True
+            return -1
+        return 0
+
+    def pop(ring, out):
+        if delayed:
+            return 1
+        if failure == "pop":
+            return -1
+        entry = out._obj
+        entry.user_data, entry.result, entry.information = queue.pop(0)
+        return 0
+
+    def close(ring):
+        if failure == "pop":
+            queue.clear()
+        assert not queue
+        return 0
+
+    for name, func in (("QueryIoRingCapabilities", query), ("CreateIoRing", create),
+                       ("BuildIoRingRegisterBuffers", register), ("BuildIoRingReadFile", read),
+                       ("SubmitIoRing", submit), ("PopIoRingCompletion", pop), ("CloseIoRing", close)):
+        getattr(api, name).side_effect = func
+    monkeypatch.setattr(win.ct, "WinDLL", lambda *a, **kw: api, raising=False)
+    ring = win._RegisteredRing(2)
+
+    def wave(direct=None):
+        targets = [memoryview(bytearray(4096)) for _ in range(2)]
+        assert ring.read_wave(19, [(targets[0], 4096), (targets[1], 8192)], direct=direct) == [4096, 4096]
+        assert targets == [bytes([1]) * 4096, bytes([2]) * 4096]
+
+    wave()
+    wave()
+    wave([True, False])
+    assert len(handles) == api.BuildIoRingRegisterBuffers.call_count == 1
+    api.CloseIoRing.assert_not_called()
+    large = memoryview(bytearray(131072))
+    assert ring.read_wave(19, [(large, 12288)]) == [len(large)]
+    assert large == bytes([3]) * len(large)
+    wave()
+    assert len(handles) == 1 and api.BuildIoRingRegisterBuffers.call_count == 2
+    for failure, error in (("cancel", InterruptedError), ("read", OSError), ("short", EOFError), ("submit", OSError),
+                           ("partial", RuntimeError), ("pop", OSError)):
+        with pytest.raises(error):
+            wave()
+        assert not queue
+        failure = None
+        wave()
+    assert len(handles) == 5
+    ring.close()
+    ring.close()
+    assert api.CloseIoRing.call_count == 5
+    with pytest.raises(RuntimeError, match="closed"):
+        wave()
+
+
+def test_windows_ring_unavailable_falls_back_to_positional_io(monkeypatch, tmp_path):
+    from mirai.core.models.compressed_weights.packed import packed_stream_windows as win
+
+    kernel = mock.Mock()
+    kernel.CreateFileW.return_value = 23
+    monkeypatch.setenv("MIRAI_PACKED_IOCP_DEPTH", "0")
+    monkeypatch.setenv("MIRAI_PACKED_IORING_DEPTH", "2")
+    monkeypatch.setattr(win.ct, "WinDLL", lambda name, **kw: kernel if name == "kernel32" else object(),
+                        raising=False)
+    file = win.WindowsDirectFile(tmp_path / "aligned")
+    assert file.depth == 0
+    file.close()
+    file.close()
+    kernel.CloseHandle.assert_called_once_with(23)
+
+
+@pytest.mark.parametrize("done", [True, False])
+def test_gds_wave_reuse_fence(tmp_path, monkeypatch, done):
+    from contextlib import nullcontext
+
+    mapping, backend, _ = _mapping(tmp_path)
+    reader = mapping._gds
+    slot = reader._slots[0]
+    slot.stream = mock.Mock()
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    events = [mock.Mock(), mock.Mock()]
+    events[0].query.return_value = done
+    monkeypatch.setattr(torch.cuda, "Event", mock.Mock(side_effect=events))
+    shard = next(iter(reader._batch_file_slots))
+    try:
+        for index in range(2):
+            start = 4096 + index
+            transfer, = reader.read_batch_device([GdsBatchReadRequest(shard, start, 8)], device="cpu")
+            events[index].record.assert_called_once_with(slot.stream)
+            assert slot.d2d_event is events[index]
+            assert bytes(transfer.tensor) == (tmp_path / "experts.safetensors").read_bytes()[start:start + 8]
+        assert events[0].synchronize.call_count == int(not done)
+        slot.stream.synchronize.assert_not_called()
+        events[1].query.return_value = False
+        backend.poll_error = OSError("poll failed")
+        with pytest.raises(OSError):
+            reader.read_batch_device([GdsBatchReadRequest(shard, 0, 8)], device="cpu")
+        events[1].synchronize.assert_called_once()
+        slot.stream.synchronize.assert_called_once()
+    finally:
+        mapping.close()
+    assert slot.stream.synchronize.call_count == 2
+
+
+@pytest.mark.parametrize("completion", ["short", "sync", "close", "wait"])
+def test_gds_deferred_direct_read(tmp_path, monkeypatch, completion):
+    from contextlib import nullcontext
+
+    mapping, _, _ = _mapping(tmp_path)
+    reader = mapping._gds
+    reader.batch_depth = 0
+    handle = mock.Mock()
+    reader._files["x"] = handle
+    reader._file_sizes["x"] = 4096
+    stream = mock.Mock(cuda_stream=42)
+    event = mock.Mock()
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: event)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda n, **kw: empty(n, dtype=torch.uint8))
+    pending = handle.raw_read_async.return_value
+    pending.check_bytes_done.return_value = 4096 - int(completion == "short")
+    try:
+        result = reader.read_device("x", offset=0, nbytes=4096, device="cuda:0")
+        pending.check_bytes_done.assert_not_called()
+        stream.synchronize.assert_not_called()
+        buffer = handle.raw_read_async.call_args.args[0]
+        assert buffer.data_ptr() == result.tensor.data_ptr()
+        buffer.fill_(17)
+        if completion == "short":
+            with pytest.raises(EOFError):
+                result.ready.synchronize()
+        else:
+            if completion == "close":
+                reader.close()
+            elif completion == "wait":
+                result.ready.wait(stream)
+                event.wait.assert_called_once_with(stream)
+            else:
+                event.query.return_value = False
+                assert not result.ready.query()
+                pending.check_bytes_done.assert_not_called()
+                result.ready.synchronize()
+            assert bytes(result.tensor) == bytes([17]) * 4096
+        pending.check_bytes_done.assert_called_once()
+    finally:
+        mapping.close()
+    handle.close.assert_called_once()
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_gds_short_read_belongs_to_original_transfer(wait, cpu_borrow_reader):
+    from unittest.mock import Mock
+
+    pending = Mock()
+    pending.check_bytes_done.return_value = 31
+    event = Mock()
+    event.query.return_value = False
+
+    def validate(count):
+        if count != 32:
+            raise EOFError("short read")
+
+    completion = packed_stream_gds._GdsCompletion(event, pending, None, validate)
+    gds, data = cpu_borrow_reader
+    gds._slots[0].completion = completion
+    if not wait:
+        with gds.borrow_device("shard", offset=0, nbytes=32, device="cpu", wait=False) as busy:
+            assert busy is None
+        pending.check_bytes_done.assert_not_called()
+        with pytest.raises(EOFError):
+            completion.check()
+    event.query.return_value = True
+    with gds.borrow_device("shard", offset=0, nbytes=32, device="cpu", wait=wait) as transfer:
+        assert transfer is not None
+        torch.testing.assert_close(transfer.tensor, data[:32])
+    with pytest.raises(EOFError, match="short read"):
+        completion.check()
+    pending.check_bytes_done.assert_called_once_with()
+
+
+@pytest.mark.parametrize("requested", [None, 128])
+def test_batch_copy_staging_plan(requested):
+    from mirai.core.models.compressed_weights.packed.packed_stream import StreamingPackedTensorMapping
+
+    store = object.__new__(StreamingPackedTensorMapping)
+    store._cuda_batch_copy = True
+    store._staging_capacity_bytes = requested
+    store._pin_cap_bytes = 128
+    store._staging_unavailable = False
+    assert store._host_staging_plan() == (128, 4)
+    store._pin_cap_bytes = 3
+    assert store._host_staging_plan() == (3, 3)
+    if requested is None:
+        store._pin_cap_bytes = 128 << 20
+        assert store._host_staging_plan() == (128 << 20, 4)
+        store._cuda_batch_copy = False
+        assert store._host_staging_plan() == (96 << 20, 3)

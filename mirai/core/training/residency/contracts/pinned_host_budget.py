@@ -43,7 +43,7 @@ class CudaBatchCopyTests(unittest.TestCase):
         for batched in ("0", "1"):
             with mock.patch.dict(os.environ, MIRAI_CUDA_WRITE_COMBINED="1", MIRAI_CUDA_BATCH_COPY=batched), \
                     mock.patch.object(tr, "_release_host_slot", wraps=tr._release_host_slot) as free:
-                pool = tr.PinnedHostStagingPool(3 * 4096)
+                pool = tr.PinnedHostStagingPool(3 * 4096, slots=3)
                 self.assertTrue(pool.write_combined)
                 self.assertEqual(pool.pinned_bytes, 12288)
                 self.assertTrue(all(slot.is_pinned() for slot in pool._buffers))
@@ -84,7 +84,7 @@ class CudaBatchCopyTests(unittest.TestCase):
         from mirai.core.training.residency import tensor_residency as tr
 
         with mock.patch.dict(os.environ, MIRAI_CUDA_BATCH_COPY="1"):
-            pool = tr.PinnedHostStagingPool(3 * 256)
+            pool = tr.PinnedHostStagingPool(4 * 256)
         try:
             if pool._batch_copy is None:
                 self.skipTest("requires cuMemcpyBatchAsync")
@@ -93,7 +93,7 @@ class CudaBatchCopyTests(unittest.TestCase):
                 sources = [torch.arange(n, dtype=torch.int32) for n in (71, 0, 257, 129)]
                 copies = pool.copy_to_device(sources, device="cuda", stream=stream)
                 views, backing = pool.copy_coalesced_to_device(sources, device="cuda", stream=stream)
-                self.assertEqual(pool.pinned_bytes, 768)
+                self.assertEqual(pool.pinned_bytes, 1024)
                 if pool._batch_copy is None:
                     self.skipTest("driver reported unsupported batch copies")
                 self.assertGreaterEqual(pool.batch_submissions, 6)
