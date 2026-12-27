@@ -2488,6 +2488,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 training profile rank does not match adapter.rank.")
         expert_targets = preset == "attn_router_routed_experts"
         basis = getattr(self, "_expert_lora_basis", "independent")
+        basis_mode = getattr(adapter_config, "moe_adapter_basis_mode", "per_expert")
+        if expert_targets and basis_mode == "shared_a":
+            if basis not in ("independent", "shared"):
+                raise ValueError("shared_a requires a trainable expert basis.")
+            basis = "shared"
         interval = getattr(self, "_expert_lora_update_interval", 1)
         if (basis != "independent" or interval != 1) and not expert_targets:
             raise ValueError("MAGI-2 expert LoRA basis and update interval require routed expert LoRA.")
@@ -2564,6 +2569,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                     adapters[key] = Magi2ExpertLoRA(
                         adapter_name=f"{name}.{key}", num_experts=groups, in_features=inputs,
                         out_features=outputs, rank=rank, alpha=alpha, basis=basis,
+                        moe_adapter_basis_mode=basis_mode,
                     )
                 module._mirai_expert_lora = adapters
                 matched.append(name)
@@ -2579,6 +2585,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                         dtype = tensor.dtype
                         break
                 module._mirai_perft_e = PerftEAdapter(
+                    moe_adapter_basis_mode=basis_mode,
                     hidden_size=int(module.num_heads * module.d_head),
                     num_experts=int(adapter_config.perft_e_experts),
                     top_k=int(adapter_config.perft_e_top_k),
@@ -4452,8 +4459,9 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 raise ValueError(f"Invalid selected expert IDs or mask for '{name}'.")
             for suffix, parameter in ((SPARSE_A_SUFFIX, module.lora_a), (SPARSE_B_SUFFIX, module.lora_b)):
                 value = state[f"{name}{suffix}"]
-                rows = 1 if suffix == SPARSE_A_SUFFIX and module.shared_lora_a else ids.numel()
-                if not isinstance(value, torch.Tensor) or value.shape != (rows, *parameter.shape[1:]):
+                shared = suffix == SPARSE_A_SUFFIX and module.shared_lora_a
+                shape = parameter.shape if shared else (ids.numel(), *parameter.shape[1:])
+                if not isinstance(value, torch.Tensor) or value.shape != shape:
                     raise ValueError(f"Invalid compact MAGI-2 expert adapter shape for '{name}{suffix}'.")
             alpha = state[f"{name}.lora_alpha"]
             if not isinstance(alpha, torch.Tensor) or alpha.numel() != 1:

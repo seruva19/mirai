@@ -50,13 +50,19 @@ def process_completed_training_step(
     optimizer = session.optimizer
     run_state = session.run_state
 
-    if config.training.ema_enabled and run_state.ema_state is not None:
-        run_state.ema_state = update_ema_state(
-            run_state.ema_state,
-            trainer.pipeline.state_dict(),
-            decay=config.training.ema_decay,
-        )
-    update_and_maybe_save_posthoc_ema(session)
+    delayed = getattr(getattr(config, "optimizer", None), "zenflow_async_offload", False)
+
+    def update_averages():
+        if config.training.ema_enabled and run_state.ema_state is not None:
+            run_state.ema_state = update_ema_state(
+                run_state.ema_state,
+                trainer.pipeline.state_dict(),
+                decay=config.training.ema_decay,
+            )
+        update_and_maybe_save_posthoc_ema(session)
+
+    if not delayed:
+        update_averages()
 
     breakdown_every = int(config.training.log_grad_breakdown_every_n_steps)
     grad_breakdown = None
@@ -113,6 +119,9 @@ def process_completed_training_step(
                         if math.isfinite(numeric):
                             finite_canaries[str(key)] = numeric
                     grad_breakdown = {**(grad_breakdown or {}), **finite_canaries}
+    if delayed:
+        optimizer.publish_pending_update()
+        update_averages()
     step_metrics = build_step_metrics(
         config=config,
         last_metrics=run_state.last_metrics,
@@ -126,6 +135,10 @@ def process_completed_training_step(
         optimizer_offload_ops=int(run_state.optimizer_offload_ops),
         grad_breakdown=grad_breakdown,
     )
+
+    control = getattr(trainer, "router_drift_control", None)
+    if control is not None and getattr(config.training, "router_drift_control_weight", 0):
+        step_metrics.update(control.metrics)
 
     control_result = apply_live_training_control(
         session,

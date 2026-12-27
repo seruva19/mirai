@@ -397,6 +397,9 @@ def build_param_groups(
 
 def build_optimizer(
     *,
+    zenflow_async_offload: bool = False,
+    zenflow_hot_expert_fraction: float = 0.2,
+    zenflow_cold_update_interval: int = 2,
     params,
     named_params=None,
     optimizer_type: str,
@@ -456,6 +459,17 @@ def build_optimizer(
             paired_param_ids=paired_param_ids,
         )
     opt_params = param_groups if param_groups is not None else params
+
+    if zenflow_async_offload:
+        if normalized_type != "adamw" or stochastic_rounding:
+            raise ValueError("ZenFlow requires standard AdamW")
+        from .zenflow_offload import ZenFlowOffload
+
+        optimizer = ZenFlowOffload(
+            opt_params, named_params=named_params or (), lr=lr, weight_decay=weight_decay,
+            fraction=zenflow_hot_expert_fraction, interval=zenflow_cold_update_interval,
+        )
+        return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw", used_fallback=False)
 
     ctx = _OptimizerBuildContext(
         opt_params=opt_params,

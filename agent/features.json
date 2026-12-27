@@ -674,6 +674,43 @@
       "promotion_evidence": ""
     },
     {
+      "name": "autotune_training_stack",
+      "kind": "tooling",
+      "status": "experimental",
+      "owner": "scripts/tools/autotune_training_stack.py",
+      "check": "config",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "tune"
+      ],
+      "config_keys": [
+        "training.training_stack_profile",
+        "training.training_stack_profile_cache"
+      ],
+      "disabled_config": {
+        "training.training_stack_profile": "off",
+        "training.training_stack_profile_cache": ""
+      },
+      "contract_paths": [
+        "tests/test_training_stack_profile_autotune.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "scripts/tools/autotune_training_stack.py",
+      "readme_claim": "Pareto autotuner",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "auxiliary_loss_free_balancing",
       "kind": "moe_policy",
       "status": "experimental",
@@ -2703,6 +2740,41 @@
       "optimized": false,
       "reference_path": "",
       "readme_claim": "Expert-aware LoRA allocation",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "expert_major_grad_accum",
+      "kind": "training_policy",
+      "status": "experimental",
+      "owner": "mirai/core/training/runtime/expert_major_accum.py",
+      "check": "training_lifecycle",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "training_windows"
+      ],
+      "config_keys": [
+        "training.expert_major_grad_accum"
+      ],
+      "disabled_config": {
+        "training.expert_major_grad_accum": false
+      },
+      "contract_paths": [
+        "tests/test_expert_major_grad_accum.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/runtime/expert_major_accum.py",
+      "readme_claim": "Expert-major gradient accumulation",
       "readme_claims": [],
       "provenance": "",
       "promotion_evidence": ""
@@ -8664,6 +8736,44 @@
       "promotion_evidence": ""
     },
     {
+      "name": "router_drift_control",
+      "kind": "routing_objective",
+      "status": "experimental",
+      "owner": "mirai/core/moe/monitoring/drift.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "documentation"
+      ],
+      "symbols": [
+        "RouterDriftControl"
+      ],
+      "config_keys": [
+        "training.router_drift_control_weight",
+        "training.router_drift_control_ema_decay"
+      ],
+      "disabled_config": {
+        "training.router_drift_control_weight": 0.0,
+        "training.router_drift_control_ema_decay": 0.0
+      },
+      "contract_paths": [
+        "tests/test_router_drift_control.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": false,
+      "reference_path": "mirai/core/moe/monitoring/drift.py",
+      "readme_claim": "Router drift control",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "router_health_release_reports",
       "kind": "tooling",
       "status": "admitted",
@@ -9513,6 +9623,43 @@
       "readme_claim": "Sequential text-encoder staging",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2208.07339; https://arxiv.org/abs/2305.14314",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "shared_basis_moe_adapter",
+      "kind": "adapter",
+      "status": "experimental",
+      "owner": "mirai/core/models/adapters/expert_tensor_lora.py",
+      "check": "adapters",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ExpertTensorLoRAExecutor"
+      ],
+      "config_keys": [
+        "adapter.moe_adapter_basis_mode"
+      ],
+      "disabled_config": {
+        "adapter.moe_adapter_basis_mode": "per_expert"
+      },
+      "contract_paths": [
+        "tests/test_shared_basis_moe_adapter.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/models/adapters/expert_tensor_lora.py",
+      "readme_claim": "Shared-basis MoE LoRA",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2404.19245",
       "promotion_evidence": ""
     },
     {
@@ -11141,6 +11288,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "training_stack_profile",
+      "kind": "training_policy",
+      "status": "experimental",
+      "owner": "mirai/config/training_stack_profile.py",
+      "check": "config",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "documentation"
+      ],
+      "symbols": [
+        "expand_profile"
+      ],
+      "config_keys": [
+        "training.training_stack_profile",
+        "training.training_stack_profile_cache"
+      ],
+      "disabled_config": {
+        "training.training_stack_profile": "off",
+        "training.training_stack_profile_cache": ""
+      },
+      "contract_paths": [
+        "tests/test_training_stack_profile_autotune.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "mirai/config/training_stack_profile.py",
+      "readme_claim": "Training stack profiles",
+      "readme_claims": [],
+      "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
       "name": "training_unified_paged_pool",
       "kind": "residency",
       "status": "experimental",
@@ -11717,6 +11900,47 @@
       "readme_claim": "Weight-decomposed low-rank adaptation (DoRA)",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2402.09353",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "zenflow_async_offload",
+      "kind": "residency",
+      "status": "experimental",
+      "owner": "mirai/core/training/optim/zenflow_offload.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "persistence",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "ZenFlowOffload"
+      ],
+      "config_keys": [
+        "optimizer.zenflow_async_offload",
+        "optimizer.zenflow_hot_expert_fraction",
+        "optimizer.zenflow_cold_update_interval"
+      ],
+      "disabled_config": {
+        "optimizer.zenflow_async_offload": false,
+        "optimizer.zenflow_hot_expert_fraction": 0.2,
+        "optimizer.zenflow_cold_update_interval": 2
+      },
+      "contract_paths": [
+        "tests/test_zenflow_async_offload.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/zenflow_offload.py",
+      "readme_claim": "ZenFlow optimizer offload",
+      "readme_claims": [],
+      "provenance": "https://github.com/deepspeedai/DeepSpeed",
       "promotion_evidence": ""
     }
   ]

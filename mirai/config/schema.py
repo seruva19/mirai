@@ -764,6 +764,11 @@ class TrainingSection:
     prior_ratio: float = 0.0
     log_grad_breakdown_every_n_steps: int = 0
     gradient_checkpointing: str = "standard"
+    expert_major_grad_accum: bool = False
+    router_drift_control_weight: float = 0.0
+    router_drift_control_ema_decay: float = 0.0
+    training_stack_profile: str = "off"
+    training_stack_profile_cache: str = ""
     fused_dit_block: bool = False
     sparse_video_attention_train_mode: str = "none"
     sparse_video_attention_density: float = 0.25
@@ -860,6 +865,9 @@ class OptimizerConfig:
     scheduler_power: float = 1.0
     min_lr_ratio: float = 0.0
     selected_expert_ids: list[int] = field(default_factory=list)
+    zenflow_async_offload: bool = False
+    zenflow_hot_expert_fraction: float = 0.2
+    zenflow_cold_update_interval: int = 2
     in_backward_expert_step: bool = False
 
 @dataclass
@@ -915,6 +923,7 @@ class AdapterConfig:
     # PCIe-bound regime). Default None = keep current preset-driven behavior
     # (router trainable only under a router-inclusive target preset). Set False
     # to force-freeze the router weight; True to force it trainable.
+    moe_adapter_basis_mode: str = "per_expert"
     train_router: bool | None = None
     # Timestep-axis adapter behaviors are opt-in.
     # T-LoRA (arXiv 2507.05964): timestep-dependent rank masking — at high noise
@@ -1452,12 +1461,16 @@ class TrainingConfig:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> TrainingConfig:
         model_table = _validate_root(payload)
+        from .training_stack_profile import expand_profile
+
+        payload = expand_profile(payload)
         inference = _parse_inference(payload)
         model = _parse_model(model_table)
         strategy = _parse_strategy(payload)
         training = _parse_training(payload)
         optimizer = _parse_optimizer(payload)
         adapter = _parse_adapter(payload, model, training, optimizer)
+        _validate_stack(training, adapter, optimizer)
         _validate_objective_and_adapter(training, adapter)
         dataset = _parse_dataset(payload)
         logging_cfg, compliance_cfg = _parse_logging_and_compliance(payload)
@@ -3753,6 +3766,11 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
         "prior_ratio",
         "log_grad_breakdown_every_n_steps",
         "gradient_checkpointing",
+        "expert_major_grad_accum",
+        "router_drift_control_weight",
+        "router_drift_control_ema_decay",
+        "training_stack_profile",
+        "training_stack_profile_cache",
         "fused_dit_block",
         "sparse_video_attention_train_mode",
         "sparse_video_attention_density",
@@ -4262,6 +4280,11 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
                 else str(training_table.get("gradient_checkpointing", "standard"))
             )
         ),
+        expert_major_grad_accum=training_table.get("expert_major_grad_accum", False),
+        router_drift_control_weight=training_table.get("router_drift_control_weight", 0.0),
+        router_drift_control_ema_decay=training_table.get("router_drift_control_ema_decay", 0.0),
+        training_stack_profile=training_table.get("training_stack_profile", "off"),
+        training_stack_profile_cache=training_table.get("training_stack_profile_cache", ""),
         fused_dit_block=training_table.get("fused_dit_block", False),
         sparse_video_attention_train_mode=training_table.get("sparse_video_attention_train_mode", "none"),
         sparse_video_attention_density=training_table.get("sparse_video_attention_density", 0.25),
@@ -4388,6 +4411,9 @@ def _parse_optimizer(payload: dict[str, Any]) -> OptimizerConfig:
         "scheduler_power",
         "min_lr_ratio",
         "selected_expert_ids",
+        "zenflow_async_offload",
+        "zenflow_hot_expert_fraction",
+        "zenflow_cold_update_interval",
         "in_backward_expert_step",
     }
     _forbid_unknown("optimizer", optimizer_table, optimizer_allowed)
@@ -4447,6 +4473,9 @@ def _parse_optimizer(payload: dict[str, Any]) -> OptimizerConfig:
         scheduler_power=float(optimizer_table.get("scheduler_power", 1.0)),
         min_lr_ratio=float(optimizer_table.get("min_lr_ratio", 0.0)),
         selected_expert_ids=selected_ids.copy(),
+        zenflow_async_offload=optimizer_table.get("zenflow_async_offload", False),
+        zenflow_hot_expert_fraction=optimizer_table.get("zenflow_hot_expert_fraction", 0.2),
+        zenflow_cold_update_interval=optimizer_table.get("zenflow_cold_update_interval", 2),
         in_backward_expert_step=optimizer_table.get("in_backward_expert_step", False),
     )
     if not (
@@ -4586,6 +4615,7 @@ def _parse_adapter(
         "timestep_band_max",
         "condenser_rank",
         "condenser_alpha",
+        "moe_adapter_basis_mode",
         "train_router",
     }
     _forbid_unknown("adapter", adapter_table, adapter_allowed)
@@ -4716,6 +4746,7 @@ def _parse_adapter(
         timestep_band_max=float(adapter_table.get("timestep_band_max", 1.0)),
         condenser_rank=int(adapter_table.get("condenser_rank", 0)),
         condenser_alpha=float(adapter_table.get("condenser_alpha", 0.0)),
+        moe_adapter_basis_mode=adapter_table.get("moe_adapter_basis_mode", "per_expert"),
         train_router=(
             None
             if adapter_table.get("train_router", None) is None
@@ -5249,6 +5280,36 @@ def _parse_logging_and_compliance(
     return logging_cfg, compliance_cfg
 
 
+def _validate_stack(training, adapter, optimizer):
+    if adapter.moe_adapter_basis_mode not in ("per_expert", "shared_a"):
+        raise ConfigError("adapter.moe_adapter_basis_mode must be per_expert or shared_a.")
+    if type(training.expert_major_grad_accum) is not bool:
+        raise ConfigError("training.expert_major_grad_accum must be bool.")
+    if type(optimizer.zenflow_async_offload) is not bool:
+        raise ConfigError("optimizer.zenflow_async_offload must be bool.")
+    interval = optimizer.zenflow_cold_update_interval
+    if type(interval) is not int or interval < 1:
+        raise ConfigError("optimizer.zenflow_cold_update_interval must be an integer >= 1.")
+    for key, value, low, high in (
+        ("training.router_drift_control_weight", training.router_drift_control_weight, 0, float("inf")),
+        ("training.router_drift_control_ema_decay", training.router_drift_control_ema_decay, 0, 1),
+    ):
+        if type(value) not in (int, float) or not low <= value < high:
+            raise ConfigError(f"{key} must be >= {low} and < {high}.")
+    fraction = optimizer.zenflow_hot_expert_fraction
+    if type(fraction) not in (int, float) or not 0 < fraction <= 1:
+        raise ConfigError("optimizer.zenflow_hot_expert_fraction must be > 0 and <= 1.")
+
+
+SCALED_MM_REQUIREMENTS = (
+    ("moe_expert_autograd", "standard"), ("moe_routed_gemm", "disabled"),
+    ("moe_fused_gated_mlp", False), ("sharq_activation_decomp", False),
+    ("quant_grid_rotation_mode", "off"), ("moe_packed_backward", "reference"),
+    ("moe_activation_quant", "none"),
+)
+SHARED_A_INCOMPATIBLE_INITS = frozenset({"loftq", "pissa", "eva", "gora", "lora_ga"})
+
+
 def validate_video_execution(training, memory) -> None:
     for section, key, value in (
         ("training", "fused_dit_block", training.fused_dit_block),
@@ -5283,12 +5344,7 @@ def validate_video_execution(training, memory) -> None:
     formats = ("fp8", "nvfp4") if fp8 else ("nvfp4",)
     if memory.frozen_weight_quantization not in formats:
         raise ConfigError(f"{label} requires memory.frozen_weight_quantization in {formats}.")
-    for key, required in (
-        ("moe_expert_autograd", "standard"), ("moe_routed_gemm", "disabled"),
-        ("moe_fused_gated_mlp", False), ("sharq_activation_decomp", False),
-        ("quant_grid_rotation_mode", "off"), ("moe_packed_backward", "reference"),
-        ("moe_activation_quant", "none"),
-    ):
+    for key, required in SCALED_MM_REQUIREMENTS:
         if getattr(memory, key) != required:
             raise ConfigError(f"{label} requires memory.{key}={required!r}.")
 

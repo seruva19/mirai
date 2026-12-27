@@ -109,6 +109,9 @@ def build_training_runtime_components(
             num_experts=config.model.params.num_experts,
         )
     optimizer_result = build_optimizer(
+        zenflow_async_offload=config.optimizer.zenflow_async_offload,
+        zenflow_hot_expert_fraction=config.optimizer.zenflow_hot_expert_fraction,
+        zenflow_cold_update_interval=config.optimizer.zenflow_cold_update_interval,
         params=params,
         named_params=named_params,
         optimizer_type=config.optimizer.type,
@@ -147,7 +150,7 @@ def build_training_runtime_components(
         moe_weight_decay=expert_decay,
         seed=config.training.seed,
     )
-    if bool(config.training.optimizer_cpu_offload):
+    if config.training.optimizer_cpu_offload and not config.optimizer.zenflow_async_offload:
         optimizer_result = OptimizerBuildResult(
             optimizer=build_cpu_offload_optimizer(
                 optimizer_result.optimizer, named_params=named_params,

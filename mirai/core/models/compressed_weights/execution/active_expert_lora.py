@@ -56,15 +56,21 @@ class ActiveExpertLoRA(nn.Module):
         alpha: float,
         init: str = "kaiming",
         use_rslora: bool = False,
+        moe_adapter_basis_mode: str = "per_expert",
     ) -> None:
         super().__init__()
+        if moe_adapter_basis_mode not in ("per_expert", "shared_a"):
+            raise ValueError("moe_adapter_basis_mode must be per_expert or shared_a")
         if int(rank) <= 0:
             raise ValueError("Expert LoRA rank must be > 0.")
         self.adapter_name = str(adapter_name)
         self.rank = int(rank)
         self.use_rslora = bool(use_rslora)
         self._lora_init = validate_lora_initializer(init)
+        if moe_adapter_basis_mode == "shared_a":
+            self.shared_lora_a = True
         self.lora_a = nn.Parameter(
+            torch.empty(self.rank, int(in_features)) if moe_adapter_basis_mode == "shared_a" else
             torch.empty(self._initial_a_rows(int(num_experts)), self.rank, int(in_features))
         )
         self.lora_b = nn.Parameter(
@@ -345,7 +351,7 @@ class ActiveExpertLoRA(nn.Module):
         return num_experts
 
     def _projection_factors(self, row):
-        return self.lora_a[row], self.lora_b[row]
+        return (self.lora_a if self.lora_a.ndim == 2 else self.lora_a[row]), self.lora_b[row]
 
     def forward(
         self, x: torch.Tensor, *, expert_idx: int, route_gate: Any | None = None
@@ -425,7 +431,7 @@ class ActiveExpertLoRA(nn.Module):
         if rank_padding:
             grouped_a = F.pad(grouped_a, (0, rank_padding))
             grouped_b = F.pad(grouped_b, (0, 0, 0, rank_padding))
-        low_rank = run_grouped_mm(op, x, grouped_a, offsets)
+        low_rank = x @ grouped_a if a.ndim == 2 else run_grouped_mm(op, x, grouped_a, offsets)
         if rank_padding:
             masked_low_rank = self._apply_timestep_rank_mask(
                 low_rank[..., : self.rank]
@@ -462,7 +468,7 @@ class ActiveExpertLoRA(nn.Module):
             probability=self._lora_parameter_dropout,
             training=self.training,
         )
-        low_rank = self._apply_timestep_rank_mask(torch.bmm(x, a.transpose(-2, -1)))
+        low_rank = self._apply_timestep_rank_mask(F.linear(x, a) if a.ndim == 2 else torch.bmm(x, a.mT))
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
             * self._lora_scale
@@ -489,7 +495,7 @@ class ActiveExpertLoRA(nn.Module):
         if self.training and self._rank_dropout > 0.0:
             x = F.dropout(x, p=self._rank_dropout, training=True)
         source_indices = expert_indices.to(device=self.lora_a.device, dtype=torch.long)
-        a = self.lora_a.index_select(0, source_indices).to(
+        a = (self.lora_a if self.lora_a.ndim == 2 else self.lora_a.index_select(0, source_indices)).to(
             device=x.device, dtype=x.dtype
         )
         b = self.lora_b.index_select(0, source_indices).to(
@@ -501,7 +507,7 @@ class ActiveExpertLoRA(nn.Module):
             probability=self._lora_parameter_dropout,
             training=self.training,
         )
-        low_rank = self._apply_timestep_rank_mask(torch.bmm(x, a.transpose(-2, -1)))
+        low_rank = self._apply_timestep_rank_mask(F.linear(x, a) if a.ndim == 2 else torch.bmm(x, a.mT))
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
             * self._lora_scale
@@ -559,7 +565,7 @@ class ActiveExpertLoRA(nn.Module):
             x = F.dropout(x, p=self._rank_dropout, training=True)
         source = expert_indices.to(device=self.lora_a.device, dtype=torch.long)
         a = (
-            self.lora_a.index_select(0, source)
+            (self.lora_a if self.lora_a.ndim == 2 else self.lora_a.index_select(0, source))
             .to(device=x.device, dtype=x.dtype)
             .contiguous()
         )
@@ -628,7 +634,7 @@ class ActiveExpertLoRA(nn.Module):
             return torch.cat(chunks, dim=0)
 
         low_rank = self._apply_timestep_rank_mask(
-            trainable_grouped(x, a_exec)[..., : self.rank]
+            F.linear(x, a) if a.ndim == 2 else trainable_grouped(x, a_exec)[..., : self.rank]
         )
         if rank_padding:
             low_rank = F.pad(low_rank, (0, rank_padding))
@@ -683,7 +689,7 @@ class ActiveExpertLoRA(nn.Module):
         if batch_sizes is None:
             batch_sizes = counts.detach().to(device="cpu", dtype=torch.int64)
         low_rank = self._apply_timestep_rank_mask(
-            grouped_gemm_ops.gmm(x, a, batch_sizes, trans_b=True)
+            F.linear(x, a) if a.ndim == 2 else grouped_gemm_ops.gmm(x, a, batch_sizes, trans_b=True)
         )
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)

@@ -74,9 +74,8 @@ def load_compact_expert_adapter(
             f"does not match module num_experts {num_experts}."
         )
     shared = getattr(module, "shared_lora_a", False)
-    if (1 if shared else int(ids.numel())) != int(a_sel.shape[0]) or int(ids.numel()) != int(
-        b_sel.shape[0]
-    ):
+    expected_a = module.lora_a.shape if shared else (ids.numel(), *module.lora_a.shape[1:])
+    if a_sel.shape != expected_a or b_sel.shape != (ids.numel(), *module.lora_b.shape[1:]):
         raise ValueError(
             f"Compact expert adapter '{name}' selected-id count {int(ids.numel())} "
             "does not match stored slice count."
@@ -136,13 +135,14 @@ def expand_sparse_expert_state(state: dict[str, Any]) -> dict[str, Any]:
         ids = _detach_long(state[f"{prefix}{SPARSE_IDS_SUFFIX}"])
         mask = _detach_float(state[f"{prefix}{MASK_SUFFIX}"])
         num_experts = int(mask.numel())
-        full_a = torch.zeros(
+        full_a = a_sel if a_sel.ndim == 2 or (a_sel.shape[0] == 1 and ids.numel() != 1) else torch.zeros(
             (num_experts, int(a_sel.shape[1]), int(a_sel.shape[2])), dtype=a_sel.dtype
         )
         full_b = torch.zeros(
             (num_experts, int(b_sel.shape[1]), int(b_sel.shape[2])), dtype=b_sel.dtype
         )
-        full_a.index_copy_(0, ids, a_sel)
+        if full_a is not a_sel:
+            full_a.index_copy_(0, ids, a_sel)
         full_b.index_copy_(0, ids, b_sel)
         out[f"{prefix}.lora_a"] = full_a
         out[f"{prefix}.lora_b"] = full_b

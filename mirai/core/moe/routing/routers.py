@@ -12,6 +12,7 @@ from mirai.core.moe.routing.contracts import (
 )
 from mirai.core.moe.routing.expert_choice import ExpertChoiceRoutingPolicy
 
+from mirai.core.moe.adaptation.router_training import record_router_logits
 try:
     import torch
     import torch.nn as nn
@@ -229,6 +230,7 @@ class TokenChoiceRouter(nn.Module):
         batch, seq_len, hidden = hidden_states.shape
         flat = hidden_states.reshape(batch * seq_len, hidden)
         logits = self.gate(flat).float()
+        record_router_logits(logits)
         scores = F.softmax(logits, dim=-1)
         topk_weights, topk_indices = torch.topk(
             scores,
@@ -307,6 +309,7 @@ class ExpertChoiceRouter(nn.Module):
             raise ValueError("hidden_states must have shape [batch, tokens, hidden].")
         router_input = self.policy.build_router_input(hidden_states, timestep_embedding)
         logits = self.gate(router_input).float()
+        record_router_logits(logits)
         active_capacity_factor = (
             self.capacity_factor if capacity_factor is None else float(capacity_factor)
         )

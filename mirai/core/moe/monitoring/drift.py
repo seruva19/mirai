@@ -27,6 +27,68 @@ class RouterLogitDriftObservation:
     layers: dict[str, LayerRouterLogitDrift]
 
 
+class RouterDriftControl:
+    """Detached logit targets keyed by router and token geometry."""
+
+    def __init__(self, *, weight, ema_decay, log_interval):
+        self.weight = weight
+        self.ema_decay = ema_decay
+        self.log_interval = max(1, log_interval)
+        self.anchors = {}
+        self.metrics = {}
+        self.step = 0
+
+    @classmethod
+    def from_config(cls, training):
+        return cls(weight=training.router_drift_control_weight,
+                   ema_decay=training.router_drift_control_ema_decay,
+                   log_interval=training.log_grad_breakdown_every_n_steps or 10)
+
+    def state_dict(self):
+        if not self.weight:
+            return {}
+        return {"schema_version": ROUTER_DRIFT_STATE_SCHEMA_VERSION,
+                "reference": {k: v.detach().clone() for k, v in self.anchors.items()}}
+
+    def load_state_dict(self, state):
+        if state["schema_version"] != ROUTER_DRIFT_STATE_SCHEMA_VERSION:
+            raise ValueError("Invalid router anchor schema")
+        anchors = {}
+        for key, value in state["reference"].items():
+            if (not torch.is_tensor(value) or value.ndim != 2 or not value.is_floating_point()
+                    or not key.endswith(f".{value.shape[0]}.{value.shape[1]}")
+                    or not torch.isfinite(value).all()):
+                raise ValueError(f"Invalid router anchor for {key!r}")
+            anchors[key] = value.detach().clone()
+        self.anchors = anchors
+
+    def observe(self, logits, *, step, layer="router"):
+        if not self.weight:
+            return None, {}
+        values = logits.float().reshape(-1, logits.shape[-1])
+        current = values.detach()
+        key = f"{layer}.{values.shape[0]}.{values.shape[1]}"
+        anchor = self.anchors.get(key)
+        if anchor is None:
+            anchor = current.clone()
+        else:
+            previous = anchor.to(current)
+            anchor = torch.where(torch.isfinite(previous).all(), previous, current)
+        loss = self.weight * (values - anchor).square().mean()
+        nxt = anchor.lerp(current, 1 - self.ema_decay) if self.ema_decay else anchor
+        finite = torch.isfinite(current).all()
+        self.anchors[key] = torch.where(finite, nxt, anchor)
+        if step % self.log_interval:
+            return loss, {}
+        current = torch.where(finite, current, 0.)
+        sv = torch.linalg.svdvals(current)
+        counts = torch.bincount(current.argmax(-1), minlength=current.shape[-1]).float()
+        return loss, {
+            "router_effective_rank": torch.special.entr(sv / sv.sum().clamp_min(1e-30)).sum().exp().item(),
+            "router_entropy": torch.special.entr(counts / counts.sum()).sum().item(),
+        }
+
+
 class RouterLogitReferenceTracker:
     """Track bounded per-expert raw-logit means against the first observation."""
 
@@ -148,7 +210,7 @@ def router_gradient_update_ratios(
 
 
 def router_drift_checkpoint_state(
-    tracker: RouterLogitReferenceTracker,
+    tracker: RouterLogitReferenceTracker | RouterDriftControl,
 ) -> dict[str, Any]:
     state = tracker.state_dict()
     output = {
@@ -166,7 +228,7 @@ def router_drift_checkpoint_state(
 
 
 def load_router_drift_checkpoint_state(
-    tracker: RouterLogitReferenceTracker,
+    tracker: RouterLogitReferenceTracker | RouterDriftControl,
     state: Mapping[str, Any],
 ) -> None:
     prefix = "router_drift.reference."
@@ -190,6 +252,7 @@ __all__ = [
     "LayerRouterLogitDrift",
     "ROUTER_DRIFT_STATE_SCHEMA_VERSION",
     "RouterLogitDriftObservation",
+    "RouterDriftControl",
     "RouterLogitReferenceTracker",
     "load_router_drift_checkpoint_state",
     "router_drift_checkpoint_state",

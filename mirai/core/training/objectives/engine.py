@@ -176,29 +176,45 @@ def compute_training_loss(
     if strategy_prepare_accepts_objective:
         prepare_kwargs["objective"] = objective
     replay = getattr(objective, "replay", None)
-    inputs = (strategy.prepare_inputs(**prepare_kwargs) if replay is None
-              else replay.prepare(batch, pipeline))
-    objective_timesteps = (
-        inputs.timestep
-        if inputs.objective_timestep is None
-        else inputs.objective_timestep
-    )
+    def prepare_one(part):
+        prepare_kwargs["batch"] = part
+        inputs = (strategy.prepare_inputs(**prepare_kwargs) if replay is None
+                  else replay.prepare(part, pipeline))
+        objective_timesteps = (
+            inputs.timestep
+            if inputs.objective_timestep is None
+            else inputs.objective_timestep
+        )
+        if float(config.training.noise_offset) != 0.0:
+            inputs.noise = apply_noise_offset(
+                inputs.noise,
+                float(config.training.noise_offset),
+            )
+            inputs.noisy_latents = objective.corrupt(
+                pipeline=pipeline,
+                clean_latents=inputs.clean_latents,
+                noise=inputs.noise,
+                timesteps=objective_timesteps,
+            )
+        return inputs
+
+    window = False
+    if training and getattr(config.training, "expert_major_grad_accum", False):
+        from mirai.core.training.runtime.expert_major_accum import ExpertWindow
+
+        window = isinstance(batch, ExpertWindow) and len(batch.parts) > 1
+    if window:
+        if replay is not None:
+            raise ValueError("expert_major_grad_accum does not support objective replay")
+        inputs = batch.prepare(prepare_one)
+    else:
+        inputs = prepare_one(batch)
+    objective_timesteps = inputs.timestep if inputs.objective_timestep is None else inputs.objective_timestep
     accumulation = (
         config.training.gradient_accumulation
         if gradient_accumulation is None
         else int(gradient_accumulation)
     )
-    if float(config.training.noise_offset) != 0.0:
-        inputs.noise = apply_noise_offset(
-            inputs.noise,
-            float(config.training.noise_offset),
-        )
-        inputs.noisy_latents = objective.corrupt(
-            pipeline=pipeline,
-            clean_latents=inputs.clean_latents,
-            noise=inputs.noise,
-            timesteps=objective_timesteps,
-        )
     regularization = str(batch.get("source_type", "")).strip().lower() == "regularization"
     if training and not regularization and prepared_loss is not None:
         override = prepared_loss(
@@ -320,13 +336,46 @@ def compute_training_loss(
             per_sample_loss,
             batch.get("source_loss_multiplier"),
         )
-        loss_result = objective.reduce(
-            per_sample_loss=per_sample_loss,
-            timesteps=loss_timesteps,
-            gradient_accumulation=accumulation,
-            config=config,
-            bucket_ids=bucket_ids_from_batch(batch),
-        )
+        bucket_ids = bucket_ids_from_batch(batch)
+        if window:
+            import torch
+
+            from mirai.core.training.objectives.flow_loss import FlowLossResult
+
+            # Shape compatibility guarantees equal sample counts in each part.
+            width = len(batch.parts)
+            size, remainder = divmod(len(per_sample_loss), width)
+            if remainder or not size:
+                raise ValueError("Expert window requires equal microbatch sizes")
+            results = []
+            update_loss = getattr(timestep_sampler, "update_loss", None)
+            for start in range(0, len(per_sample_loss), size):
+                span = slice(start, start + size)
+                result = objective.reduce(
+                    per_sample_loss=per_sample_loss[span], timesteps=loss_timesteps[span],
+                    gradient_accumulation=accumulation, config=config,
+                    bucket_ids=None if bucket_ids is None else bucket_ids[span],
+                )
+                results.append(result)
+                if callable(update_loss):
+                    update_loss(loss_timesteps[span], result.per_sample_loss)
+            loss_result = FlowLossResult(
+                loss=sum(r.loss for r in results) / width,
+                loss_pre_accum=sum(r.loss_pre_accum for r in results) / width,
+                per_sample_loss=torch.cat([r.per_sample_loss for r in results]),
+                per_sample_loss_normalized=torch.cat([r.per_sample_loss_normalized for r in results]),
+                loss_weights=torch.cat([r.loss_weights for r in results]),
+                weighted_loss=torch.cat([r.weighted_loss for r in results]),
+                diagnostics=results[-1].diagnostics,
+            )
+        else:
+            loss_result = objective.reduce(
+                per_sample_loss=per_sample_loss,
+                timesteps=loss_timesteps,
+                gradient_accumulation=accumulation,
+                config=config,
+                bucket_ids=bucket_ids,
+            )
     pre_accum_loss = loss_result.loss_pre_accum
     loss = loss_result.loss
     task_pre_accum_loss = pre_accum_loss
@@ -364,7 +413,7 @@ def compute_training_loss(
                 ),
             )
         )
-    if training and not regularization:
+    if training and not regularization and not window:
         update_loss = getattr(timestep_sampler, "update_loss", None)
         if callable(update_loss):
             update_loss(loss_timesteps, loss_result.per_sample_loss)

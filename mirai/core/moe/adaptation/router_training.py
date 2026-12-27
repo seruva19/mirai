@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
 from typing import Any, Iterable
@@ -66,3 +68,41 @@ class RouterTrainingPolicy:
             frozen_count=frozen_count,
             override=self.override,
         )
+
+
+_LIVE_LOGITS = ContextVar("router_training_logits", default=None)
+
+
+def record_router_logits(logits):
+    buffer = _LIVE_LOGITS.get()
+    if buffer is not None and logits.requires_grad:
+        buffer.append(logits)
+
+
+@contextmanager
+def collect_router_logits():
+    logits = []
+    token = _LIVE_LOGITS.set(logits)
+    try:
+        yield logits
+    finally:
+        _LIVE_LOGITS.reset(token)
+
+
+def add_drift_loss(result, control, logits, accumulation, *, width=1):
+    from dataclasses import replace
+
+    if not logits:
+        raise ValueError("Router drift control requires live trainable router logits.")
+    penalties, metrics = [], {}
+    for i, tensor in enumerate(logits):
+        for microbatch in tensor.reshape(width, -1, tensor.shape[-1]):
+            loss, stats = control.observe(microbatch, step=control.step, layer=str(i))
+            penalties.append(loss)
+            for key, value in stats.items():
+                metrics[key] = metrics.get(key, 0.) + value / (width * len(logits))
+    control.metrics = metrics
+    penalty = sum(penalties) / len(penalties)
+    return replace(result, loss=result.loss + penalty / accumulation,
+                   loss_pre_accum=result.loss_pre_accum + penalty,
+                   auxiliary_losses={**(result.auxiliary_losses or {}), "router_drift": penalty})

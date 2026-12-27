@@ -254,6 +254,15 @@ configuration and compatibility rules are documented in
 
 ### MoE
 
+#### Training execution
+
+- **Expert-major gradient accumulation** groups compatible samples in windows of up to eight microbatches. Routed projections share expert loads in forward and backward. [Scheduler](mirai/core/training/runtime/expert_major_accum.py)
+- **Shared-basis MoE LoRA** projects routed tokens once through a shared input matrix and retains an output factor per expert. [HydraLoRA](https://arxiv.org/abs/2404.19245)
+- **Router drift control** penalizes changes in router logits against a frozen or moving anchor and logs entropy and effective rank. [Implementation](mirai/core/moe/monitoring/drift.py)
+- **ZenFlow optimizer offload** prioritizes high-gradient experts for synchronous AdamW and delays cold updates on a CPU worker. [DeepSpeed](https://github.com/deepspeedai/DeepSpeed)
+- **Training stack profiles** resolve execution and adaptation options before validation. Explicit settings take precedence. [Profiles](mirai/config/training_stack_profile.py)
+- **Pareto autotuner** measures individual options and compatible combinations on a synthetic routed transformer step. [CLI](scripts/tools/autotune_training_stack.py)
+
 #### Quantization & Packed Formats
 
 - **Compressed frozen linears and routed experts** — Frozen dense and expert projections use packed low-bit formats while adapters and router gradients stay trainable.

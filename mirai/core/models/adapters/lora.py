@@ -470,6 +470,7 @@ class LoRAExpertTensorParametrization(nn.Module):
         use_rslora: bool = False,
         use_dora: bool = False,
         base_weight: Any | None = None,
+        moe_adapter_basis_mode: str = "per_expert",
     ) -> None:
         if torch is None:  # pragma: no cover
             raise RuntimeError("LoRAExpertTensorParametrization requires torch.")
@@ -484,6 +485,10 @@ class LoRAExpertTensorParametrization(nn.Module):
                 "Tensor LoRA supports layouts ('expert', 'out', 'in') and "
                 "('out', 'in') only."
             )
+        if moe_adapter_basis_mode not in ("per_expert", "shared_a"):
+            raise ValueError("Invalid expert basis mode")
+        self._expert_selection_active = False
+        self.shared_lora_a = len(dims) == 3 and moe_adapter_basis_mode == "shared_a"
         self.adapter_name = str(adapter_name)
         self._base_weight_ref = (
             None if base_weight is None else weakref.ref(base_weight)
@@ -499,6 +504,7 @@ class LoRAExpertTensorParametrization(nn.Module):
             self.out_features = int(out_features)
             self.in_features = int(in_features)
             self.lora_a = nn.Parameter(
+                torch.empty(self.rank, self.in_features) if self.shared_lora_a else
                 torch.empty(self.num_experts, self.rank, self.in_features)
             )
             self.lora_b = nn.Parameter(
@@ -684,10 +690,10 @@ class LoRAExpertTensorParametrization(nn.Module):
         )
         mask = self._timestep_mask_uniform
         if mask is not None:
-            a = a * mask.to(device=a.device, dtype=a.dtype).view(1, -1, 1)
+            a = a * mask.to(device=a.device, dtype=a.dtype).view(-1, 1)
         gate = self._tc_gate_uniform()
         if gate is not None:
-            a = a * gate.to(device=a.device, dtype=a.dtype).view(1, -1, 1)
+            a = a * gate.to(device=a.device, dtype=a.dtype).view(-1, 1)
         scale = (
             lora_scale(self._alpha(), self.rank, use_rslora=self.use_rslora)
             * float(self._lora_scale)
@@ -887,6 +893,7 @@ def apply_lora_to_expert_tensors(
     target_preset: str,
     target_specs: list[str],
     expert_tensor_specs: list[ExpertTensorSpec],
+    moe_adapter_basis_mode: str = "per_expert",
     rank: int,
     alpha: float,
     require_match: bool = True,
@@ -935,6 +942,7 @@ def apply_lora_to_expert_tensors(
             attach_packed(
                 tensor_name=tensor_name,
                 adapter_name=spec.name,
+                **({"moe_adapter_basis_mode": moe_adapter_basis_mode} if moe_adapter_basis_mode == "shared_a" else {}),
                 rank=resolved_rank,
                 alpha=resolved_alpha,
                 init=init,
@@ -958,6 +966,7 @@ def apply_lora_to_expert_tensors(
             tensor_name,
             LoRAExpertTensorParametrization(
                 adapter_name=spec.name,
+                moe_adapter_basis_mode=moe_adapter_basis_mode,
                 shape=tuple(spec.shape),
                 layout=tuple(spec.layout),
                 rank=resolved_rank,
@@ -1141,7 +1150,8 @@ def _validate_expert_layout(module, name, state):
     if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64) or tuple(ids.tolist()) != selected:
         raise ValueError(f"Invalid selected expert IDs for '{name}'.")
     for key, factor in zip(sparse_keys[:2], (module.lora_a, module.lora_b)):
-        if torch.as_tensor(state[key]).shape != (len(selected), *factor.shape[1:]):
+        expected = factor.shape if factor is module.lora_a and getattr(module, "shared_lora_a", False) else (len(selected), *factor.shape[1:])
+        if torch.as_tensor(state[key]).shape != expected:
             raise ValueError(f"Invalid sparse factor shape for '{key}'.")
 
 

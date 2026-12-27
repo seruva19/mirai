@@ -220,7 +220,7 @@ def _emit_unfused_group(out: dict[str, Any], name: str, parts: dict[str, Any]) -
         _emit_unfused_compact(out, name, parts, alpha)
     elif has_full:
         a = parts["a"]
-        if int(a.dim()) == 3:
+        if int(a.dim()) == 3 or (a.ndim == 2 and getattr(parts.get("b"), "ndim", None) == 3):
             _emit_unfused_full_experts(out, name, parts, alpha)
         elif int(a.dim()) == 2:
             _emit_unfused_linear(out, name, parts, alpha)
@@ -270,7 +270,7 @@ def _emit_unfused_full_experts(
     b = parts.get("b")
     if b is None:
         raise LoRAInterchangeError(f"Adapter '{name}' is missing '.lora_b'.")
-    _validate_stacked_shapes(name, a, b)
+    a = _stacked_a(name, a, b)
     experts = int(a.shape[0])
     dora = parts.get("dora")
     if dora is not None and (
@@ -306,7 +306,7 @@ def _emit_unfused_compact(
             f"Compact adapter '{name}' requires '.lora_a_selected', "
             "'.lora_b_selected', '.active_expert_ids', and '.active_expert_mask'."
         )
-    _validate_stacked_shapes(name, a, b)
+    a = _stacked_a(name, a, b)
     if "dora" in parts:
         raise LoRAInterchangeError(
             f"Compact adapter '{name}' cannot carry DoRA magnitude state."
@@ -349,7 +349,9 @@ def _write_expert(
         out[f"{prefix}{UNFUSED_DORA_SUFFIX}"] = _clone(dora_magnitude)
 
 
-def _validate_stacked_shapes(name: str, a: Any, b: Any) -> None:
+def _stacked_a(name: str, a: Any, b: Any) -> Any:
+    if a.ndim == 2 and b.ndim == 3:
+        a = a.unsqueeze(0).expand(b.shape[0], -1, -1)
     if int(a.dim()) != 3 or int(b.dim()) != 3:
         raise LoRAInterchangeError(
             f"Adapter '{name}' stacked tensors must be rank-3; got "
@@ -365,6 +367,7 @@ def _validate_stacked_shapes(name: str, a: Any, b: Any) -> None:
             f"Adapter '{name}' rank mismatch: lora_a rank {int(a.shape[1])} != "
             f"lora_b rank {int(b.shape[2])}."
         )
+    return a
 
 
 # ---------------------------------------------------------------------------

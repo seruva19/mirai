@@ -26,6 +26,7 @@ from enum import Enum, IntEnum
 from functools import partial
 from typing import Callable, List, Literal, Optional, Tuple, TypeAlias, Union
 
+from mirai.core.moe.adaptation.router_training import record_router_logits
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -3059,6 +3060,7 @@ class CoreMultiHeadMoE(nn.Module):
             router_logits = torch.einsum("shd,hed->hse", x_heads.float(), gate)
         expert_bias = self.router.expert_bias.view(num_heads, self.num_experts)
         logits_observer = getattr(self, "_mirai_router_logits_observer", None)
+        record_router_logits(router_logits)
         if observe and logits_observer is not None:
             logits_observer(router_logits)
         candidates = self._mirai_router_candidates if self.training else None

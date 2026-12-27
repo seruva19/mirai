@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping
 if TYPE_CHECKING:
     from ..quantization.pact_capture import PactExpertActivationCapture
 
+from mirai.core.moe.runtime.specs import check_routed_buffer
 from mirai.core.moe.storage.aliases import (
     PrototypeCalibrationObserver,
     coalesce_alias_routes,
@@ -736,6 +737,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         *,
         tensor_name: str,
         adapter_name: str,
+        moe_adapter_basis_mode: str = "per_expert",
         rank: int,
         alpha: float,
         init: str = "kaiming",
@@ -748,6 +750,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
             raise ValueError(f"Grouped expert LoRA is already attached to '{key}'.")
         shape = self.expert_weight_shape(key)
         adapter = ActiveExpertLoRA(
+            moe_adapter_basis_mode=moe_adapter_basis_mode,
             adapter_name=str(adapter_name),
             num_experts=int(shape[0]),
             out_features=int(shape[1]),
@@ -1036,6 +1039,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
     ) -> torch.Tensor:
         self._reject_pact_capture_bypass()
         self._require_native_activation_support()
+        check_routed_buffer(x)
         if self.prefers_for_loop():
             raise RuntimeError(
                 "Grouped compressed_weights execution requires resident full_dequant expert weights."
@@ -2017,6 +2021,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         )
 
     def run_for_loop(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        check_routed_buffer(tokens)
         self._reject_pact_capture_bypass()
         _reject_gated_mlp_other_entry()
         if self._prototype_calibration_observer is not None:
@@ -2163,6 +2168,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 "Direct routed compressed_weights execution requires matching "
                 "[tokens, top_k] score and index tensors."
             )
+        check_routed_buffer(tokens, top_indices.shape[1])
         if int(top_indices.shape[0]) != int(tokens.shape[0]):
             raise ValueError("Direct routed expert indices do not match token count.")
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
@@ -2587,6 +2593,8 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         loras = []
         for name in names:
             adapter = self.expert_lora[name] if name in self.expert_lora else None
+            if adapter is not None and adapter.lora_a.ndim == 2:
+                raise ValueError("Gated expert execution requires per_expert LoRA factors.")
             loras.append(None if adapter is None else GatedLoRA(
                 adapter.lora_a, adapter.lora_b,
                 lora_scale(adapter._alpha(), adapter.rank, use_rslora=adapter.use_rslora)

@@ -273,6 +273,7 @@ class PublicationContractTests(unittest.TestCase):
         self.assertEqual(
             {path.name for path in (script_root / "tools").glob("*.py")},
             {
+                "autotune_training_stack.py",
                 "benchmark.py",
                 "calibrate_adaptive_lora_ranks.py",
                 "calibrate_allot.py",

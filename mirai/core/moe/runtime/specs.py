@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
 from typing import Any, Iterable
@@ -13,6 +14,28 @@ from mirai.core.moe.runtime.gemm import (
 )
 from mirai.core.moe.runtime.kernels import normalize_moe_kernel_backend
 from mirai.core.moe.runtime.routed_gemm import normalize_routed_gemm_mode
+
+
+BUFFER_BYTES = 512 * 1024**2
+
+
+_ROUTED_LIMIT = ContextVar("routed_buffer_limit", default=None)
+
+
+@contextmanager
+def routed_buffer_limit(limit=BUFFER_BYTES):
+    token = _ROUTED_LIMIT.set(limit)
+    try:
+        yield
+    finally:
+        _ROUTED_LIMIT.reset(token)
+
+
+def check_routed_buffer(tokens, fanout=1):
+    """Charge both dispatched input rows and their matching cotangents."""
+    limit = _ROUTED_LIMIT.get()
+    if limit is not None and 2 * tokens.nbytes * fanout > limit:
+        raise ValueError("expert_major_grad_accum routed activation buffer exceeds byte limit")
 
 
 def validate_cache_hysteresis(ratio: float, margin: float, policy: str, capacity_gib: float) -> None:

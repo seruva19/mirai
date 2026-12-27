@@ -24,7 +24,19 @@ from mirai.core.training.optim.posthoc_ema import init_posthoc_ema_state
 
 
 def run_training_loop(session: TrainingSession) -> FinalRunArtifacts:
+    try:
+        return _run_session(session)
+    finally:
+        session.close_callbacks()
+
+
+def _run_session(session: TrainingSession) -> FinalRunArtifacts:
     run_state = session.run_state
+    training = getattr(getattr(session, "config", None), "training", None)
+    if not session.resumed and getattr(training, "router_drift_control_weight", 0):
+        from mirai.core.moe.monitoring.drift import RouterDriftControl
+
+        session.trainer.router_drift_control = RouterDriftControl.from_config(training)
     if session.live_control is not None:
         session.live_control.publish_capabilities(
             global_step=int(run_state.global_step),
@@ -68,4 +80,3 @@ def run_training_loop(session: TrainingSession) -> FinalRunArtifacts:
                 global_step=int(run_state.global_step),
                 runtime_state=build_live_runtime_state_payload(session),
             )
-        session.close_callbacks()

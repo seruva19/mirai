@@ -60,6 +60,11 @@ def _resolve_defaults_path(
 
 
 def load_config(path: str | Path, *, inference_overrides: dict[str, bool] | None = None) -> TrainingConfig:
+    return TrainingConfig.from_dict(load_config_payload(path, inference_overrides=inference_overrides))
+
+
+def load_config_payload(path: str | Path, *, inference_overrides: dict[str, bool] | None = None) -> dict[str, Any]:
+    """Resolve the same default and preset tables for validation and tuning."""
     config_path = Path(path)
     user_data = _load_toml(config_path)
     if inference_overrides:
@@ -72,7 +77,7 @@ def load_config(path: str | Path, *, inference_overrides: dict[str, bool] | None
             user_data=user_data,
         )
         defaults_data = _load_toml(defaults_path) if defaults_path is not None else {}
-        return TrainingConfig.from_dict(_deep_merge(defaults_data, user_data))
+        return _deep_merge(defaults_data, user_data)
 
     config_dir = Path(__file__).resolve().parent
     preset_path = config_dir / "presets" / f"{preset_name}.toml"
@@ -85,4 +90,4 @@ def load_config(path: str | Path, *, inference_overrides: dict[str, bool] | None
     defaults_data = _load_toml(defaults_path) if defaults_path is not None else {}
     merged = _deep_merge(defaults_data, preset_data)
     merged = _deep_merge(merged, user_data)
-    return TrainingConfig.from_dict(merged)
+    return merged

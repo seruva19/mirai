@@ -71,6 +71,7 @@ class PerftEAdapter(nn.Module):
         self,
         *,
         hidden_size: int,
+        moe_adapter_basis_mode: str = "per_expert",
         num_experts: int,
         top_k: int = 1,
         rank: int = 16,
@@ -80,6 +81,8 @@ class PerftEAdapter(nn.Module):
         expert_alias_indices: Sequence[int] | torch.Tensor | None = None,
     ) -> None:
         super().__init__()
+        if moe_adapter_basis_mode not in ("per_expert", "shared_a"):
+            raise ValueError("moe_adapter_basis_mode must be per_expert or shared_a")
         if hidden_size <= 0 or num_experts < 1 or rank < 1:
             raise ValueError("Hidden size, expert count, and rank must be positive.")
         if not 1 <= top_k <= num_experts:
@@ -102,12 +105,12 @@ class PerftEAdapter(nn.Module):
             num_physical = self.num_experts
         self.num_physical_experts = int(num_physical)
         self.router_weight = nn.Parameter(torch.empty(num_experts, hidden_size, device=device, dtype=dtype))
-        self.lora_a = nn.Parameter(torch.empty(self.num_physical_experts, rank, hidden_size, device=device, dtype=dtype))
+        self.lora_a = nn.Parameter(torch.empty((rank, hidden_size) if moe_adapter_basis_mode == "shared_a" else (self.num_physical_experts, rank, hidden_size), device=device, dtype=dtype))
         self.lora_b = nn.Parameter(torch.zeros(self.num_physical_experts, hidden_size, rank, device=device, dtype=dtype))
         self.register_buffer("perft_e_top_k", torch.tensor(self.top_k, dtype=torch.int64, device=device))
         self.register_buffer("perft_e_alpha", torch.tensor(self.alpha, dtype=torch.float32, device=device))
         nn.init.normal_(self.router_weight, std=0.02)
-        for weight in self.lora_a.unbind():
+        for weight in ((self.lora_a,) if self.lora_a.ndim == 2 else self.lora_a.unbind()):
             nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
 
     def set_lora_scale(self, scale: float) -> None:
@@ -120,10 +123,10 @@ class PerftEAdapter(nn.Module):
         self, alias_indices: Sequence[int] | torch.Tensor | None
     ) -> None:
         if alias_indices is None:
-            if int(self.lora_a.shape[0]) != self.num_experts:
+            if int(self.lora_b.shape[0]) != self.num_experts:
                 raise ValueError(
                     "Cannot clear expert_alias_indices when num_physical_experts "
-                    f"({int(self.lora_a.shape[0])}) != num_experts ({self.num_experts})."
+                    f"({int(self.lora_b.shape[0])}) != num_experts ({self.num_experts})."
                 )
             if hasattr(self, "expert_alias_indices"):
                 delattr(self, "expert_alias_indices")
@@ -133,13 +136,13 @@ class PerftEAdapter(nn.Module):
         tensor, _ = _validate_alias_indices(
             alias_indices,
             num_logical=self.num_experts,
-            num_physical=int(self.lora_a.shape[0]),
+            num_physical=int(self.lora_b.shape[0]),
             device=self.lora_a.device,
         )
         self.register_buffer("expert_alias_indices", tensor, persistent=True)
 
     def _resolve_physical_indices(self, topk_indices: torch.Tensor) -> tuple[torch.Tensor, int]:
-        num_physical = int(self.lora_a.shape[0])
+        num_physical = int(self.lora_b.shape[0])
         alias = getattr(self, "_mirai_expert_alias_indices", None)
         if alias is None:
             alias = getattr(self, "expert_alias_indices", None)
@@ -186,7 +189,7 @@ class PerftEAdapter(nn.Module):
                     if rank_padding:
                         grouped_a = F.pad(grouped_a, (0, rank_padding))
                         grouped_b = F.pad(grouped_b, (0, 0, 0, rank_padding))
-                    low_rank = run_grouped_mm(op, x_sorted, grouped_a, offsets)
+                    low_rank = x_sorted @ grouped_a if a.ndim == 2 else run_grouped_mm(op, x_sorted, grouped_a, offsets)
                     return run_grouped_mm(op, low_rank, grouped_b, offsets)
 
         # Round each expert to whole tiles. At most E * (stride - 1)
@@ -201,9 +204,10 @@ class PerftEAdapter(nn.Module):
         positions = torch.arange(total_assignments, device=device) + padding.index_select(0, sorted_experts)
         packed = x_sorted.new_zeros((tiles * stride, self.hidden_size))
         packed.index_copy_(0, positions, x_sorted)
-        a = self.lora_a.to(x_sorted).index_select(0, experts)
+        a = self.lora_a.to(x_sorted)
         b = self.lora_b.to(x_sorted).index_select(0, experts)
-        low = torch.bmm(packed.view(tiles, stride, self.hidden_size), a.transpose(1, 2))
+        low = (F.linear(packed, a).view(tiles, stride, self.rank) if a.ndim == 2 else
+               torch.bmm(packed.view(tiles, stride, self.hidden_size), a.index_select(0, experts).transpose(1, 2)))
         projected = torch.bmm(low, b.transpose(1, 2))
         return projected.flatten(0, 1).index_select(0, positions)
 
@@ -241,7 +245,7 @@ class PerftEAdapter(nn.Module):
             loaded_alias, _ = _validate_alias_indices(
                 loaded_alias_raw,
                 num_logical=self.num_experts,
-                num_physical=int(self.lora_a.shape[0]),
+                num_physical=int(self.lora_b.shape[0]),
             )
             expected_alias = (
                 current_alias.detach().cpu().to(torch.int64)

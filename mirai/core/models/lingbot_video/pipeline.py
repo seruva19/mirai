@@ -4026,6 +4026,9 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         expert_tensor_lora_backend = str(
             getattr(adapter_config, "expert_tensor_lora_backend", "weight_space")
         ).strip().lower()
+        basis_mode = getattr(adapter_config, "moe_adapter_basis_mode", "per_expert")
+        if basis_mode == "shared_a":
+            expert_tensor_lora_backend = "activation"
         if expert_tensor_lora_backend not in {"weight_space", "activation"}:
             raise ValueError(
                 "adapter.expert_tensor_lora_backend must be 'weight_space' or "
@@ -4163,6 +4166,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         )
         expert_report = apply_lora_to_expert_tensors(
             self.transformer,
+            moe_adapter_basis_mode=basis_mode,
             target_preset=preset,
             target_specs=target_modules,
             expert_tensor_specs=expert_tensor_specs,

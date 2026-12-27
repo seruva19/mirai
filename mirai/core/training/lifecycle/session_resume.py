@@ -54,7 +54,24 @@ def apply_resume_checkpoint(
         trainer_state = payload.get("trainer_state", {})
         pipeline_state = trainer_state.get("pipeline", {}) if isinstance(trainer_state, dict) else {}
         validate_attention_step(pipeline_state, int(payload.get("global_step", 0)))
+    control = None
+    if getattr(config.training, "router_drift_control_weight", 0):
+        from mirai.core.moe.monitoring.drift import RouterDriftControl, load_router_drift_checkpoint_state
+
+        state = payload.get("router_drift_control")
+        if (not isinstance(state, dict) or "router_drift.schema_version" not in state
+                or any(not str(key).startswith("router_drift.reference.")
+                       for key in state if key != "router_drift.schema_version")):
+            raise ValueError("Missing or invalid router_drift_control checkpoint")
+        control = RouterDriftControl.from_config(config.training)
+        try:
+            load_router_drift_checkpoint_state(control, state)
+            control.step = int(payload.get("global_step", 0))
+        except (AttributeError, TypeError, RuntimeError, ValueError) as exc:
+            raise ValueError("Invalid router_drift_control checkpoint") from exc
     trainer.load_state_dict(payload.get("trainer_state", {}))
+    if control is not None:
+        trainer.router_drift_control = control
     optimizer_state = payload.get("optimizer_state", {})
     optimizer.load_state_dict(optimizer_state)
     scheduler_state = payload.get("scheduler_state")

@@ -78,7 +78,7 @@ class ExpertTensorLoRAExecutor:
         if not callable(grouped_mm):
             raise RuntimeError("Activation-space grouped expert LoRA is unavailable.")
         base = grouped_mm(tokens, original.transpose(-2, -1), offs=offsets)
-        projected = grouped_mm(tokens, a.transpose(-2, -1), offs=offsets)
+        projected = F.linear(tokens, a) if a.ndim == 2 else grouped_mm(tokens, a.transpose(-2, -1), offs=offsets)
         b_transposed = b.transpose(-2, -1)
         # torch._grouped_mm on SM90 requires the non-unit matrix strides to be
         # 16-byte aligned. For low LoRA ranks the transposed view carries
@@ -107,7 +107,7 @@ class ExpertTensorLoRAExecutor:
     ) -> torch.Tensor:
         index = int(expert_index)
         original, a, b, scale = self._parts(owner, key, tokens, index)
-        return self._linear(tokens, original, a[index], b[index], scale, route_gate)
+        return self._linear(tokens, original, a if a.ndim == 2 else a[index], b[index], scale, route_gate)
 
     @staticmethod
     def _linear(tokens, original, a, b, scale, route_gate):
@@ -150,12 +150,30 @@ class ExpertTensorLoRAExecutor:
                         zero = zero + factor.unsqueeze(0)[:0].sum().to(tokens)
             return tokens + zero
 
+        if all(getattr(self._chain(owner, key)[0], "shared_lora_a", False) for key in ("w1", "w3", "w2")):
+            from mirai.core.training.objectives.backward_compaction import compacted_linear
+
+            def project_shared(key, x):
+                chain = self._chain(owner, key)
+                a, b, scale = chain[0].activation_factors(x)
+                hidden = compacted_linear(x, a).split(sizes)
+                outputs = []
+                for i, piece in enumerate(x.split(sizes)):
+                    if piece.numel():
+                        delta = compacted_linear(hidden[i], b[i])
+                        if gate_splits[i] is not None:
+                            delta = delta * gate_splits[i].to(delta).unsqueeze(-1)
+                        outputs.append(F.linear(piece, chain.original[i].to(x)) + delta * scale)
+                return torch.cat(outputs)
+
+            return project_shared("w2", F.silu(project_shared("w1", tokens)) * project_shared("w3", tokens))
+
         # Unbind once so backward stacks factor gradients once per projection.
         parts = {}
         for key in ("w1", "w3", "w2"):
             chain = self._chain(owner, key)
             a, b, scale = chain[0].activation_factors(tokens)
-            parts[key] = (chain.original.unbind(), a.unbind(), b.unbind(), scale)
+            parts[key] = (chain.original.unbind(), (a,) * len(sizes) if a.ndim == 2 else a.unbind(), b.unbind(), scale)
 
         def project(key, x, index, gate):
             originals, a, b, scale = parts[key]

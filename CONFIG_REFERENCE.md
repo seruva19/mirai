@@ -4519,6 +4519,41 @@ Grad-breakdown log interval ([`gradients.py`](mirai/core/training/optim/gradient
 
 Activation checkpointing mode; `selective` caches expensive matrix/attention operators while recomputing elementwise work; TOML `true`/`false` coerce to `standard`/`off`.
 
+### `expert_major_grad_accum`
+
+- **Type:** bool
+- **Default:** `false`
+
+Group routed tokens across up to eight shape-compatible sequential microbatches. The staging limit is 512 MiB for input and prepared tensor buffers, excluding model workspace. Shape or source changes end a window. Requires sequential accumulation and `fp4_training_recipe="off"`. Execution-only on resume.
+
+### `router_drift_control_weight`
+
+- **Type:** float
+- **Default:** `0.0`
+
+Nonnegative logit MSE coefficient. Positive values require router training and enable routing entropy and effective rank every `log_grad_breakdown_every_n_steps` steps (every ten when unset or zero). Requires sequential accumulation.
+
+### `router_drift_control_ema_decay`
+
+- **Type:** float
+- **Default:** `0.0`
+
+Anchor decay in [0, 1). Zero freezes the first observation. Positive values update the detached anchor after each observation.
+
+### `training_stack_profile`
+
+- **Type:** str
+- **Default:** `"off"`
+
+Choose `off`, `exact_fast`, `balanced`, `max_throughput` or `auto`. Explicit fields override profile defaults. Exact enables fusion, route elision, null skipping and eligible accumulation. Balanced adds eligible shared factors, FP8 backward, drift control and delayed CPU updates. Max throughput also selects compatible SLA and NVFP4 backward. Resume checks the resolved mathematical fields.
+
+### `training_stack_profile_cache`
+
+- **Type:** str
+- **Default:** `""`
+
+The Pareto autotuner writes a JSON cache for `auto`. Use `python scripts/tools/autotune_training_stack.py --config PATH --device cpu --save-profile profile.json --json-out measurements.json`. The CPU traffic column measures staged payload bytes. CUDA measures explicit transfers and allocator peak memory on the synthetic workload. The tuner compares input gradients and adapter gradients in a common tied basis, then tries up to ten combinations of compatible individual improvements. Use `--grad-cos-min` to set the cosine floor. An absent default cache warns and selects exact_fast. Explicit missing or invalid files fail.
+
 ### `fused_dit_block`
 
 - **Type:** bool
@@ -5578,6 +5613,27 @@ Polynomial power ([`scheduler.py`](mirai/core/training/optim/scheduler.py)).
 
 Floor LR ratio ([`scheduler.py`](mirai/core/training/optim/scheduler.py)).
 
+### `zenflow_async_offload`
+
+- **Type:** bool
+- **Default:** `false`
+
+Enable gradient-priority AdamW with asynchronous cold updates. Incompatible with other asynchronous optimizers and in-backward updates. Strict on resume.
+
+### `zenflow_hot_expert_fraction`
+
+- **Type:** float
+- **Default:** `0.2`
+
+Fraction of expert groups updated synchronously in (0, 1].
+
+### `zenflow_cold_update_interval`
+
+- **Type:** int
+- **Default:** `2`
+
+Positive number of optimizer steps between cold AdamW updates. Pending gradients persist across checkpoints.
+
 ### `in_backward_expert_step`
 
 - **Type:** bool
@@ -6216,6 +6272,13 @@ selected_expert_ids = [0]
 ```
 
 Validate the native update and checkpoint contract with `python -m pytest mirai/core/training/optim/contracts/selected_expert_mixed_roles.py -q` and compare the same selected-expert plan and workload against `selected_expert_adamw` in a representative video-training run. CPU contracts do not establish GPU performance or convergence.
+
+### `moe_adapter_basis_mode`
+
+- **Type:** str
+- **Default:** `"per_expert"`
+
+Choose `per_expert` or `shared_a` for expert tensor LoRA. The latter shares one input projection across experts. Incompatible with selected-expert and paired optimization, LoftQ, PiSSA, EVA, GoRA, LoRA-GA, LoRA-FA and DoRA.
 
 ### `train_router`
 

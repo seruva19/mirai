@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import math
@@ -96,7 +97,13 @@ def run_pre_postprocessed_training_step(
 ) -> StepAdvanceResult:
     owner = getattr(session.optimizer, "_mirai_in_backward_experts", None)
     try:
-        return _run_pre_postprocessed_training_step(session, sampling_context=sampling_context)
+        scope = nullcontext()
+        if getattr(session.config.training, "expert_major_grad_accum", False) is True and session.grad_accum > 1:
+            from mirai.core.training.runtime.expert_major_accum import routed_buffer_limit
+
+            scope = routed_buffer_limit()
+        with scope:
+            return _run_pre_postprocessed_training_step(session, sampling_context=sampling_context)
     except BaseException as exc:
         if owner is not None:
             try:
@@ -117,6 +124,14 @@ def _run_pre_postprocessed_training_step(
     scheduler = session.scheduler
     run_state = session.run_state
     in_backward_experts = getattr(optimizer, "_mirai_in_backward_experts", None)
+
+    if getattr(getattr(config, "training", None), "router_drift_control_weight", 0):
+        from mirai.core.moe.monitoring.drift import RouterDriftControl
+
+        if getattr(trainer, "router_drift_control", None) is None:
+            trainer.router_drift_control = RouterDriftControl.from_config(config.training)
+        trainer.router_drift_control.step = int(run_state.global_step) + 1
+        trainer.router_drift_control.metrics = {}
 
     set_training_progress = getattr(trainer, "set_training_progress", None)
     if callable(set_training_progress):
@@ -492,7 +507,7 @@ def _run_pre_postprocessed_training_step(
         scheduler=scheduler,
         pipeline=trainer.pipeline,
         max_grad_norm=float(config.training.max_grad_norm),
-        optimizer_cpu_offload=bool(config.training.optimizer_cpu_offload),
+        optimizer_cpu_offload=bool(config.training.optimizer_cpu_offload and not config.optimizer.zenflow_async_offload),
         non_finite_gradients=bool(non_finite_gradients),
         non_finite_grad_policy=str(config.training.non_finite_grad_policy),
         consecutive_skipped_steps=int(run_state.consecutive_skipped_steps),
@@ -613,6 +628,18 @@ def _loss_spike_extra_state_hooks(session: Any) -> dict[str, Any]:
     hooks: dict[str, Any] = {}
     trainer = session.trainer
     pipeline = trainer.pipeline
+    control = getattr(trainer, "router_drift_control", None)
+    if control is not None and control.weight > 0:
+        def capture_drift():
+            return ({k: v.detach().clone() for k, v in control.anchors.items()},
+                    control.step, dict(control.metrics))
+
+        def restore_drift(state):
+            anchors, control.step, metrics = state
+            control.anchors = dict(anchors)
+            control.metrics = dict(metrics)
+
+        hooks["router_drift_control"] = (capture_drift, restore_drift)
     sampling_state = getattr(trainer, "_sampling_state_dict", None)
     load_sampling_state = getattr(trainer, "_load_sampling_state_dict", None)
     if callable(sampling_state) and callable(load_sampling_state):

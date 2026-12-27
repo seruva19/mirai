@@ -36,7 +36,7 @@ class Magi2ExpertLoRA(ActiveExpertLoRA):
         return 1 if self.shared_lora_a else num_experts
 
     def _projection_factors(self, row):
-        a = self.lora_a[0 if self.shared_lora_a else row]
+        a = self.lora_a if self.lora_a.ndim == 2 else self.lora_a[0 if self.shared_lora_a else row]
         b = self.lora_b[row]
         return (a, b) if self.update_enabled else (a.detach(), b.detach())
 
@@ -102,7 +102,8 @@ class Magi2ExpertLoRA(ActiveExpertLoRA):
         b = select(self.lora_b)
         if self.shared_lora_a:
             a = self.lora_a if self.update_enabled else self.lora_a.detach()
-            low = torch.nn.functional.linear(x.reshape(-1, x.shape[-1]), a[0].to(x)).view(count, -1, self.rank)
+            basis = a if a.ndim == 2 else a[0]
+            low = torch.nn.functional.linear(x.reshape(-1, x.shape[-1]), basis.to(x)).view(count, -1, self.rank)
         else:
             a = select(self.lora_a)
             low = torch.bmm(x.reshape(count, -1, x.shape[-1]), a.to(x).transpose(1, 2))

@@ -1940,10 +1940,15 @@
       "name": "config",
       "paths": [
         "mirai/config/",
-        "mirai/core/training/runtime/contract.py"
+        "mirai/core/training/runtime/contract.py",
+        "tests/test_training_stack_profile_autotune.py",
+        "tests/test_training_stack_hardening.py",
+        "scripts/tools/autotune_training_stack.py",
+        "mirai/core/training/runtime/stack_workload.py"
       ],
       "commands": [
-        "python -m pytest tests/test_config.py tests/test_config_reference_coverage.py tests/test_runtime_policy.py -q"
+        "python -m pytest tests/test_config.py tests/test_config_reference_coverage.py tests/test_runtime_policy.py -q",
+        "python -m pytest tests/test_training_stack_profile_autotune.py tests/test_training_stack_hardening.py -q"
       ],
       "invariants": [
         "unknown keys fail",
@@ -1969,7 +1974,8 @@
         "scripts/tools/router_health_report.py",
         "scripts/tools/router_quantization_agreement.py",
         "tests/test_resident_first_routing.py",
-        "tests/test_scatter_tile_skip_moe.py"
+        "tests/test_scatter_tile_skip_moe.py",
+        "tests/test_router_drift_control.py"
       ],
       "commands": [
         "python -m pytest tests/test_sparse_moe_contract.py tests/test_grouped_mm_chunking.py tests/test_routing_collapse_telemetry.py mirai/core/moe/contracts/training_losses.py mirai/core/moe/contracts/dynamic_topk.py mirai/core/moe/contracts/spatiotemporal_routing.py mirai/core/moe/contracts/runtime_controls.py mirai/core/moe/contracts/autotune_warmup.py mirai/core/moe/contracts/expert_transfer_profile.py mirai/core/moe/contracts/domain_routing_testbed.py mirai/core/moe/contracts/local_routing.py mirai/core/moe/contracts/lightweight_experts.py mirai/core/moe/contracts/adjugate_experts.py mirai/core/moe/contracts/decoupled_routing.py mirai/core/moe/contracts/chain_of_experts.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/moe/contracts/timestep_capacity.py mirai/core/moe/contracts/layer_router_policy.py mirai/core/moe/contracts/progressive_sparsification.py mirai/core/moe/contracts/balance_schedule.py mirai/core/moe/contracts/global_batch_balance.py mirai/core/moe/contracts/subset_routing.py mirai/core/moe/contracts/routing_health.py mirai/core/moe/contracts/parity.py -q",
@@ -1982,7 +1988,8 @@
         "python -m pytest tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_prepare_supports_provider_declared_two_projection_gelu_experts tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_provider_and_module_execution_specs_must_match tests/test_compressed_weights_quantization.py::CompressedWeightQuantizationTests::test_megablocks_linear_rematerializes_frozen_weight_in_backward -q",
         "python -m pytest tests/test_moe_canaries_and_ptq_audit.py -q",
         "python -m pytest tests/test_resident_first_routing.py -q",
-        "python -m pytest tests/test_scatter_tile_skip_moe.py -q"
+        "python -m pytest tests/test_scatter_tile_skip_moe.py -q",
+        "python -m pytest tests/test_router_drift_control.py -q"
       ],
       "invariants": [
         "routing is finite and deterministic under fixed seeds",
@@ -2184,11 +2191,13 @@
         "mirai/core/models/adapters/",
         "scripts/export_adapter.py",
         "scripts/tools/compress_adapter_para.py",
-        "scripts/tools/calibrate_pact_gptq.py"
+        "scripts/tools/calibrate_pact_gptq.py",
+        "tests/test_shared_basis_moe_adapter.py"
       ],
       "commands": [
         "python -m pytest mirai/core/models/adapters/contracts/allocation.py mirai/core/models/adapters/contracts/dropout.py mirai/core/models/adapters/contracts/expert_tensor.py mirai/core/models/adapters/contracts/gora.py mirai/core/models/adapters/contracts/para.py mirai/core/models/adapters/contracts/timestep.py mirai/core/models/adapters/contracts/interchange.py mirai/core/models/adapters/contracts/host.py mirai/core/models/adapters/contracts/pact_nvfp4.py mirai/core/models/adapters/contracts/pact_gptq_cli.py -q",
-        "python -m pytest mirai/core/models/adapters/contracts/vsqa_training.py -q"
+        "python -m pytest mirai/core/models/adapters/contracts/vsqa_training.py -q",
+        "python -m pytest tests/test_shared_basis_moe_adapter.py -q"
       ],
       "invariants": [
         "only adapter parameters train",
@@ -2239,10 +2248,12 @@
     {
       "name": "training_optim",
       "paths": [
-        "mirai/core/training/optim/"
+        "mirai/core/training/optim/",
+        "tests/test_zenflow_async_offload.py"
       ],
       "commands": [
-        "python -m pytest tests/test_adamw_8bit_sr.py tests/test_optimizer_contract.py tests/test_lora_muon_hybrid.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q"
+        "python -m pytest tests/test_adamw_8bit_sr.py tests/test_optimizer_contract.py tests/test_lora_muon_hybrid.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q",
+        "python -m pytest tests/test_zenflow_async_offload.py -q"
       ],
       "invariants": [
         "optional optimizer dependencies obey the configured fallback policy",
@@ -2295,7 +2306,8 @@
         "tests/test_maskdit_token_masking.py",
         "tests/test_stratified_adaptive_timestep_curriculum.py",
         "scripts/dump_offline_cache.py",
-        "scripts/dump_velocity_diff.py"
+        "scripts/dump_velocity_diff.py",
+        "tests/test_expert_major_grad_accum.py"
       ],
       "commands": [
         "python -m pytest tests/test_training_audit.py mirai/core/training/contracts/training_audit.py mirai/core/training/runtime/contracts/compilation.py -q",
@@ -2319,7 +2331,8 @@
         "python -m pytest tests/test_cache_registration_lineage.py -q",
         "python -m pytest tests/test_layerwise_microbatch_contract.py tests/test_scoped_weight_lease_contract.py tests/test_magi2_packed_reuse.py tests/test_tape_sac_moe_act_and_loss_spike.py -q",
         "python -m pytest tests/test_vidu_s3_qlora.py tests/test_vidu_s3_qlora_module.py tests/test_vidu_s3_w4a8_backward.py -q",
-        "python -m pytest tests/test_ladder_side_tuning.py tests/test_offline_teacher_cache.py tests/test_dpo_offline_objective.py tests/test_offline_distill_and_videorepa.py tests/test_velocity_diff_artifact.py tests/test_velocity_diff_consumer.py tests/test_offline_trainer.py tests/test_native_video_adaptation.py -q"
+        "python -m pytest tests/test_ladder_side_tuning.py tests/test_offline_teacher_cache.py tests/test_dpo_offline_objective.py tests/test_offline_distill_and_videorepa.py tests/test_velocity_diff_artifact.py tests/test_velocity_diff_consumer.py tests/test_offline_trainer.py tests/test_native_video_adaptation.py -q",
+        "python -m pytest tests/test_expert_major_grad_accum.py mirai/core/training/runtime/contracts/expert_major.py -q"
       ],
       "invariants": [
         "cache-to-train-to-resume completes",

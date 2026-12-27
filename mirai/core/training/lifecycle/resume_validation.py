@@ -93,6 +93,9 @@ _RESIDENCY_TRANSPORT_MEMORY_FIELDS: frozenset[str] = frozenset(
 
 _RESIDENCY_TRANSPORT_TRAINING_FIELDS: frozenset[str] = frozenset(
     {
+        "expert_major_grad_accum",
+        "training_stack_profile",
+        "training_stack_profile_cache",
         "fused_dit_block",
         "blocks_to_swap",
         "block_swap_mode",

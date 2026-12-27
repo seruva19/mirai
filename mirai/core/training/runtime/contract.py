@@ -108,6 +108,31 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         if not condition:
             errors.append(message)
 
+    if config.training.expert_major_grad_accum:
+        _check(str(config.training.fp4_training_recipe).strip().lower() == "off",
+               "expert_major_grad_accum requires fp4_training_recipe=off.")
+        _check(config.training.grad_accum_schedule != "layerwise",
+               "expert_major_grad_accum is incompatible with layerwise accumulation.")
+    if config.adapter.moe_adapter_basis_mode == "shared_a":
+        _check(config.adapter.type != "selected_expert" and not caps.paired_lora,
+               "shared_a is incompatible with selected_expert and paired LoRA optimizers.")
+        from mirai.config.schema import SHARED_A_INCOMPATIBLE_INITS
+
+        _check(str(config.adapter.lora_init).strip().lower() not in SHARED_A_INCOMPATIBLE_INITS,
+               f"shared_a is incompatible with lora_init={config.adapter.lora_init}.")
+        _check(not config.adapter.use_lora_fa and not config.adapter.use_dora,
+               "shared_a is incompatible with LoRA-FA and DoRA.")
+    if config.training.router_drift_control_weight:
+        _check(config.training.grad_accum_schedule == "sequential",
+               "router_drift_control_weight requires sequential accumulation.")
+        _check(config.adapter.train_router is True,
+               "router_drift_control_weight requires adapter.train_router=true.")
+    if config.optimizer.zenflow_async_offload:
+        _check(optimizer_type == "adamw" and not config.optimizer.stochastic_rounding,
+               f"zenflow requires standard AdamW, incompatible with {optimizer_type} or stochastic rounding.")
+        _check(not config.optimizer.in_backward_expert_step,
+               "zenflow is incompatible with in_backward_expert_step.")
+
     from mirai.core.models.attention_backends import VSQA_BACKENDS
 
     _check(str(config.model.attention_backend).strip().lower() not in VSQA_BACKENDS,

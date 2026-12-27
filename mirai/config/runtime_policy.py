@@ -202,6 +202,7 @@ def runtime_policy_summary(cfg: TrainingConfig) -> dict[str, Any]:
     return {
         "model_type": str(cfg.model.type).strip().lower(),
         "provider_module": str(getattr(cfg.model, "provider_module", "") or ""),
+        "training_stack_profile": cfg.training.training_stack_profile,
         "registered_provider": bool(provider is not None),
         "native_model": bool(provider is not None and provider.is_native_model()),
         "sparse_moe_model": bool(

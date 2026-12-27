@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from mirai.core.moe.adaptation.router_training import record_router_logits
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -936,6 +937,7 @@ class LingBotVideoRouter(nn.Module):
             -1, int(self.num_experts)
         ).detach()
         self.training_logits = logits if self.training else None
+        record_router_logits(logits)
         self.training_scores = self.last_scores if self.training else None
         if self.training and self._balance_gradient_ratio_capture:
             gradient_probabilities = getattr(
@@ -1237,6 +1239,7 @@ class LingBotVideoRouter(nn.Module):
             self.training_top_indices = top_indices
             self.training_unbiased_top_indices = top_indices
             self.training_logits = logits
+            record_router_logits(logits)
             self.training_scores = decision.logical_probabilities[
                 :, : self.num_experts
             ]
@@ -1434,6 +1437,7 @@ class LingBotVideoRouter(nn.Module):
             self.training_top_indices = top_indices
             self.training_unbiased_top_indices = unbiased_top_indices
             self.training_logits = logits
+            record_router_logits(logits)
             self.training_scores = scores
             self.training_gradient_probabilities = (
                 scores if self._balance_gradient_ratio_capture else None

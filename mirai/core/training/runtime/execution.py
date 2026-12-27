@@ -101,7 +101,21 @@ class StepStatisticsAccumulator:
             return value.detach().reshape(-1).clone()
         return torch.tensor(to_list(value), dtype=torch.float64)
 
-    def append(self, loss, result):
+    def append(self, loss, result, width=1, accumulation=1):
+        if width > 1:
+            times = self._vector(result.timesteps).reshape(width, -1)
+            weights = self._vector(result.loss_weights)
+            if weights.numel() == 1:
+                weights = weights.expand(width)
+            weights = weights.reshape(width, -1)
+            # Attribute the common auxiliary term evenly across the window.
+            samples = self._vector(result.weighted_loss).reshape(width, -1).mean(1)
+            deviations = samples - samples.mean()
+            raw = self._vector(result.loss_pre_accum) + deviations
+            scaled = loss.detach().reshape(1) / width + deviations / accumulation
+            for i in range(width):
+                self.rows.append((scaled[i:i + 1], raw[i:i + 1], times[i], weights[i]))
+            return
         self.rows.append((
             loss.detach().reshape(1).clone(), self._vector(result.loss_pre_accum),
             self._vector(result.timesteps), self._vector(result.loss_weights),
@@ -367,6 +381,10 @@ def accumulate_training_gradients(
             raise ValueError("gradient_cpu_offload_bitpack requires gradient_cpu_offload.")
         gradient_transfers = PendingGradientOffload(bitpack=gradient_cpu_offload_bitpack) if gradient_cpu_offload else None
         config_training = getattr(getattr(trainer, "config", None), "training", None)
+        control = (getattr(trainer, "router_drift_control", None)
+                   if getattr(config_training, "router_drift_control_weight", 0) else None)
+        # observe replaces detached anchors without mutating their storage.
+        previous_anchors = control.anchors.copy() if control is not None else None
         fp4_mode = str(getattr(config_training, "fp4_training_recipe", "off"))
         fp4_accumulators = None
         fp4_producer_targets = None
@@ -420,8 +438,13 @@ def accumulate_training_gradients(
         deferred = defer_step_events and not stateful
         eager = not deferred
         try:
-            for micro_batch_index in range(int(grad_accum)):
-                batch = build_batch(micro_batch_index)
+            if grad_accum > 1 and getattr(config_training, "expert_major_grad_accum", False):
+                from .expert_major_accum import WINDOW_LIMIT, training_windows
+
+                windows = training_windows(build_batch, grad_accum, min(grad_accum, WINDOW_LIMIT))
+            else:
+                windows = ((i, 1, build_batch(i)) for i in range(int(grad_accum)))
+            for micro_batch_index, width, batch in windows:
                 if fp4_accumulators is not None:
                     streams.microbatch = micro_batch_index
                 if hybrid_fp4:
@@ -443,7 +466,14 @@ def accumulate_training_gradients(
                     producer_registry = FP32GradientProducerRegistry(fp4_producer_targets)
                     producer_context = active_fp32_gradient_producer_registry(producer_registry)
                 with producer_context:
-                    loss_result = _compute_loss_result(trainer, batch)
+                    if control is None:
+                        loss_result = _compute_loss_result(trainer, batch)
+                    else:
+                        from mirai.core.moe.adaptation.router_training import add_drift_loss, collect_router_logits
+
+                        with collect_router_logits() as logits:
+                            loss_result = _compute_loss_result(trainer, batch)
+                        loss_result = add_drift_loss(loss_result, control, logits, grad_accum, width=width)
                 if compaction is not None and compaction.projections == previous_projections:
                     raise RuntimeError("lrmoe requires a supported routed expert projection")
                 touch_guard = enforce_expert_touch_guard(
@@ -451,7 +481,8 @@ def accumulate_training_gradients(
                     mode=expert_touch_guard_mode,
                     max_fraction=expert_touch_max_fraction,
                 )
-                loss = loss_result.loss
+                # The objective averages the joined batch and already divides by accumulation.
+                loss = loss_result.loss if width == 1 else loss_result.loss * width
                 if not torch.is_tensor(loss):
                     loss = torch.tensor(float(loss), dtype=torch.float32)
                 if eager or not loss.requires_grad:
@@ -461,6 +492,8 @@ def accumulate_training_gradients(
                         if callable(on_forward_completed) and not deferred:
                             on_forward_completed(raw)
                     if not math.isfinite(loss_value):
+                        if control is not None:
+                            control.anchors = previous_anchors
                         if deferred and statistics.rows:
                             statistics.finish(loss_result, touch_guard, callbacks)
                         return GradientAccumulationResult(
@@ -507,8 +540,10 @@ def accumulate_training_gradients(
                     gradient_transfers.finish()
                     gradient_offload_ops += offload_gradients_to_cpu(params, pending=gradient_transfers)
                 if callable(on_microstep_completed):
-                    on_microstep_completed(int(micro_batch_index))
-                statistics.append(loss, loss_result)
+                    for index in range(micro_batch_index, micro_batch_index + width):
+                        on_microstep_completed(index)
+                statistics.append(loss, loss_result, width, grad_accum)
+                del batch
                 if fp4_overflow:
                     break
         except BaseException as exc:
@@ -547,6 +582,8 @@ def accumulate_training_gradients(
                     accumulator.discard()
         if statistics.rows:
             last_metrics = statistics.finish(loss_result, touch_guard, callbacks if deferred else ())
+        if control is not None and last_metrics.get("non_finite_loss"):
+            control.anchors = previous_anchors
         return GradientAccumulationResult(
             last_metrics=last_metrics,
             gradient_offload_ops=int(gradient_offload_ops),

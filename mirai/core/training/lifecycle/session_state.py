@@ -141,6 +141,8 @@ def build_checkpoint_payload(
     runtime_overrides: Any | None = None,
     optimizer_result: Any | None = None,
 ) -> dict[str, object]:
+    if getattr(getattr(config, "optimizer", None), "zenflow_async_offload", False):
+        optimizer.flush()
     training_policies = getattr(trainer, "training_policies", None)
     policy_metadata = (
         training_policies.checkpoint_metadata()
@@ -188,6 +190,11 @@ def build_checkpoint_payload(
             "model_component_id": str(model_component_id),
         },
     }
+    control = getattr(trainer, "router_drift_control", None)
+    if control is not None and getattr(config.training, "router_drift_control_weight", 0):
+        from mirai.core.moe.monitoring.drift import router_drift_checkpoint_state
+
+        payload["router_drift_control"] = router_drift_checkpoint_state(control)
     if getattr(config.training, "fp4_training_recipe", "off") != "off":
         from mirai.core.training.objectives.fp4_training_recipe import RNG_VERSION
 
