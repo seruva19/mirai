@@ -178,6 +178,21 @@ def validate_microscaling_layout(
         raise ValueError("microscaling payload and block scales must use uint8 storage.")
 
 
+def _nvfp4_scale_errors(scales: "torch.Tensor", global_scale: "torch.Tensor") -> "torch.Tensor":
+    global_float = global_scale.float()
+    return torch.stack((
+        ((scales & 0x7F) == 0x7F).any(),
+        ~(torch.isfinite(global_float) & (global_float > 0.0)).all(),
+    ))
+
+
+def _check_nvfp4_scale_errors(invalid_local: bool, invalid_global: bool) -> None:
+    if invalid_local:
+        raise ValueError("NVFP4 block scales cannot contain E4M3 NaN codes.")
+    if invalid_global:
+        raise ValueError("NVFP4 global scales must be finite and positive.")
+
+
 def validate_microscaling_payload(
     packed: "torch.Tensor",
     scales: "torch.Tensor",
@@ -193,13 +208,7 @@ def validate_microscaling_payload(
         if not bool((global_scale.float() == 1.0).all().item()):
             raise ValueError("MXFP payloads require a canonical unit global scale.")
     else:
-        if bool(((scales & 0x7F) == 0x7F).any().item()):
-            raise ValueError("NVFP4 block scales cannot contain E4M3 NaN codes.")
-        global_float = global_scale.float()
-        if not bool(
-            (torch.isfinite(global_float) & (global_float > 0.0)).all().item()
-        ):
-            raise ValueError("NVFP4 global scales must be finite and positive.")
+        _check_nvfp4_scale_errors(*_nvfp4_scale_errors(scales, global_scale).cpu().tolist())
     if fmt == "mxfp8_e4m3" and bool(
         ((packed & 0x7F) == 0x7F).any().item()
     ):

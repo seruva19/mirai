@@ -3742,3 +3742,105 @@ def test_batch_copy_staging_plan(requested):
         assert store._host_staging_plan() == (128 << 20, 4)
         store._cuda_batch_copy = False
         assert store._host_staging_plan() == (96 << 20, 3)
+
+
+def test_staging_allocates_and_copies_in_requested_stream(monkeypatch):
+    from contextlib import contextmanager
+    from mirai.core.training.residency.tensor_residency import PinnedHostStagingPool
+
+    class Stream:
+        pass
+
+    stream = Stream()
+    active = []
+    calls = []
+
+    @contextmanager
+    def scope(value):
+        assert value is stream
+        active.append(value)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    empty = torch.empty
+    source = torch.arange(4, dtype=torch.uint8)
+    target = empty(4, dtype=torch.uint8)
+    with mock.patch.object(torch, "empty", side_effect=lambda n, **kw: empty(n, dtype=kw["dtype"])):
+        pool = PinnedHostStagingPool(1024, slots=2, batch_copy=False)
+    monkeypatch.setattr(torch.cuda, "Stream", Stream)
+    monkeypatch.setattr(torch.cuda, "stream", scope)
+    monkeypatch.setattr(torch.cuda, "Event", mock.Mock())
+    for module, name in ((torch, "empty"), (torch, "empty_like"), (torch.Tensor, "copy_")):
+        method = getattr(module, name)
+
+        def track(*args, original=method, **kwargs):
+            if threading.current_thread() is threading.main_thread():
+                calls.append(bool(active))
+            return original(*args, **kwargs)
+        monkeypatch.setattr(module, name, track)
+    try:
+        pool.copy_into([source], [target], stream=stream)
+        pool.copy_coalesced_into([source], target, [0], stream=stream)
+        pool.copy_to_device([source], device="cpu", stream=stream)
+        pool.copy_coalesced_to_device([source], device="cpu", stream=stream)
+        assert calls == [True] * 6
+        for other in (None, object()):
+            pool.copy_into([source], [target], stream=other)
+        assert torch.equal(source, target)
+    finally:
+        pool.close()
+
+
+def test_rolling_release_wakes_blocked_backlog():
+    from mirai.core.models.compressed_weights.packed.packed_stream_io import RollingIoUringMissRing
+
+    class Bridge:
+        def open_rolling(self, **kwargs):
+            return self
+
+        def submit_one(self, handle, **op):
+            self.op = op
+            return 1
+
+        def reap_cqes(self, handle, **kwargs):
+            return [(self.op["user_data"], 4)]
+
+    ring = RollingIoUringMissRing(bridge=Bridge(), slot_count=2, slot_bytes=4096)
+    tickets = []
+    try:
+        for _ in range(2):
+            tickets.append(ring.submit(fd=3, offset=0, read_bytes=4))
+            tickets[-1].wait(timeout=2)
+        waiting = threading.Event()
+        wait = ring._state_changed.wait
+        wakes = []
+
+        def observe(timeout):
+            assert 0 < timeout < 0.1
+            waiting.set()
+            wakes.append(wait(timeout))
+
+        ring._state_changed.wait = observe
+        tickets.append(ring.submit(fd=3, offset=0, read_bytes=4))
+        assert waiting.wait(2)
+        tickets[0].release()
+        tickets[-1].wait(timeout=2)
+        assert any(wakes)
+        waiting.clear()
+        blocked = ring.submit(fd=3, offset=0, read_bytes=4)
+        assert waiting.wait(2)
+        with pytest.raises(TimeoutError):
+            blocked.wait(timeout=0)
+        blocked.cancel()
+        assert blocked._wait_settled(timeout=2)
+        fence = threading.Event()
+        tickets[1].release(fence=SimpleNamespace(query=fence.is_set))
+        tickets.append(ring.submit(fd=3, offset=0, read_bytes=4))
+        fence.set()
+        tickets[-1].wait(timeout=2)
+    finally:
+        for ticket in tickets:
+            ticket.release()
+        ring.close()

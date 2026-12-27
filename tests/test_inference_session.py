@@ -1832,3 +1832,26 @@ def test_session_rejects_unsupported_ring_flags(tmp_path):
             setattr(session.cfg.memory, flag, False)
     finally:
         session.close()
+
+
+def test_native_session_rejects_standalone_options():
+    import pytest
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.inference.session import _validate_native_inference_policies
+
+    _validate_native_inference_policies(TrainingConfig().inference)
+    for name, value in {
+        "resident_first_enabled": True, "resident_first_max_dropped_mass": 0.1,
+        "resident_first_min_score_ratio": 0.1, "picard_k2_enabled": True,
+        "picard_k2_tol": 0.01, "picard_k2_max_iters": 4,
+        "multi_seed_layer_reuse": True, "hybrid_relay_enabled": True,
+        "hybrid_relay_sigma_switch": 0.3, "hybrid_relay_draft_provider": "draft",
+        "lookahead_residual_mlp": True, "lookahead_residual_max_active_ratio": 0.2,
+        "lookahead_residual_refresh_interval": 3,
+    }.items():
+        options = {name: value}
+        if name == "hybrid_relay_enabled":
+            options["hybrid_relay_draft_provider"] = "draft"
+        cfg = TrainingConfig.from_dict({"inference": options})
+        with pytest.raises(NotImplementedError, match=name):
+            _validate_native_inference_policies(cfg.inference)

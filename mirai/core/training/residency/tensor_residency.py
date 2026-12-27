@@ -185,6 +185,12 @@ class PinnedHostStagingPool:
 
     h2d_scope = staticmethod(nullcontext)
 
+    @staticmethod
+    def _stream_scope(stream):
+        if isinstance(torch.cuda.Stream, type) and isinstance(stream, torch.cuda.Stream):
+            return torch.cuda.stream(stream)
+        return nullcontext()
+
     def read_aligned_into(self, target, read, *, alignment: int, stream: Any) -> int:
         """Fill aligned pinned slots in place, fencing each slot before its next write."""
         capacity = min(
@@ -268,7 +274,7 @@ class PinnedHostStagingPool:
             return slots, self._worker.submit(stage, slots, wave)
 
         transfers = 0
-        with torch.cuda.stream(stream):
+        with self._stream_scope(stream):
             slots, pending = submit(self._next_slot)
             try:
                 while pending is not None:
@@ -467,7 +473,7 @@ class PinnedHostStagingPool:
                         current[2],
                         current[1],
                     )
-                with self.h2d_scope(stream):
+                with self._stream_scope(stream), self.h2d_scope(stream):
                     flat_target.narrow(0, chunk_start, chunk_len).copy_(
                         staged, non_blocking=True
                     )
@@ -502,7 +508,8 @@ class PinnedHostStagingPool:
             offsets.append(cursor)
             cursor += int(src.numel()) * int(src.element_size())
         total_bytes = _align_up(cursor)
-        flat_target = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        with self._stream_scope(stream):
+            flat_target = torch.empty(total_bytes, dtype=torch.uint8, device=device)
         self.copy_coalesced_into(
             sources, flat_target, offsets, stream=stream, total_bytes=total_bytes
         )
@@ -515,7 +522,8 @@ class PinnedHostStagingPool:
         return views, flat_target
 
     def copy_to_device(self, sources: list[Any], *, device: Any, stream: Any) -> list[Any]:
-        copies = [torch.empty_like(source, device=device) for source in sources]
+        with self._stream_scope(stream):
+            copies = [torch.empty_like(source, device=device) for source in sources]
         self.copy_into(sources, copies, stream=stream)
         return copies
 
@@ -551,7 +559,7 @@ class PinnedHostStagingPool:
                 current = next(iterator, None)
                 if current is not None:
                     pending = self._worker.submit(self._stage_chunk, self._next_slot, current[0])
-                with self.h2d_scope(stream):
+                with self._stream_scope(stream), self.h2d_scope(stream):
                     target.copy_(staged, non_blocking=True)
                 event = self._events[index]
                 if event is None:

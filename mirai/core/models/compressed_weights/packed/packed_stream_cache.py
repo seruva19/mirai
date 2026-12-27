@@ -602,7 +602,7 @@ class PackedStreamHostCache:
 
     @contextmanager
     def protect_active_fields(self, fields: Sequence[str]) -> Iterator[None]:
-        """Only speculative insertion respects this soft layer reservation."""
+        """Protect in-flight fields from LRU eviction and speculative displacement."""
         names = tuple(set(fields))
         with self._lock:
             self._active_fields.update(names)
@@ -923,6 +923,56 @@ class PackedStreamHostCache:
             self._entries[key] = entry
             self._compacted_bytes += entry[1]
 
+    def _lru_victims(
+        self, needed: int, *, speculative: bool, replacing: PackedStreamCacheKey | None = None
+    ) -> list[PackedStreamCacheKey] | None:
+        """Plan the full eviction before modifying shared storage or accounting."""
+        victims = []
+        selected = set()
+        if replacing is not None:
+            selected.add(replacing)
+        active = self._active_fields
+        blocked_slabs: dict[int, bool] = {}
+
+        def eligible(candidate):
+            if candidate in selected or candidate[1] in active:
+                return False
+            if active and self._slabs and (group := self._slabs.get(candidate)):
+                # Compacting a mixed slab would move its active survivors.
+                if id(group) not in blocked_slabs:
+                    blocked_slabs[id(group)] = any(row[1] in active for row in group)
+                return not blocked_slabs[id(group)]
+            return True
+
+        for skip_tail in (True, False):
+            if not skip_tail and (not self._tail_protected_keys or (speculative and active)):
+                break
+            protected = self._tail_protected_keys if skip_tail else ()
+            candidates = self._prefer_device_copies(self._entries, speculative=speculative) if skip_tail else self._entries
+            if self.victim_selector is not None:
+                while needed > 0:
+                    victim = self.victim_selector(
+                        filter(eligible, candidates), self._reserved_counts, protected
+                    )
+                    if victim is None:
+                        break
+                    victims.append(victim)
+                    selected.add(victim)
+                    needed -= self._entries[victim][1]
+                    candidates = self._prefer_device_copies(self._entries, speculative=speculative)
+            else:
+                for candidate in candidates:
+                    if not eligible(candidate) or self._reserved_counts.get(candidate) or candidate in protected:
+                        continue
+                    victims.append(candidate)
+                    selected.add(candidate)
+                    needed -= self._entries[candidate][1]
+                    if needed <= 0:
+                        break
+            if needed <= 0:
+                return victims
+        return None
+
     def _evict_for_run_locked(
         self, incoming_keys: Sequence[PackedStreamCacheKey], total: int, *, speculative: bool
     ) -> bool:
@@ -943,7 +993,6 @@ class PackedStreamHostCache:
         reserved = self._reserved_counts
         entries = self._entries
         active_fields = self._active_fields if speculative else None
-        tail_protected = self._tail_protected_keys
 
         if policy == "hot_scales" or is_schedule_opt:
             max_new_dist = max((self._next_use_distance(k) for k in incoming_keys), default=0.0) if is_schedule_opt else 0.0
@@ -953,7 +1002,7 @@ class PackedStreamHostCache:
                     if candidate in victim_set:
                         continue
                     if active_fields and candidate[1] in active_fields:
-                        return False
+                        continue
                     if reserved.get(candidate, 0) > 0:
                         continue
                     if is_schedule_opt and max_new_dist >= self._next_use_distance(candidate) < float("inf"):
@@ -966,33 +1015,8 @@ class PackedStreamHostCache:
             if freed < needed:
                 return False
         else:
-            def scan(candidates: Iterator[PackedStreamCacheKey], *, skip_tail: bool) -> bool:
-                nonlocal freed
-                it = iter(candidates)
-                for candidate in it:
-                    if candidate in victim_set:
-                        continue
-                    if active_fields and candidate[1] in active_fields:
-                        return False
-                    if reserved.get(candidate, 0) > 0:
-                        continue
-                    if skip_tail and candidate in tail_protected:
-                        continue
-                    victims.append(candidate)
-                    victim_set.add(candidate)
-                    freed += int(entries[candidate][1])
-                    if freed >= needed:
-                        return True
-                return True
-
-            ok = scan(self._prefer_device_copies(entries, speculative=speculative), skip_tail=True)
-            if not ok:
-                return False
-            if freed < needed and tail_protected and not (speculative and active_fields):
-                ok = scan(iter(entries), skip_tail=False)
-                if not ok:
-                    return False
-            if freed < needed:
+            victims = self._lru_victims(needed, speculative=speculative)
+            if victims is None:
                 if speculative and active_fields:
                     self._reservation_skips += 1
                 return False
@@ -1535,22 +1559,24 @@ class PackedStreamHostCache:
                 if admitted:
                     self._track_admission(key, speculative, nbytes)
                 return admitted
-            if speculative and self._active_fields and self._resident_bytes + nbytes > self._capacity_bytes:
-                # Stop at an active victim instead of scanning the whole layer on every offer.
-                needed = self._resident_bytes + nbytes - self._capacity_bytes
-                for candidate, (_, size) in self._entries.items():
-                    if candidate[1] in self._active_fields:
-                        break
-                    if self._reserved_counts.get(candidate) or candidate in self._tail_protected_keys:
-                        continue
-                    needed -= size
-                    if needed <= 0:
-                        break
-                if needed > 0:
+            previous = self._entries.get(key)
+            if previous is not None and (
+                key[1] in self._active_fields or (
+                    self._active_fields and self._slabs
+                    and any(row[1] in self._active_fields for row in self._slabs.get(key, ()))
+                )
+            ):
+                return False
+            planned = []
+            needed = self._resident_bytes + nbytes - self._capacity_bytes - (previous[1] if previous else 0)
+            if needed > 0 and not self._layer_slot_quotas:
+                planned = self._lru_victims(needed, speculative=speculative, replacing=key)
+                if planned is None:
                     self._reservation_skips += 1
                     return False
-            if self._slabs and key in self._entries and key in self._slabs:
-                self._compact_slabs((key,))
+            if self._slabs and (planned or key in self._slabs):
+                self._compact_slabs([*planned, key] if previous else planned)
+            planned_victims = iter(planned)
             previous = self._entries.pop(key, None)
             if previous is not None:
                 self._resident_bytes -= int(previous[1])
@@ -1639,32 +1665,8 @@ class PackedStreamHostCache:
                         and self._layer_occupancy.get(incoming_layer, 0) <= self._layer_slot_quotas[incoming_layer][0]
                     ):
                         incoming_credit_available = False
-                elif self.victim_selector is not None:
-                    victim = self.victim_selector(
-                        self._prefer_device_copies(self._entries, speculative=speculative),
-                        self._reserved_counts, self._tail_protected_keys,
-                    )
-                    if victim is None and self._tail_protected_keys:
-                        victim = self.victim_selector(self._entries, self._reserved_counts, ())
                 else:
-                    victim = next(
-                        (
-                            candidate
-                            for candidate in self._prefer_device_copies(self._entries, speculative=speculative)
-                            if self._reserved_counts.get(candidate, 0) == 0
-                            and candidate not in self._tail_protected_keys
-                        ),
-                        None,
-                    )
-                    if victim is None:
-                        victim = next(
-                            (
-                                candidate
-                                for candidate in self._entries
-                                if self._reserved_counts.get(candidate, 0) == 0
-                            ),
-                            None,
-                        )
+                    victim = next(planned_victims, None)
                 if victim is None:
                     for bkey, bentry in reversed(lru_evicted_backup):
                         self._entries[bkey] = bentry
@@ -1736,8 +1738,7 @@ class PackedStreamHostCache:
             with self._candidates(optimize, speculative=speculative) as candidates:
                 for victim in self._prefer_device_copies(candidates, speculative=speculative):
                     if speculative and victim[1] in self._active_fields:
-                        self._reservation_skips += 1
-                        return False
+                        continue
                     if victim == key or self._reserved_counts.get(victim):
                         continue
                     if optimize and new_distance >= self._next_use_distance(victim) < float("inf"):
@@ -2027,7 +2028,7 @@ class PackedStreamHostCache:
         for candidate in candidates:
             if self._reserved_counts.get(candidate, 0) > 0:
                 continue
-            if speculative and self._active_fields and candidate[1] in self._active_fields:
+            if (speculative or self._eviction_policy == "lru") and candidate[1] in self._active_fields:
                 continue
             lid = self._infer_layer_id(candidate)
             at_floor = False
@@ -2327,7 +2328,7 @@ class PackedStreamHostCache:
         for cand, entry in self._entries.items():
             if cand == key or self._reserved_counts.get(cand, 0) > 0:
                 continue
-            if speculative and self._active_fields and cand[1] in self._active_fields:
+            if (speculative or self._eviction_policy == "lru") and cand[1] in self._active_fields:
                 continue
             lid = self._infer_layer_id(cand)
             sizes_by_layer.setdefault(lid, []).append(int(entry[1]))

@@ -1069,3 +1069,78 @@ def test_perft_compact_probe(monkeypatch):
         assert probe.call_count == 2
     finally:
         perft_e._grouped_available.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_int8_row_scales_without_scalar_reads(monkeypatch, dtype):
+    from mirai.core.training.residency.activation_compression import (
+        _pack_int8_saved_rows, _unpack_int8_saved_rows,
+    )
+
+    x = torch.linspace(-1, 1, 64).reshape(4, 16).to(dtype)
+    x[1:, 0] = torch.tensor([float("nan"), float("inf"), -float("inf")], dtype=dtype)
+    scale = x[:1].float().abs().amax(dim=1, keepdim=True) / 127
+    codes = (x[:1].float() / scale).round().clamp(-127, 127).to(torch.int8)
+    with monkeypatch.context() as guard:
+        for method in ("item", "__bool__"):
+            guard.setattr(torch.Tensor, method, lambda self: pytest.fail("host scalar read"))
+        packed = _pack_int8_saved_rows(x)
+        result = _unpack_int8_saved_rows(packed)
+    assert torch.equal(packed.codes[:1], codes)
+    assert torch.equal(result[:1], (codes.float() * scale).to(dtype))
+    assert result[1:].isnan().all()
+
+
+def test_deferred_snapshot_distinct_storage_wrappers(monkeypatch):
+    from mirai.core.training.residency.activation_offload import SelectiveActivationOffload
+
+    owner = SelectiveActivationOffload(min_bytes=0, max_bytes=65536, pin_memory=False,
+                                       defer_layers=1, layer_count=3)
+    tensor = torch.arange(16., requires_grad=True) * 2
+    expected = tensor.detach().clone()
+    storage = torch.Tensor.untyped_storage
+    with owner.layer(0), monkeypatch.context() as guard:
+        guard.setattr(torch.Tensor, "untyped_storage", lambda t: SimpleNamespace(_cdata=storage(t)._cdata))
+        packed = owner._pack_layered(tensor)
+    assert not packed.storage.offload_started
+    tensor.zero_()
+    owner.complete_forward_layer(1)
+    assert packed.storage.offload_started
+    assert torch.equal(owner._unpack_layered(packed), expected)
+
+
+def test_deferred_snapshots_after_mutation(monkeypatch):
+    from mirai.core.training.residency.activation_offload import SelectiveActivationOffload
+
+    owner = SelectiveActivationOffload(min_bytes=0, max_bytes=65536, pin_memory=False,
+                                       defer_layers=1, layer_count=3)
+    x = torch.arange(16., requires_grad=True).reshape(4, 4) * 2
+    expected = x.detach().clone()
+    with owner.layer(0):
+        first = owner._pack_layered(x)
+        with monkeypatch.context() as guard:
+            guard.setattr(torch.Tensor, "clone", lambda self: pytest.fail("duplicate snapshot"))
+            second = owner._pack_layered(x.t())
+    x.add_(1)
+    owner.complete_forward_layer(1)
+    assert torch.equal(owner._unpack_layered(first), expected)
+    assert torch.equal(owner._unpack_layered(second), expected.t())
+
+
+def test_retirement_does_not_scan_other_activations():
+    from mirai.core.training.residency.activation_offload import SelectiveActivationOffload
+
+    class CountScans(dict):
+        scanned = 0
+
+        def items(self):
+            self.scanned += len(self)
+            return super().items()
+
+    owner = SelectiveActivationOffload(min_bytes=0, max_bytes=65536, pin_memory=False, defer_layers=1)
+    owner._shared_storages = CountScans()
+    handles = [owner._pack_layered(torch.ones(8, requires_grad=True) * i) for i in range(64)]
+    handles.clear()
+    assert owner._shared_storages.scanned == 0
+    assert not owner._shared_storages and not owner._pending_by_layer and not owner._storages_by_layer
+    assert owner.reserved_bytes == 0

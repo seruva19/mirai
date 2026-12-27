@@ -193,10 +193,6 @@ def _quantize_activation_tiles(
     return codes, scales
 
 
-class _ScaledAddmmUnsupported(RuntimeError):
-    pass
-
-
 def _blockwise_fp8_matmul_2d(
     x_2d: "torch.Tensor",
     codes: "torch.Tensor",
@@ -253,8 +249,8 @@ def _blockwise_fp8_matmul_2d(
                         )
                     ):
                         raise
-                    raise _ScaledAddmmUnsupported(str(exc)) from exc
-                continue
+                else:
+                    continue
             partial = torch._scaled_mm(
                 left, right, scale_a=unit_scale, scale_b=unit_scale,
                 out_dtype=torch.float32, use_fast_accum=False,
@@ -322,17 +318,10 @@ if torch is not None:
             ctx.input_dtype = inputs.dtype
             ctx.residual_dtype = residual.dtype
             ctx.dx_backend = dx_backend
-            try:
-                output = _blockwise_fp8_matmul_2d(
-                    inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta,
-                    native=True, residual=residual.reshape(-1, meta.shape[0]),
-                )
-            except _ScaledAddmmUnsupported:
-                # Some CUDA/library builds expose the symbol without this recipe.
-                output = _blockwise_fp8_matmul_2d(
-                    inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta, native=True,
-                )
-                return (output.reshape(*leading, meta.shape[0]) + residual.float()).to(dtype=inputs.dtype)
+            output = _blockwise_fp8_matmul_2d(
+                inputs.reshape(-1, inputs.shape[-1]), codes, scales, meta,
+                native=True, residual=residual.reshape(-1, meta.shape[0]),
+            )
             return output.reshape(*leading, meta.shape[0]).to(dtype=inputs.dtype)
 
         @staticmethod

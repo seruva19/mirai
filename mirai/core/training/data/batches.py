@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import random
 from typing import Any
@@ -62,16 +63,17 @@ def _collate_extra_tensors(records: list[Any]) -> dict[str, Any]:
     return result
 
 
+@lru_cache(maxsize=2)
 def _shuffled_epoch_indices(
     *,
     record_count: int,
     base_seed: int,
     epoch_index: int,
-) -> list[int]:
+) -> tuple[int, ...]:
     order = list(range(max(0, int(record_count))))
     rng = random.Random(int(base_seed) + (int(epoch_index) * 100_003))
     rng.shuffle(order)
-    return order
+    return tuple(order)
 
 
 def select_deterministic_batch_records(
@@ -87,7 +89,7 @@ def select_deterministic_batch_records(
     record_count = len(records)
     absolute_start = int(global_batch_index) * effective_batch_size
     chosen: list[Any] = []
-    epoch_orders: dict[int, list[int]] = {}
+    epoch_orders: dict[int, tuple[int, ...]] = {}
     first_epoch = int(absolute_start // record_count)
     for offset in range(effective_batch_size):
         absolute_position = absolute_start + offset

@@ -337,6 +337,7 @@ class RollingReadTicket:
                 settle_now = True
         if settle_now:
             self._settled.set()
+            self._ring._state_changed.set()
 
     def _claim_for_submit(self) -> bool:
         with self._lock:
@@ -496,6 +497,7 @@ class RollingIoUringMissRing:
         self._fixed_fds: dict[int, int] = {}
         self._fd_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._state_changed = threading.Event()
         self._close_lock = threading.Lock()
         self._closed = False
         self._teardown_complete = False
@@ -741,6 +743,7 @@ class RollingIoUringMissRing:
             if self._failed is not None:
                 raise RuntimeError("Rolling io_uring miss ring failed.") from self._failed
             self._pending.put(req)
+            self._state_changed.set()
         req.done.wait()
         if req.error is not None:
             raise req.error
@@ -804,6 +807,7 @@ class RollingIoUringMissRing:
             if self._failed is not None:
                 raise RuntimeError("Rolling io_uring miss ring failed.") from self._failed
             self._pending.put(ticket)
+            self._state_changed.set()
         return ticket
 
     def read_batch_rolling(
@@ -852,6 +856,7 @@ class RollingIoUringMissRing:
             if slot.generation != generation or not slot.leased:
                 return
             slot.leased = False
+            self._state_changed.set()
             if fence is None:
                 slot.release_fence = None
                 self._free_slots.append(slot_index)
@@ -912,7 +917,8 @@ class RollingIoUringMissRing:
                 self._fenced_slots.append((slot_index, fence))
             if time.monotonic() >= deadline:
                 return False
-            threading.Event().wait(0.002)
+            self._state_changed.wait(0.002)
+            self._state_changed.clear()
 
     def _next_generation(self) -> int:
         self._generation_counter = (self._generation_counter + 1) & _ROLLING_GEN_MASK
@@ -1043,6 +1049,7 @@ class RollingIoUringMissRing:
                 self._submitted_ops += 1
             slot.in_flight = False
             self._inflight_count = max(0, self._inflight_count - 1)
+            self._state_changed.set()
             ticket = slot.ticket
             slot.ticket = None
             expected = slot.expected_bytes
@@ -1125,6 +1132,7 @@ class RollingIoUringMissRing:
             elif hasattr(self._bridge, "enable_rings"):
                 self._bridge.enable_rings(self._handle)
             while True:
+                self._state_changed.clear()
                 self._poll_fenced_slots()
                 # Drain newly submitted work until a register_files barrier or shutdown sentinel.
                 # Unsubmitted cancelled tickets settle immediately in O(1) inside cancel(), so
@@ -1197,8 +1205,13 @@ class RollingIoUringMissRing:
                     self._drain_fenced_slots(timeout=4.0)
                     break
                 elif backlog:
-                    # Waiting on GPU consumer release fences for leased slots.
-                    threading.Event().wait(0.001)
+                    # A queued shutdown cannot pass a backlog blocked on leased slots.
+                    if self._closed:
+                        for ticket in backlog:
+                            ticket.cancel()
+                    else:
+                        # CUDA fences expose query() but no wake callback.
+                        self._state_changed.wait(0.005)
         except BaseException as exc:
             self._fail_all_work(exc, backlog, pending_reg)
             # Unregistration can block on DMA. Keep it inside the bounded worker join.
@@ -1293,6 +1306,7 @@ class RollingIoUringMissRing:
                 if not self._closed:
                     self._closed = True
                     self._pending.put(None)
+                    self._state_changed.set()
             if self._worker.is_alive():
                 self._worker.join(timeout=5.0)
             if self._worker.is_alive():

@@ -206,3 +206,97 @@ def test_wr04_adamw8bit_non_contiguous_and_mismatched_state_dict() -> None:
     opt3 = AdamW8BitSR([p3], named_params=[("w", p3)], lr=0.1, use_triton=False)
     with pytest.raises(ValueError, match="moment shapes do not match"):
         opt3.load_state_dict(sd2)
+
+
+def test_grouped_descriptor_boundaries_and_launch_count(monkeypatch):
+    import struct
+    from unittest.mock import MagicMock
+    from mirai.core.training.optim import adamw_8bit_sr as sr
+
+    params = [torch.nn.Parameter(torch.ones(n)) for n in [129, 1, 257, 128] * 65]
+    opt = AdamW8BitSR(params)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt._ensure_state(params[1])["step"] = 4
+    versions = [p._version for p in params]
+    kernel = MagicMock()
+    monkeypatch.setattr(sr, "triton", MagicMock())
+    monkeypatch.setattr(sr, "_adamw_8bit_sr_kernel", MagicMock(), raising=False)
+    monkeypatch.setattr(sr, "_grouped_adamw_8bit_sr_kernel", kernel, raising=False)
+    monkeypatch.setattr(torch.nn.Parameter, "is_cuda", property(lambda _: True))
+    opt.step()
+    launches = kernel.__getitem__.return_value.call_args_list
+    assert len(launches) == 2
+    for i, launch in enumerate(launches):
+        chunk = params[i * 256:(i + 1) * 256]
+        rows = launch.args[0].tolist()
+        start = 0
+        for row, p in zip(rows, chunk, strict=True):
+            state = opt.state[p]
+            assert row[:8] == [p.data_ptr(), p.grad.data_ptr(), state["m_codes"].data_ptr(),
+                               state["m_absmax"].data_ptr(), state["v_codes"].data_ptr(),
+                               state["v_absmax"].data_ptr(), p.numel(), start]
+            step = 5 if p is params[1] else 1
+            assert row[8] == step
+            assert tuple(row[9:11]) == sr._seed_name_key(opt.seed, opt._names[id(p)])
+            assert struct.pack("ii", *row[11:]) == struct.pack("ff", 1 - 0.9**step, 1 - 0.999**step)
+            start += (p.numel() + 127) // 128
+        assert kernel.__getitem__.call_args_list[i].args == ((start,),)
+    assert [p._version for p in params] == [v + 1 for v in versions]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("block", [64, 128])
+def test_tensor_local_quantization_and_resume(device, dtype, block, monkeypatch):
+    from mirai.core.training.optim import adamw_8bit_sr as sr
+
+    launches = []
+    if device == "cuda":
+        if not torch.cuda.is_available() or sr.triton is None:
+            pytest.skip("CUDA and Triton required")
+        kernel = sr._grouped_adamw_8bit_sr_kernel
+
+        class CountLaunches:
+            def __getitem__(self, grid):
+                launches.append(grid)
+                return kernel[grid]
+
+        monkeypatch.setattr(sr, "_grouped_adamw_8bit_sr_kernel", CountLaunches())
+
+    sizes = [block + 1, 3, 2 * block - 1]
+    params = [torch.nn.Parameter(torch.linspace(-1, 1, n, device=device, dtype=dtype))
+              for n in sizes]
+    copies = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    options = dict(seed=32, weight_decay=0.07, block_size=block, lr=0.003)
+    opt = AdamW8BitSR(params, **options)
+    singles = [AdamW8BitSR([p], named_params=[(f"param_{i}", p)], **options)
+               for i, p in enumerate(copies)]
+    for step in range(3):
+        if step == 2:
+            saved = opt.state_dict()
+            opt = AdamW8BitSR(params, block_size=block)
+            opt.load_state_dict(saved)
+            restored = opt.state_dict()
+            assert restored.keys() == saved.keys()
+            assert restored["mirai_adamw_8bit_sr"] == saved["mirai_adamw_8bit_sr"]
+            assert restored["param_groups"] == saved["param_groups"]
+            torch.testing.assert_close(restored["state"], saved["state"], rtol=0, atol=0)
+        versions = [p._version for p in params]
+        for i, (p, q) in enumerate(zip(params, copies, strict=True)):
+            grad = torch.linspace(-1, 1, p.numel(), device=device, dtype=dtype) * 2 ** (10 * i - 10)
+            p.grad = q.grad = None if step == 1 and i == 0 else grad
+        opt.step()
+        for i, (p, q, single) in enumerate(zip(params, copies, singles, strict=True)):
+            single.step()
+            assert p._version == versions[i] + int(p.grad is not None)
+            torch.testing.assert_close(p, q, rtol=0, atol=0)
+            torch.testing.assert_close(opt.state[p], single.state[q], rtol=0, atol=0)
+            if step == 0:
+                maxima = torch.stack([x.float().abs().max() for x in p.grad.split(block)])
+                torch.testing.assert_close(opt.state[p]["m_absmax"], maxima * 0.1)
+                # Triton subtracts the FP32 beta from one before multiplying.
+                scale = 1 - maxima.new_tensor(0.999) if device == "cuda" else 0.001
+                torch.testing.assert_close(opt.state[p]["v_absmax"], maxima.square() * scale)
+    if device == "cuda":
+        assert launches == [(5,), (3,), (5,)]

@@ -13,7 +13,6 @@ hidden_size = 32
 num_layers = 2
 attention_heads = 4
 latent_channels = 1
-expert_capacity_factor = 1.0
 moe_aux_loss_weight = 0.01
 
 [training]

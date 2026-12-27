@@ -108,6 +108,26 @@ def test_s3_fifo_promotion_does_not_burn_incoming_floor_credit() -> None:
     assert cache.get(k(0, 1)) is not None
 
 
+def test_quota_byte_eviction_compacts_shared_siblings() -> None:
+    import torch
+
+    cache = packed_stream_cache.PackedStreamHostCache(capacity_bytes=48, eviction_policy="lru", share_runs=True)
+    keys = tuple(packed_stream_cache.packed_stream_cache_key("blocks.0.w1", (i,)) for i in range(4))
+    rows = torch.arange(48, dtype=torch.uint8).reshape(3, 16)
+    cache.admit_run(keys[:3], rows, speculative=False, generation=cache.generation)
+    assert set(cache._slabs) == set(keys[:3])
+    # Dynamic quota admission skips sharing, so seed the slab before enabling quotas.
+    cache._layer_slot_quotas[0] = (1, 4)
+    for key in keys[:3]:
+        cache._inc_layer_occupancy(key)
+
+    assert cache.put(keys[3], (torch.zeros(16, dtype=torch.uint8),))
+    assert cache.get(keys[0]) is None
+    assert cache.put(keys[1], (torch.ones(16, dtype=torch.uint8),))
+    assert not cache._slabs
+    assert torch.equal(cache.get(keys[2])[0], rows[2])
+
+
 def test_admit_run_share_runs_respects_quotas_and_s3_fifo() -> None:
     import torch
 

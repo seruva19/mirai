@@ -71,7 +71,7 @@ sets (on top of the family defaults file):
 - `[model]`: type, path, dtype, attention_backend, hash_snapshot_contents
 - `[model.params]`: variant, flow_shift, vae_chunk_size, strict_native_assets,
   num_experts, experts_per_token, shared_experts, hidden_size, num_layers,
-  attention_heads, latent_channels, patch_size, expert_capacity_factor,
+  attention_heads, latent_channels, patch_size,
   moe_aux_loss_weight, moe_router_z_loss_weight
 - `[strategy]`: type
 - `[training]`: batch_size, gradient_accumulation, max_steps, objective,
@@ -850,14 +850,6 @@ VAE latent channels (models/*, [`preview.py`](mirai/core/training/preview/previe
 - **Allowed / range:** —
 
 Patchify size (models/*).
-
-### `expert_capacity_factor`
-
-- **Type:** float
-- **Default:** `1.0`
-- **Allowed / range:** —
-
-Token capacity per expert (active model provider).
 
 ### `moe_routing_mode`
 
@@ -2591,14 +2583,14 @@ Enables deterministic, inference-only substitution of evicted low-weight routed 
 - **Type:** float in `[0.0, 1.0]`
 - **Default:** `0.0`
 
-Per-token ceiling on routed probability mass that `ResidentFirstRouterPolicy` may redirect from evicted experts to resident candidates. A value of `0.0` leaves routes unchanged.
+Per-token ceiling on routed probability mass that `ResidentFirstRouterPolicy` may redirect from evicted experts to resident candidates. A value of `0.0` leaves routes unchanged. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `resident_first_min_score_ratio`
 
 - **Type:** float in `[0.0, 1.0]`
 - **Default:** `0.0`
 
-Minimum ratio of a resident candidate's router score to the evicted expert's score required before `ResidentFirstRouterPolicy` permits substitution.
+Minimum ratio of a resident candidate's router score to the evicted expert's score required before `ResidentFirstRouterPolicy` permits substitution. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `picard_k2_enabled`
 
@@ -2612,14 +2604,14 @@ Enables fixed-point K=2 Picard step-batching for compatible single-step ODE/flow
 - **Type:** positive float
 - **Default:** `0.001`
 
-Absolute `L_inf` convergence tolerance for K=2 Picard step-batching before falling back to sequential evaluation.
+Absolute `L_inf` convergence tolerance for K=2 Picard step-batching before falling back to sequential evaluation. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `picard_k2_max_iters`
 
 - **Type:** positive integer
 - **Default:** `8`
 
-Maximum Picard iterations per batched step pair before falling back to sequential evaluation.
+Maximum Picard iterations per batched step pair before falling back to sequential evaluation. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `multi_seed_layer_reuse`
 
@@ -2640,14 +2632,14 @@ Enables sigma-switched draft-to-target provider handoff with compatibility finge
 - **Type:** float strictly in `(0.0, 1.0)`
 - **Default:** `0.5`
 
-Noise-level threshold at which `HybridRelayPolicy` switches execution from the draft provider to the target provider.
+Noise-level threshold at which `HybridRelayPolicy` switches execution from the draft provider to the target provider. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `hybrid_relay_draft_provider`
 
 - **Type:** str
 - **Default:** `""`
 
-Draft provider identifier used when `hybrid_relay_enabled=true`. Must be non-empty when hybrid relay is enabled.
+Draft provider identifier used when `hybrid_relay_enabled=true`. Must be non-empty when hybrid relay is enabled. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `lookahead_residual_mlp`
 
@@ -2661,14 +2653,14 @@ Enables the opt-in residual MLP corrector for cross-layer expert lookahead ([`ex
 - **Type:** float in `(0.0, 1.0]`
 - **Default:** `0.35`
 
-Maximum fraction of active experts in a batch for which speculative residual lookahead is permitted. Dense batches exceeding this ratio skip lookahead to avoid amplifying storage traffic.
+Maximum fraction of active experts in a batch for which speculative residual lookahead is permitted. Dense batches exceeding this ratio skip lookahead to avoid amplifying storage traffic. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `lookahead_residual_refresh_interval`
 
 - **Type:** positive integer
 - **Default:** `8`
 
-Step interval between eviction-scoring refreshes for the residual lookahead corrector.
+Step interval between eviction-scoring refreshes for the residual lookahead corrector. This setting is for standalone use. `InferenceSession` rejects non-default values even when the policy is disabled.
 
 ### `diffusion_cache_max_reuse`
 

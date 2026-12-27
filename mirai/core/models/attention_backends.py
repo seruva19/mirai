@@ -618,7 +618,11 @@ def _validate_sage_inputs(
         raise ValueError("SageAttention requires compatible Q/K/V head, batch, and token dimensions.")
 
 
-def _sage_offsets(offsets: torch.Tensor, tensor: torch.Tensor, maximum: int) -> list[int]:
+def _sage_offsets(
+    offsets: torch.Tensor, tensor: torch.Tensor, maximum: int | None,
+    host_offsets: tuple[int, ...] | None = None,
+) -> tuple[int, ...]:
+    """Accept an explicitly validated host mirror. LSE attention allows empty documents."""
     if (
         offsets.ndim != 1
         or offsets.numel() < 2
@@ -626,10 +630,14 @@ def _sage_offsets(offsets: torch.Tensor, tensor: torch.Tensor, maximum: int) -> 
         or offsets.dtype not in {torch.int32, torch.int64}
     ):
         raise ValueError("SageAttention needs integer cumulative lengths on the Q/K/V device.")
-    values = offsets.tolist()
-    if values[0] != 0 or values[-1] != tensor.shape[0] or any(
-        not 0 < right - left <= maximum for left, right in zip(values, values[1:])
+    values = tuple(offsets.tolist()) if host_offsets is None else host_offsets
+    if (
+        len(values) != offsets.numel() or any(type(v) is not int for v in values)
+        or values[0] != 0 or values[-1] != tensor.shape[0]
+        or any(b < a if maximum is None else not 0 < b - a <= maximum for a, b in zip(values, values[1:]))
     ):
+        if maximum is None:
+            raise ValueError("SageAttention packed lengths must be nondecreasing and span the packed tensors.")
         raise ValueError("SageAttention packed lengths must describe nonempty sequences within max_seqlen.")
     return values
 
@@ -805,35 +813,17 @@ def sage2_varlen_with_lse(
     *,
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
+    host_offsets_q: tuple[int, ...] | None = None,
+    host_offsets_k: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed SageAttention-2 values and natural-log LSE in token-head order."""
     _require_backend("sage2", device=query.device, varlen=True)
     _validate_sage_inputs(query, key, value, ndim=3, allow_empty_tokens=True)
-    for offsets, tensor in ((cu_seqlens_q, query), (cu_seqlens_k, key)):
-        if (
-            offsets.ndim != 1
-            or offsets.numel() < 2
-            or offsets.device != tensor.device
-            or offsets.dtype not in {torch.int32, torch.int64}
-        ):
-            raise ValueError(
-                "SageAttention needs integer cumulative lengths on the Q/K/V device."
-            )
-    q_offsets = [int(value) for value in cu_seqlens_q.tolist()]
-    k_offsets = [int(value) for value in cu_seqlens_k.tolist()]
+    q_offsets = _sage_offsets(cu_seqlens_q, query, None, host_offsets_q)
+    k_offsets = _sage_offsets(cu_seqlens_k, key, None, host_offsets_k)
     if len(q_offsets) != len(k_offsets):
         raise ValueError("SageAttention packed query and key batches must have equal size.")
-    if (
-        q_offsets[0] != 0
-        or q_offsets[-1] != int(query.shape[0])
-        or k_offsets[0] != 0
-        or k_offsets[-1] != int(key.shape[0])
-        or any(right < left for left, right in zip(q_offsets, q_offsets[1:]))
-        or any(right < left for left, right in zip(k_offsets, k_offsets[1:]))
-    ):
-        raise ValueError(
-            "SageAttention packed lengths must be nondecreasing and span the packed tensors."
-        )
+    q_heads, k_heads, v_heads = (t.transpose(0, 1).contiguous() for t in (query, key, value))
     function = _load_external_function("sage2", varlen=False)
     heads_q = int(query.shape[1])
     head_dim = int(query.shape[2])
@@ -854,9 +844,9 @@ def sage2_varlen_with_lse(
                 query.new_full((q_len, heads_q), float("-inf"), dtype=torch.float32)
             )
             continue
-        q_doc = query[qs:qe].transpose(0, 1).unsqueeze(0).contiguous()
-        k_doc = key[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
-        v_doc = value[ks:ke].transpose(0, 1).unsqueeze(0).contiguous()
+        q_doc = q_heads[None, :, qs:qe]
+        k_doc = k_heads[None, :, ks:ke]
+        v_doc = v_heads[None, :, ks:ke]
         result = function(
             q_doc,
             k_doc,
@@ -901,6 +891,8 @@ def dispatch_varlen_attention(
     max_seqlen_k: int,
     backend: str,
     self_attention: bool = False,
+    host_offsets_q: tuple[int, ...] | None = None,
+    host_offsets_k: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Execute packed THD attention through the selected backend."""
     name = normalize_attention_backend(backend)
@@ -942,8 +934,8 @@ def dispatch_varlen_attention(
     if name in _SAGE_CAPABILITIES:
         _require_backend(name, device=query.device, varlen=True)
         _validate_sage_inputs(query, key, value, ndim=3)
-        q_offsets = _sage_offsets(cu_seqlens_q, query, max_seqlen_q)
-        k_offsets = _sage_offsets(cu_seqlens_k, key, max_seqlen_k)
+        q_offsets = _sage_offsets(cu_seqlens_q, query, max_seqlen_q, host_offsets_q)
+        k_offsets = _sage_offsets(cu_seqlens_k, key, max_seqlen_k, host_offsets_k)
         if len(q_offsets) != len(k_offsets):
             raise ValueError("SageAttention packed query and key batches must have equal size.")
         if name == "sage":
@@ -954,11 +946,12 @@ def dispatch_varlen_attention(
                 int(max_seqlen_q), int(max_seqlen_k), is_causal=False,
             )
         function = _load_external_function(name, varlen=False)
+        query, key, value = (t.contiguous() for t in (query, key, value))
         return torch.cat([
             function(
-                query[qs:qe].unsqueeze(0).contiguous(),
-                key[ks:ke].unsqueeze(0).contiguous(),
-                value[ks:ke].unsqueeze(0).contiguous(),
+                query[qs:qe].unsqueeze(0),
+                key[ks:ke].unsqueeze(0),
+                value[ks:ke].unsqueeze(0),
                 tensor_layout="NHD", is_causal=False,
             ).squeeze(0)
             for qs, qe, ks, ke in zip(q_offsets, q_offsets[1:], k_offsets, k_offsets[1:])

@@ -43,13 +43,27 @@ except ModuleNotFoundError:  # pragma: no cover
     nn = object  # type: ignore[assignment]
 
 
+def is_router_parameter_name(name: str) -> bool:
+    """Match sparse-MoE router parameters by module path segment.
+
+    Covers both a directly tuned router weight and adapter factors attached to
+    it (including MoE ``gate`` modules such as ``moe_mlp.gate``);
+    ``routed``/``routing`` and SwiGLU ``gate_proj`` siblings do not match.
+    """
+    key = name.lower()
+    if "router" in key:
+        return True
+    parts = key.split(".")
+    return "gate" in parts and any("moe" in part for part in parts)
+
+
 def is_router_parameter(name: str, param: Any) -> bool:
     """Router-parameter predicate: name marks it as router state and it trains."""
     if not bool(getattr(param, "requires_grad", False)):
         return False
     if torch is not None and not torch.is_floating_point(param):
         return False
-    return "router" in str(name).lower()
+    return is_router_parameter_name(str(name))
 
 
 class RouterFp32Master:

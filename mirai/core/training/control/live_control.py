@@ -39,6 +39,18 @@ LIVE_TRAINING_CONTROL_COMMANDS = (
 )
 
 
+def _control_db_signature(path: Path) -> tuple:
+    signature = []
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            stat = os.stat(f"{path}{suffix}")
+        except FileNotFoundError:
+            signature.append(None)
+        else:
+            signature.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    return tuple(signature)
+
+
 def _load_control_plane_state_row(
     *,
     db_path: str | Path,
@@ -51,6 +63,7 @@ def _load_control_plane_state_row(
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
         row = conn.execute(
             """
             SELECT payload_json
@@ -84,6 +97,8 @@ def _set_control_plane_state_row(
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS control_plane_state (
@@ -145,6 +160,10 @@ class LiveTrainingController:
             gradient_accumulation=int(gradient_accumulation),
             supported_commands=tuple(supported_commands),
         )
+        self._poll_signature: tuple | None = None
+        self._next_poll = 0.0
+        self._published_state: dict[str, Any] | None = None
+        self._next_heartbeat = 0.0
         self.highest_seen_seq = 0
         self.last_dispatched_seq = 0
         self.last_applied_seq = 0
@@ -257,6 +276,10 @@ class LiveTrainingController:
             active=bool(active),
             runtime_state=runtime_state,
         )
+        state = {k: v for k, v in payload.items() if k not in {"updated_at", "global_step"}}
+        now = time.monotonic()
+        if active and state == self._published_state and now < self._next_heartbeat:
+            return
         _set_control_plane_state_row(
             db_path=self.db_path,
             namespace=TRAINING_CONTROL_CAPABILITIES_NAMESPACE,
@@ -265,7 +288,16 @@ class LiveTrainingController:
             updated_at=float(payload.get("updated_at", time.time()) or time.time()),
         )
 
+        self._published_state = state
+        self._next_heartbeat = now + 1.0
+
     def poll_pending_request(self, *, global_step: int) -> dict[str, Any] | None:
+        # Sample before SELECT so a concurrent commit invalidates the next poll.
+        # WAL reuse and coarse timestamps can hide writes, so bound idle time.
+        signature = _control_db_signature(self.db_path)
+        now = time.monotonic()
+        if signature == self._poll_signature and now < self._next_poll:
+            return None
         payload = normalize_live_training_control_request_payload(
             _load_control_plane_state_row(
                 db_path=self.db_path,
@@ -275,6 +307,8 @@ class LiveTrainingController:
             default_job_id=self.job_id,
             default_run_id=self.run_id,
         )
+        self._poll_signature = signature
+        self._next_poll = now + 0.1
         if not payload:
             return None
         try:

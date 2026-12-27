@@ -22,6 +22,7 @@ Layout & numerical specification for ``dX [M, K] = dY [M, N] @ W [N, K]``:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from typing import TYPE_CHECKING
 
@@ -41,7 +42,11 @@ from .microscaling_quant import (
     MicroscalingMeta,
     _decode_e4m3,
     _encode_e4m3,
-    dequantize_microscaling,
+    _decode_e2m1,
+    _nvfp4_scale_errors,
+    _unpack_nibbles,
+    validate_microscaling_layout,
+    validate_microscaling_payload,
 )
 
 if TYPE_CHECKING:
@@ -97,8 +102,8 @@ def _quantize_dy_tile_e4m3(tile_fp32: "torch.Tensor") -> tuple["torch.Tensor", "
 
 def _quantize_weight_tile_n_e4m3(tile_fp32: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
     """Quantize a ``[128, K]`` FP32 weight tile along reduction axis N (128x1) to E4M3."""
-    scales = tile_fp32.abs().amax(dim=0).clamp(min=_SCALE_EPS) / _E4M3_MAX
-    codes = _encode_e4m3(tile_fp32 / scales.unsqueeze(0))
+    scales = tile_fp32.abs().amax(dim=-2).clamp(min=_SCALE_EPS) / _E4M3_MAX
+    codes = _encode_e4m3(tile_fp32 / scales.unsqueeze(-2))
     return codes, scales
 
 
@@ -303,10 +308,51 @@ def sm120_fp8_dx_nvfp4(
     _require_torch()
     if meta.format != "nvfp4" or len(meta.shape) != 2:
         raise ValueError("sm120_fp8_dx_nvfp4 requires a 2D NVFP4 weight matrix.")
-    weight_fp32 = dequantize_microscaling(
-        codes, scales, global_scale, meta, dtype=torch.float32, device=grad_output.device
+    validate_microscaling_payload(codes, scales, global_scale, meta)
+    n, k = meta.shape
+    if codes.ndim != 2 or grad_output.shape[-1] != n:
+        raise ValueError("Expected one NVFP4 matrix and matching grad_output width.")
+
+    def tile_provider(n_block, start, end, padded_k):
+        return _nvfp4_tile(codes, scales, global_scale, start, end, k, padded_k, grad_output.device)
+
+    result = _run_fp8_dx_tiled_2d(
+        grad_output.reshape(-1, n), n, k, tile_provider=tile_provider, native=native
     )
-    return sm120_fp8_dx_from_dense_weight(grad_output, weight_fp32, native=native)
+    return result.reshape(*grad_output.shape[:-1], k).to(grad_output.dtype)
+
+
+def _nvfp4_tile(codes, scales, global_scale, start, end, k, padded_k, device):
+    # Every 128-row tile begins at a block-16 boundary, even for odd K.
+    first, last = start * k // 16, (end * k + 15) // 16
+    packed = codes[..., first:last, :].to(device)
+    local = _decode_e4m3(scales[..., first:last].to(device))
+    factors = local * global_scale.to(device=device, dtype=torch.float32)[..., None]
+    values = _decode_e2m1(_unpack_nibbles(packed)) * factors[..., None]
+    rows = end - start
+    tile = values.flatten(-2)[..., :rows * k].unflatten(-1, (rows, k))
+    if rows < FP8_DX_BLOCK_SIZE or k < padded_k:
+        tile = F.pad(tile, (0, padded_k - k, 0, FP8_DX_BLOCK_SIZE - rows))
+    return _quantize_weight_tile_n_e4m3(tile)
+
+
+def _accumulate_groups(acc, left, right, a, b, unit, lengths: list[int], native: bool):
+    # The grouped PyTorch operator only returns BF16. Keep the ragged FP32
+    # GEMMs in a scripted loop to preserve each group's reduction order.
+    for i, length in enumerate(lengths):
+        if native:
+            partial = torch._scaled_mm(
+                left[i], right[i], scale_a=unit, scale_b=unit,
+                out_dtype=torch.float32, use_fast_accum=False,
+            )
+            acc[i].addcmul_(partial.mul_(a[i, :, None]), b[i, None, :])
+        else:
+            acc[i, :length].addmm_(left[i, :length], right[i])
+
+
+@lru_cache(maxsize=1)
+def _group_accumulator():
+    return torch.jit.script(_accumulate_groups)
 
 
 def sm120_grouped_fp8_dx_nvfp4(
@@ -316,29 +362,89 @@ def sm120_grouped_fp8_dx_nvfp4(
     *,
     native: bool = False,
 ) -> "torch.Tensor":
-    """Grouped FP8 dX for ragged multi-expert NVFP4 payloads (handles empty groups cleanly)."""
+    """Batch ragged experts and decode only one reduction tile per workspace chunk."""
     _require_torch()
+    from .sm120_grouped_fp4 import _ends
+
     if grad_output.ndim != 2:
         raise ValueError("Grouped FP8 dX requires a 2D grad_output tensor.")
     if payload.meta.format != "nvfp4":
         raise ValueError("sm120_grouped_fp8_dx_nvfp4 requires NVFP4 payloads.")
     if native:
         _ensure_native_sm120_fp8_dx(grad_output.device)
-    columns = int(payload.meta.shape[1])
-    out = grad_output.new_empty((grad_output.shape[0], columns))
-    ends = [int(v) for v in boundaries.detach().cpu().tolist()]
-    start = 0
-    for expert, stop in enumerate(ends):
-        if stop > start:
-            out[start:stop] = sm120_fp8_dx_nvfp4(
-                grad_output[start:stop],
-                payload.codes[expert],
-                payload.scales[expert],
-                payload.global_scales[expert],
-                payload.meta,
-                native=native,
+    codes, scales, globals_ = payload.codes, payload.scales, payload.global_scales
+    payload._validate_metadata()
+    validate_microscaling_layout(codes, scales, globals_, payload.meta)
+    n, k = payload.meta.shape
+    m, width = grad_output.shape
+    ends = _ends(
+        boundaries, rows=m, columns=k, fmt="nvfp4",
+        scale_errors=_nvfp4_scale_errors(scales, globals_).to(device=boundaries.device),
+    ).ends
+    if codes.ndim != 3 or len(ends) != len(codes) or width != n:
+        raise ValueError("Expected one NVFP4 matrix per group and matching grad_output width.")
+    device = grad_output.device
+    out = grad_output.new_empty((m, k))
+    if not m:
+        return out
+    block = FP8_DX_BLOCK_SIZE
+    padded_k = _pad_multiple(k, FP8_DX_MM_ALIGN) if native else k
+    fixed, row = _workspace_bytes(padded_k)
+    budget = MAX_FP8_DX_TILE_WORKSPACE_BYTES
+    align = FP8_DX_MM_ALIGN
+    # Prefer keeping each expert intact to avoid decoding its weights again.
+    longest = max(stop - start for start, stop in zip((0, *ends), ends))
+    per_group = fixed + _pad_multiple(longest, align) * row
+    batch = max(1, min(len(ends), budget // per_group))
+    max_rows = (budget // batch - fixed) // row // align * align
+    if max_rows < align:
+        raise ValueError(f"FP8 dX workspace budget ({budget} B) cannot hold an aligned group tile.")
+    jobs = [
+        (expert, pos, min(stop, pos + max_rows))
+        for expert, (start, stop) in enumerate(zip((0, *ends), ends))
+        for pos in range(start, stop, max_rows)
+    ]
+    unit = torch.ones(1, device=device, dtype=torch.float32)
+    accumulate = _group_accumulator()
+    for base in range(0, len(jobs), batch):
+        chunk = jobs[base:base + batch]
+        size = len(chunk)
+        lengths = [stop - start for _, start, stop in chunk]
+        height = max(lengths)
+        if native:
+            height = _pad_multiple(height, FP8_DX_MM_ALIGN)
+        experts = torch.tensor([e for e, _, _ in chunk], device="cpu").to(codes.device, non_blocking=True)
+        starts = torch.tensor([a for _, a, _ in chunk], device="cpu").to(device, non_blocking=True)
+        rows = (starts[:, None] + torch.arange(height, device=device)).clamp_max_(m - 1)
+        accumulator = grad_output.new_zeros((size, height, padded_k), dtype=torch.float32)
+        global_batch = globals_.index_select(0, experts)
+        for start in range(0, n, block):
+            end = min(start + block, n)
+            dy = grad_output[:, start:end].index_select(0, rows.flatten()).view(size, height, -1).float()
+            if end - start < block:
+                dy = F.pad(dy, (0, block - end + start))
+            left, a = _quantize_dy_tile_e4m3(dy)
+            first, last = start * k // 16, (end * k + 15) // 16
+            right, b = _nvfp4_tile(
+                codes[:, first:last].index_select(0, experts),
+                scales[:, first:last].index_select(0, experts),
+                global_batch, 0, end - start, k, padded_k, device,
             )
-        start = stop
+            if native:
+                left = left.contiguous().view(torch.float8_e4m3fn)
+                right = right.transpose(1, 2).contiguous().transpose(1, 2).view(torch.float8_e4m3fn)
+            else:
+                left = _decode_e4m3(left) * a[..., None]
+                right = _decode_e4m3(right) * b[:, None, :]
+            accumulate(accumulator, left, right, a, b, unit, lengths, native)
+            del dy, left, right, a, b
+        for index, (_, start, stop) in enumerate(chunk):
+            out[start:stop] = accumulator[index, :stop-start, :k]
+        del accumulator
+    if native:
+        from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+
+        record_dx_kernel_call("sm120_fp8_dx")
     return out
 
 

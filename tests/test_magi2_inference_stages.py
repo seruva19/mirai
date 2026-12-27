@@ -29,8 +29,11 @@ def test_staged_expert_runs(tmp_path, monkeypatch, count):
     allocate = Mock(side_effect=lambda size, *_: torch.empty(size, dtype=torch.uint8))
     monkeypatch.setattr(residency, "_write_combined_slot", allocate)
 
+    waves = []
+
     def batch(pairs, copy_stream):
         assert copy_stream is stream
+        waves.append(len(pairs))
         for host, dst in pairs:
             dst.copy_(host)
         return True
@@ -59,13 +62,13 @@ def test_staged_expert_runs(tmp_path, monkeypatch, count):
     stage = residency.PinnedHostStagingPool._stage_coalesced_chunk
 
     def observe(pool, index, sources, size):
-        segments.append(len(sources))
+        segments.append((index, len(sources)))
         return stage(pool, index, sources, size)
 
     monkeypatch.setattr(residency.PinnedHostStagingPool, "_stage_coalesced_chunk", observe)
 
     def run(shared, budget):
-        segments.clear()
+        allocate.reset_mock()
         with StreamingPackedTensorMapping(
             path, cache_capacity_bytes=values.nbytes * 2, cache_expert_slices=True, staging_capacity_bytes=budget,
             cache_eviction="static_pin" if shared else "s3_fifo", share_host_runs=shared,
@@ -75,23 +78,31 @@ def test_staged_expert_runs(tmp_path, monkeypatch, count):
             assert len({row.untyped_storage().data_ptr() for row in rows}) == (1 if shared else count)
             before = reader.snapshot()
             for _ in range(2):
+                source_counts.clear()
+                segments.clear()
+                waves.clear()
                 result = reader._get_slices_to_device_now("experts", indices, device="cuda")
                 assert torch.equal(result.tensor, values)
                 after = reader.snapshot()
                 delta = snapshot_delta(before, after)
-                if budget:
-                    assert source_counts.pop() == (1 if shared else count)
+                # Two disjoint slot pairs allow packing the next wave during H2D.
+                assert source_counts == ([1 if shared else count] if budget else [])
+                assert waves == ([2, 2] if budget else [])
+                assert allocate.call_count == (4 if budget else 0)
+                assert all(call.args[0] == budget // 4 for call in allocate.call_args_list)
+                per_slot = 1 if shared else count // 4
+                assert segments == ([(i, per_slot) for i in range(4)] if budget else [])
                 assert delta["h2d_write_combined"] is bool(budget)
-                assert delta["h2d_batch_submissions"] == int(bool(budget))
+                assert delta["h2d_batch_submissions"] == len(waves)
+                assert delta["h2d_batched_chunks"] == sum(waves)
+                assert delta["h2d_ops"] == (4 if budget else count)
                 before = after
             reader.reset_telemetry()
             assert reader.snapshot()["h2d_batch_submissions"] == reader.snapshot()["h2d_ops"] == 0
-            return delta["h2d_ops"], sum(segments) // 2
 
-    assert run(True, values.nbytes) == (2, 2)
-    assert allocate.call_count == 2
-    assert run(False, values.nbytes) == (2, count)
-    assert run(False, 0) == (count, 0)
+    run(True, values.nbytes)
+    run(False, values.nbytes)
+    run(False, 0)
 
 
 @pytest.mark.parametrize("streamed", [False, True])

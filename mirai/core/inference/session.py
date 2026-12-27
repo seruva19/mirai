@@ -32,6 +32,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Sequence
 
+from mirai.config.schema import InferenceConfig, STANDALONE_INFERENCE_POLICY_FIELDS
 from mirai.config.runtime_policy import (
     runtime_policy_summary,
     shared_inference_model_constructor,
@@ -73,6 +74,22 @@ try:
     import torch
 except ModuleNotFoundError as exc:  # pragma: no cover
     raise SystemExit(f"Torch is required: {exc}")
+
+
+def _validate_native_inference_policies(inference: InferenceConfig) -> None:
+    for toggle, (policy, children) in STANDALONE_INFERENCE_POLICY_FIELDS.items():
+        if getattr(inference, toggle, False):
+            raise NotImplementedError(
+                f"inference.{toggle} is not wired into the native session denoise loop; "
+                f"use {policy} explicitly or disable {toggle}."
+            )
+        for field in children:
+            default = getattr(InferenceConfig, field)
+            if getattr(inference, field, default) != default:
+                raise NotImplementedError(
+                    f"inference.{field} is only supported by standalone {policy}; "
+                    f"the native session requires the default {default!r}."
+                )
 
 
 def _sync_perf_counter() -> float:
@@ -1637,31 +1654,7 @@ class InferenceSession:
                 cecar_binding = (self.pipeline.cecar_execution(
                     device=self._compute_device, scope=cecar_scope, artifact_path=cecar_path
                 ) if cecar_path else nullcontext(None))
-                if getattr(self.cfg.inference, "picard_k2_enabled", False):
-                    raise NotImplementedError(
-                        "inference.picard_k2_enabled is not wired into the native session denoise loop; "
-                        "use PicardBatchPolicy explicitly or disable picard_k2_enabled."
-                    )
-                if getattr(self.cfg.inference, "hybrid_relay_enabled", False):
-                    raise NotImplementedError(
-                        "inference.hybrid_relay_enabled is not wired into the native session denoise loop; "
-                        "use HybridRelayPolicy explicitly with validated draft/corrector providers or disable hybrid_relay_enabled."
-                    )
-                if getattr(self.cfg.inference, "multi_seed_layer_reuse", False):
-                    raise NotImplementedError(
-                        "inference.multi_seed_layer_reuse is not wired into the native session denoise loop; "
-                        "use MultiSeedLayerReusePolicy explicitly or disable multi_seed_layer_reuse."
-                    )
-                if getattr(self.cfg.inference, "resident_first_enabled", False):
-                    raise NotImplementedError(
-                        "inference.resident_first_enabled is not wired into the native session denoise loop; "
-                        "use ResidentFirstRouterPolicy explicitly or disable resident_first_enabled."
-                    )
-                if getattr(self.cfg.inference, "lookahead_residual_mlp", False):
-                    raise NotImplementedError(
-                        "inference.lookahead_residual_mlp is not wired into the native session denoise loop; "
-                        "use ResidualLookaheadCorrector explicitly or disable lookahead_residual_mlp."
-                    )
+                _validate_native_inference_policies(self.cfg.inference)
                 if mem_cfg is not None:
                     _unwired_mem_flags = (
                         ("bitplane_routed_cuda", bool(getattr(mem_cfg, "bitplane_routed_cuda", False))),

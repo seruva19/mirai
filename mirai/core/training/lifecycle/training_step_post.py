@@ -215,7 +215,7 @@ def process_completed_training_step(
                 sample_name_override=str(control_result.preview_name),
                 prompt_override=str(control_result.preview_prompt),
             )
-            preview_generated = True
+            preview_generated = bool(preview_results)
         except Exception as exc:  # noqa: BLE001
             preview_results = []
             emit_event(

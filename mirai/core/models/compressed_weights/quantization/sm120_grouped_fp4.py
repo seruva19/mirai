@@ -26,6 +26,9 @@ from .microscaling_quant import (
     dequantize_microscaling,
     normalize_nvfp4_scale_rule,
     quantize_microscaling,
+    _check_nvfp4_scale_errors,
+    _nvfp4_scale_errors,
+    validate_microscaling_layout,
     validate_microscaling_payload,
 )
 
@@ -40,7 +43,7 @@ class GroupedFP4Payload:
     meta: MicroscalingMeta
     nvfp4_scale_rule: str = "standard"
 
-    def validate(self) -> None:
+    def _validate_metadata(self) -> None:
         if self.meta.format not in {"mxfp4", "nvfp4"} or len(self.meta.shape) != 2:
             raise ValueError("grouped FP4 requires MXFP4 or NVFP4 matrix metadata")
         if any(int(size) <= 0 for size in self.meta.shape):
@@ -56,6 +59,9 @@ class GroupedFP4Payload:
         rule = normalize_nvfp4_scale_rule(self.nvfp4_scale_rule)
         if self.meta.format != "nvfp4" and rule != "standard":
             raise ValueError("adaptive scale rules require NVFP4")
+
+    def validate(self) -> None:
+        self._validate_metadata()
         validate_microscaling_payload(self.codes, self.scales, self.global_scales, self.meta)
 
 
@@ -144,12 +150,80 @@ def _weight_scale_atoms(scales, rows, columns, groups):
     return atoms
 
 
-def _ends(boundaries: torch.Tensor, *, rows: int, columns: int, fmt: str) -> GroupedFP4Layout:
+def _ends(boundaries: torch.Tensor, *, rows: int, columns: int, fmt: str, scale_errors=None) -> GroupedFP4Layout:
     if boundaries.ndim != 1 or boundaries.dtype not in (torch.int32, torch.int64):
         raise ValueError("group boundaries must be an int32 or int64 vector")
-    layout = GroupedFP4Layout(tuple(int(v) for v in boundaries.detach().cpu().tolist()), rows, columns, fmt)
+    if scale_errors is not None:
+        # Validate payload values and read launch boundaries in one transfer.
+        packed = torch.cat((scale_errors.to(boundaries.dtype), boundaries)).cpu()
+        _check_nvfp4_scale_errors(*packed[:2].tolist())
+        boundaries = packed[2:]
+    layout = GroupedFP4Layout(tuple(boundaries.tolist()), rows, columns, fmt)
     layout.validate()
     return layout
+
+
+@lru_cache(maxsize=128)
+def _nvfp4_peak_limit(q16_count: int) -> float:
+    limit = torch.finfo(torch.bfloat16).max * 0.5 / (q16_count * 43008)
+    threshold = torch.tensor(limit, dtype=torch.float32, device="cpu")
+    if float(threshold) < limit:
+        threshold = torch.nextafter(threshold, torch.full_like(threshold, torch.inf))
+    return float(threshold)
+
+
+def _check_nvfp4_scales(x_codes, x_scales, weight_codes, local_scales, effective_scales, ends):
+    rows, q32_count = x_scales.shape
+    groups, n, q16_count = local_scales.shape
+    device = x_codes.device
+    x_abs = x_codes.reshape(rows, q32_count, 32) & 0x7F
+    minimum = x_abs.masked_fill(x_abs == 0, 0xFF).amin(dim=-1)
+    maximum = x_abs.amax(dim=-1)
+    activation_error = (
+        ~torch.isfinite(x_scales) | ~torch.isfinite(_decode_e4m3(maximum) * x_scales)
+        | ((minimum != 0xFF) & (_decode_e4m3(minimum) * x_scales == 0))
+    )
+
+    # Repeated endpoints denote empty groups, whose weights must not affect guards.
+    endpoints = torch.tensor(ends, device="cpu", dtype=torch.int64).to(device, non_blocking=True)
+    row_groups = torch.searchsorted(endpoints, torch.arange(rows, device=device), right=True)
+    index = row_groups[:, None].expand_as(x_scales)
+    low = x_scales.new_full((groups, q32_count), torch.inf)
+    high = x_scales.new_zeros((groups, q32_count))
+    low.scatter_reduce_(0, index, x_scales, "amin")
+    high.scatter_reduce_(0, index, x_scales, "amax")
+    active = (endpoints.diff(prepend=endpoints.new_zeros(1)) > 0)[:, None]
+    magnitude = effective_scales.abs()
+    nonzero = ((weight_codes.reshape(groups, n, q16_count, 8) & 0x77) != 0).any(dim=-1)
+    scale_error = ~torch.isfinite(magnitude) | ((local_scales != 0) & (magnitude == 0))
+    decode_error = ~torch.isfinite(magnitude * 6.0) | (nonzero & (magnitude != 0) & (magnitude * 0.5 == 0))
+    weight_max = magnitude.amax(dim=1)
+    weight_min = magnitude.masked_fill(~(magnitude > 0), torch.inf).amin(dim=1)
+    paired_max = high.repeat_interleave(2, dim=1) * weight_max
+    paired_min = low.repeat_interleave(2, dim=1) * weight_min
+    paired_error = ~torch.isfinite(paired_max) | (weight_min.isfinite() & (paired_min == 0))
+
+    # E8M0 scales are powers of two. Their product with an FP32 weight is
+    # exact near the bound. Round the comparison threshold upward to FP32.
+    threshold = _nvfp4_peak_limit(q16_count)
+    peak = high.amax(dim=1) * weight_max.amax(dim=1)
+    errors = torch.stack((
+        activation_error.any(),
+        (active & scale_error.any(dim=1)).any(),
+        (active & decode_error.any(dim=1)).any(),
+        (active & paired_error).any(),
+        (active[:, 0] & (~torch.isfinite(peak) | (peak >= threshold))).any(),
+    ))
+    messages = (
+        "native mixed Q16 FP8/NVFP4 activation scales cause nonfinite or underflowed values",
+        "native mixed Q16 FP8/NVFP4 local x global weight scales are nonfinite or underflowed",
+        "native mixed Q16 FP8/NVFP4 decoded weight values can overflow or underflow",
+        "native mixed Q16 FP8/NVFP4 activation x weight scales are nonfinite or underflowed",
+        "native mixed Q16 FP8/NVFP4 scale range exceeds the finite accumulator bound",
+    )
+    for failed, message in zip(errors.cpu().tolist(), messages, strict=True):
+        if failed:
+            raise RuntimeError(message)
 
 
 def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
@@ -175,6 +249,10 @@ def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
     except (ImportError, OSError) as exc:
         raise RuntimeError("native mixed Q16 FP8/NVFP4 requires Triton Gluon") from exc
 
+    return _run_nvfp4_mixed(inputs, codes, scales, global_scales, meta, ends, run_nvfp4_mixed_q16)
+
+
+def _run_nvfp4_mixed(inputs, codes, scales, global_scales, meta, ends, run_nvfp4_mixed_q16):
     rows, k = map(int, inputs.shape)
     groups, n = int(codes.shape[0]), int(meta.shape[0])
     q32_count, q16_count = k // 32, k // 16
@@ -186,88 +264,7 @@ def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
     local_scales = _decode_e4m3(scales.reshape(groups, n, q16_count))
     effective_scales = (local_scales * global_scales.reshape(groups, 1, 1)).contiguous()
 
-    active_groups = []
-    start = 0
-    for group, stop in enumerate(ends):
-        if stop > start:
-            active_groups.append((group, start, stop))
-        start = stop
-
-    guard_conditions: dict[str, list[torch.Tensor]] = {
-        "activation": [],
-        "weight_scale": [],
-        "weight_decode": [],
-        "paired_scale": [],
-        "accumulator": [],
-    }
-
-    def record_guard(category: str, condition: torch.Tensor) -> None:
-        guard_conditions[category].append(condition.any().reshape(()))
-
-    x_code_blocks = x_codes.reshape(rows, q32_count, 32)
-    x_abs_codes = x_code_blocks & 0x7F
-    x_has_nan = x_abs_codes == 0x7F
-    x_min_codes = torch.where(x_abs_codes != 0, x_abs_codes, torch.full_like(x_abs_codes, 0xFF)).amin(dim=-1)
-    x_has_nonzero = x_min_codes != 0xFF
-    x_min_codes = torch.where(x_has_nonzero, x_min_codes, torch.zeros_like(x_min_codes))
-    x_max_codes = x_abs_codes.amax(dim=-1)
-    x_min_values = _decode_e4m3(x_min_codes) * x_scales
-    x_max_values = _decode_e4m3(x_max_codes) * x_scales
-    record_guard("activation", ~torch.isfinite(x_scales))
-    record_guard("activation", x_has_nan)
-    record_guard("activation", ~torch.isfinite(x_max_values))
-    record_guard("activation", x_has_nonzero & (x_min_values == 0))
-
-    weight_blocks = weight_codes.reshape(groups, n, q16_count, 8)
-    nonzero_weight = ((weight_blocks & 0x77) != 0).any(dim=-1)
-    float32_limit = float(torch.finfo(torch.float32).max)
-    output_limit = min(float32_limit, float(torch.finfo(inputs.dtype).max)) * 0.5
-    for group, group_start, group_stop in active_groups:
-        local = local_scales[group]
-        effective = effective_scales[group]
-        record_guard("weight_scale", ~torch.isfinite(effective))
-        record_guard("weight_scale", (local != 0) & (effective == 0))
-
-        effective_abs = effective.abs()
-        record_guard("weight_decode", ~torch.isfinite(effective_abs * 6.0))
-        weight_underflow = nonzero_weight[group] & (effective != 0) & ((effective_abs * 0.5) == 0)
-        record_guard("weight_decode", weight_underflow)
-
-        activation_group_scales = x_scales[group_start:group_stop]
-        activation_min = activation_group_scales.amin(dim=0)
-        activation_max = activation_group_scales.amax(dim=0)
-        weight_max = effective_abs.amax(dim=0)
-        weight_min = torch.where(effective_abs > 0, effective_abs, torch.inf).amin(dim=0)
-        paired_max = activation_max.repeat_interleave(2) * weight_max
-        paired_min = activation_min.repeat_interleave(2) * weight_min
-        record_guard("paired_scale", ~torch.isfinite(paired_max))
-        record_guard("paired_scale", weight_min.isfinite() & (paired_min == 0))
-
-        # Bound every FP32 partial-sum prefix with headroom before the BF16 cast.
-        bound = (
-            activation_max.to(torch.float64).amax()
-            * effective_abs.to(torch.float64).amax()
-            * q16_count
-            * 43008.0
-        )
-        record_guard("accumulator", ~torch.isfinite(bound) | (bound >= output_limit))
-
-    guard_messages = (
-        "native mixed Q16 FP8/NVFP4 activation scales cause nonfinite or underflowed values",
-        "native mixed Q16 FP8/NVFP4 local x global weight scales are nonfinite or underflowed",
-        "native mixed Q16 FP8/NVFP4 decoded weight values can overflow or underflow",
-        "native mixed Q16 FP8/NVFP4 activation x weight scales are nonfinite or underflowed",
-        "native mixed Q16 FP8/NVFP4 scale range exceeds the finite accumulator bound",
-    )
-    guard_bits = [torch.stack(conditions).any() for conditions in guard_conditions.values() if conditions]
-    if guard_bits:
-        bit_weights = torch.ones((len(guard_bits),), dtype=torch.int64, device=inputs.device)
-        bit_weights = bit_weights << torch.arange(len(guard_bits), dtype=torch.int64, device=inputs.device)
-        failure_mask = int((torch.stack(guard_bits).to(torch.int64) * bit_weights).sum().item())
-        if failure_mask:
-            for bit, message in enumerate(guard_messages):
-                if failure_mask & (1 << bit):
-                    raise RuntimeError(message)
+    _check_nvfp4_scales(x_codes, x_scales, weight_codes, local_scales, effective_scales, ends)
 
     work_items = []
     start = 0
@@ -280,7 +277,7 @@ def _native_nvfp4_forward(inputs, codes, scales, global_scales, meta, ends):
     if len(work_items) > 2**31 - 1 or (n + 7) // 8 > 65535:
         raise RuntimeError("native mixed Q16 FP8/NVFP4 launch grid exceeds CUDA grid limits")
 
-    work = torch.tensor(work_items, dtype=torch.int64, device=inputs.device).contiguous()
+    work = torch.tensor(work_items, dtype=torch.int64, device="cpu").to(inputs.device, non_blocking=True)
     output = torch.empty((rows, n), dtype=torch.float32, device=inputs.device)
     run_nvfp4_mixed_q16(
         inputs,
@@ -698,7 +695,13 @@ def grouped_nvfp4_flashinfer_sm120(
 def _grouped_fp8_fp4(
     inputs, payload, boundaries, *, native: bool | Literal["flashinfer", "flashinfer_nvfp4", "nvfp4_reference"],
 ):
-    payload.validate()
+    if payload.meta.format == "nvfp4":
+        payload._validate_metadata()
+        validate_microscaling_layout(payload.codes, payload.scales, payload.global_scales, payload.meta)
+        scale_errors = _nvfp4_scale_errors(payload.scales, payload.global_scales)
+    else:
+        payload.validate()
+        scale_errors = None
     if native in ("flashinfer_nvfp4", "nvfp4_reference") and payload.meta.format != "nvfp4":
         raise ValueError("Grouped NVFP4 requires NVFP4 weights")
     if inputs.ndim != 2 or not inputs.is_floating_point():
@@ -709,7 +712,10 @@ def _grouped_fp8_fp4(
         raise ValueError("grouped input and weight K must agree")
     if payload.codes.device != inputs.device:
         raise ValueError("grouped FP4 weights and inputs must share a device")
-    layout = _ends(boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]), fmt=payload.meta.format)
+    layout = _ends(
+        boundaries, rows=int(inputs.shape[0]), columns=int(inputs.shape[1]),
+        fmt=payload.meta.format, scale_errors=scale_errors,
+    )
     if len(layout.ends) != int(payload.codes.shape[0]):
         raise ValueError("group count must match packed expert weights")
     if native == "flashinfer_nvfp4" and torch.is_inference_mode_enabled():

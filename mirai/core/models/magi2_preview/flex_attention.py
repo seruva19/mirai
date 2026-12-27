@@ -468,7 +468,9 @@ class Magi2Flash4AttentionBackend:
 class Magi2Sage2AttentionBackend:
     """Apply the MAGI-2 sink denominator to packed SageAttention-2 output."""
 
-    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink):
+    supports_host_offsets = True
+
+    def execute(self, q, k, v, *, cu_seqlens_q, cu_seqlens_k, softcap, sink, q_offsets=None, k_offsets=None):
         if torch.is_grad_enabled():
             raise Magi2FlexAttentionUnsupported("MAGI-2 SageAttention-2 is inference-only.")
         if float(softcap) > 0.0:
@@ -487,6 +489,7 @@ class Magi2Sage2AttentionBackend:
         output, lse = sage2_varlen_with_lse(
             q.to(v.dtype), k.to(v.dtype), v,
             cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            host_offsets_q=q_offsets, host_offsets_k=k_offsets,
         )
         if sink_logits is not None:
             output = output.float() * torch.sigmoid(lse.float() - sink_logits.view(1, -1)).unsqueeze(-1)

@@ -2385,3 +2385,38 @@ def test_prodigy_batched_statistics():
         group = opt.param_groups[0]
         assert (group["d_numerator"], group["d_denom"], group["d"]) == (numerator, denom, d)
         torch.testing.assert_close(params, ref, rtol=0, atol=0)
+
+
+def test_router_master_matches_optimizer_gate_names():
+    from mirai.core.training.optim.router_fp32_master import RouterFp32Master
+
+    names = ["blocks.0.moe_mlp.gate.weight", "mlp.gate_proj.weight", "mlp.gate.weight",
+             "blocks.0.moe.gate_proj.weight", "router.frozen"]
+    params = [(name, torch.nn.Parameter(torch.ones(2), requires_grad=i != 4))
+              for i, name in enumerate(names)]
+    assert RouterFp32Master(params).mastered_names == {names[0]}
+
+
+def test_normalized_optimizer_lookup():
+    from mirai.core.training.optim.optimizer import OptimizerRegistry
+
+    with patch.object(OptimizerRegistry, "get", wraps=OptimizerRegistry.get) as lookup:
+        result = build_optimizer(params=[torch.nn.Parameter(torch.ones(2))],
+                                 optimizer_type=" AdamW ", lr=0.01,
+                                 weight_decay=0.0, allow_fallback=False)
+        assert isinstance(result.optimizer, torch.optim.AdamW)
+        lookup.assert_called_once_with("adamw")
+
+
+def test_optimizer_capability_coverage():
+    from mirai.core.training.optim.optimizer import (
+        OPTIMIZER_CAPABILITIES, OptimizerRegistry, get_optimizer_capabilities,
+    )
+    from mirai.core.training.runtime.contract import ALLOWED_OPTIMIZERS
+
+    assert set(OPTIMIZER_CAPABILITIES) == set(OptimizerRegistry.names()) == ALLOWED_OPTIMIZERS
+    assert get_optimizer_capabilities(" AdamW ").supports_stochastic_rounding
+    assert not get_optimizer_capabilities("selected_expert_adamw").supports_cpu_offload
+    assert not get_optimizer_capabilities("lora_muon_hybrid").paired_lora
+    assert get_optimizer_capabilities("selected_expert_mesh").hidden_momentum
+    assert not get_optimizer_capabilities("selected_expert_mesh_full").hidden_momentum

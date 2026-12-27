@@ -157,9 +157,9 @@ def _pack_int8_saved_rows(tensor, *, offload=False, lz4=False, bitpack=False):
     if rows == 0 or width + 4 >= width * tensor.element_size():
         return tensor.detach()
     values = tensor.detach().float()
-    if not bool(torch.isfinite(values).all()):
-        return tensor.detach()
     scales = (values.abs().amax(dim=1, keepdim=True) / 127).clamp_min_(torch.finfo(torch.float32).tiny)
+    # The row maximum carries NaN/Inf through reduction, but int8 cannot.
+    scales = torch.where(torch.isfinite(scales), scales, float("nan"))
     codes = (values / scales).round_().clamp_(-127, 127).to(torch.int8)
     if offload and tensor.is_cuda:
         code_shape = None

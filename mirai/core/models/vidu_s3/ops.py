@@ -2422,38 +2422,32 @@ class GroupedNVFP4MLP(_FP32ScaleModule):
         flat = x.reshape(-1, x.shape[-1])
         if flat.shape[0] == 0 or topk_idx.numel() == 0:
             return x * 0 if (torch.is_grad_enabled() and x.requires_grad) else x.new_zeros(x.shape)
-        if adapter is None:
-            if not topk_idx.is_cuda:
-                flat_ids = topk_idx.reshape(-1)
-                if int(flat_ids.min()) < 0 or int(flat_ids.max()) >= self.num_experts:
-                    raise IndexError("Expert ID out of range")
-            elif not torch.cuda.is_current_stream_capturing():
-                flat_ids = topk_idx.reshape(-1).to(torch.int64)
-                torch._assert_async(
-                    (flat_ids >= 0).all() & (flat_ids < self.num_experts).all(),
-                    "Expert ID out of range",
-                )
-            rows, order, _counts, boundaries_i32 = _route_assignments_offsets(
+        flat_ids = topk_idx.reshape(-1).to(torch.int64)
+        if not topk_idx.is_cuda:
+            if int(flat_ids.min()) < 0 or int(flat_ids.max()) >= self.num_experts:
+                raise IndexError("Expert ID out of range")
+        elif adapter is not None or not torch.cuda.is_current_stream_capturing():
+            torch._assert_async(
+                (flat_ids >= 0).all() & (flat_ids < self.num_experts).all(),
+                "Expert ID out of range",
+            )
+        if adapter is not None and _triton_enabled(flat, None):
+            rows, order, schedule = _route_assignments_device(topk_idx, self.num_experts, x.device)
+            boundaries = schedule[1][1:].to(torch.int64)
+            adapter_args = {"device_schedule": schedule[:-1]}
+        else:
+            rows, order, counts, ends = _route_assignments_offsets(
                 topk_idx.to(device=x.device), self.num_experts
             )
-            boundaries = boundaries_i32.to(torch.int64)
-            routed = flat.index_select(0, rows)
-            host_ids = bounds = None
-        else:
-            rows, order, ids, offsets = _route_assignments(
-                topk_idx, num_experts=self.num_experts if not topk_idx.is_cuda else None
-            )
-            host_ids, bounds = ids.tolist(), offsets.tolist()
-            if host_ids and (host_ids[0] < 0 or host_ids[-1] >= self.num_experts):
-                raise IndexError("Expert ID out of range")
-            routed = flat.index_select(0, rows)
-            counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int32)
-            counts.index_add_(
-                0,
-                topk_idx.reshape(-1).to(device=x.device, dtype=torch.int64),
-                torch.ones(topk_idx.numel(), device=x.device, dtype=torch.int32),
-            )
-            boundaries = counts.cumsum(0, dtype=torch.int32).to(torch.int64)
+            boundaries = ends.to(torch.int64)
+            if adapter is not None:
+                host_counts = counts.tolist()
+                ids = [idx for idx, count in enumerate(host_counts) if count]
+                bounds = [0]
+                for idx in ids:
+                    bounds.append(bounds[-1] + host_counts[idx])
+                adapter_args = {"host_segments": (ids, bounds)}
+        routed = flat.index_select(0, rows)
         from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
 
         fc1_payload = GroupedFP4Payload(
@@ -2475,5 +2469,5 @@ class GroupedNVFP4MLP(_FP32ScaleModule):
         if adapter is None:
             result = fc2_fn(F.gelu(fc1_fn(routed)))
         else:
-            result = adapter(routed, ((fc1_fn, fc2_fn),), host_segments=(host_ids, bounds))
+            result = adapter(routed, ((fc1_fn, fc2_fn),), **adapter_args)
         return TP4EmulatedGroupedW4A8MLP._combine(x, flat, rows, order, result.float(), topk_weights)

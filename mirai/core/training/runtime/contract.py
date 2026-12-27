@@ -19,7 +19,8 @@ from mirai.core.moe.runtime.specs import CANONICAL_PACKED_EXPERT_MLP_SPEC
 from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 from mirai.core.training.optim.optimizer import (
     OptimizerRegistry,
-    SELECTED_EXPERT_OPTIMIZER_TYPES,
+    OPTIMIZER_CAPABILITIES,
+    get_optimizer_capabilities,
 )
 from mirai.core.training.preview.preview_solvers import PreviewSolverRegistry
 from mirai.core.training.optim.scheduler import SchedulerRegistry
@@ -33,12 +34,11 @@ from mirai.core.training.runtime.compilation import CompilationPolicy
 from mirai.core.training.training_policy import validate_training_policy_configs
 
 
-_PAIRED_LORA_OPTIMIZER_TYPES = frozenset({"lora_pro_adamw", "lora_muon"})
+_PAIRED_LORA_OPTIMIZER_TYPES = frozenset(
+    name for name, caps in OPTIMIZER_CAPABILITIES.items() if caps.paired_lora
+)
 _STOCHASTIC_ROUNDING_OPTIMIZER_TYPES = frozenset(
-    {"adamw", "adamw_8bit_sr", "lora_muon_hybrid"}
-).union(
-    _PAIRED_LORA_OPTIMIZER_TYPES,
-    SELECTED_EXPERT_OPTIMIZER_TYPES,
+    name for name, caps in OPTIMIZER_CAPABILITIES.items() if caps.supports_stochastic_rounding
 )
 
 
@@ -101,6 +101,8 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         )
     CompilationPolicy.from_training_config(config.training, config.memory)
     errors: list[str] = []
+    optimizer_type = str(config.optimizer.type).strip().lower()
+    caps = get_optimizer_capabilities(optimizer_type)
 
     def _check(condition: bool, message: str) -> None:
         if not condition:
@@ -204,7 +206,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
                        "router_temperature", "expert_dropout", "simbal"):
             _check(not bool(config.training.policy_options.get(policy, {}).get("enabled", False)),
                    f"Cache-aware training cannot compose with training policy '{policy}'.")
-        _check(str(config.optimizer.type).strip().lower() not in _PAIRED_LORA_OPTIMIZER_TYPES,
+        _check(not caps.paired_lora,
                "Cache-aware training requires an optimizer that updates its auxiliary parameters.")
         if cache_aware_mode in {"joint_aux", "joint_spatiotemporal"}:
             for policy in ("mixture_of_depths", "sharp_moe"):
@@ -463,10 +465,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "with training.loss_bucket_normalization.",
         )
         _check(
-            str(config.optimizer.type).strip().lower()
-            not in _PAIRED_LORA_OPTIMIZER_TYPES.union(
-                SELECTED_EXPERT_OPTIMIZER_TYPES
-            ),
+            not (caps.paired_lora or caps.selected_expert),
             "training.loss_weighting='adaptive_uncertainty' requires a "
             "general-purpose optimizer; paired-LoRA and selected-expert "
             "optimizers cannot update the objective-owned uncertainty head.",
@@ -966,23 +965,12 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "optimizer.loraplus_lr_ratio must be > 0.",
     )
     _check(
-        str(config.optimizer.type).strip().lower() in ALLOWED_OPTIMIZERS,
+        optimizer_type in ALLOWED_OPTIMIZERS,
         "optimizer.type must be one of: "
         + ", ".join(sorted(ALLOWED_OPTIMIZERS))
         + ".",
     )
-    optimizer_type = str(config.optimizer.type).strip().lower()
     stochastic_rounding = bool(config.optimizer.stochastic_rounding)
-    lora_pro = (
-        optimizer_type == "lora_pro_adamw"
-    )
-    lora_muon = optimizer_type == "lora_muon"
-    lora_muon_hybrid = optimizer_type == "lora_muon_hybrid"
-    selected_expert_muon = optimizer_type in {
-        "selected_expert_muon",
-        "selected_expert_adamuon",
-    }
-    paired_lora_optimizer = lora_pro or lora_muon
     _check(
         math.isfinite(float(config.optimizer.router_lr_scale))
         and float(config.optimizer.router_lr_scale) > 0.0,
@@ -998,7 +986,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     _check(
         not stochastic_rounding
-        or optimizer_type in _STOCHASTIC_ROUNDING_OPTIMIZER_TYPES,
+        or caps.supports_stochastic_rounding,
         "optimizer.stochastic_rounding=true requires optimizer.type to be one "
         "of: "
         + ", ".join(
@@ -1014,7 +1002,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.optimizer_cpu_offload=false; FP32 CPU shadow weights would "
         "bypass BF16 stochastic updates.",
     )
-    if optimizer_type in {"async_cpu_adamw", "async_cpu_flash_adamw"}:
+    if caps.async_cpu:
         _check(
             not (config.training.optimizer_cpu_offload or config.optimizer.in_backward_expert_step
                  or config.training.ema_enabled or config.training.posthoc_ema_enabled
@@ -1023,8 +1011,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "trainable router masters and EMA disabled.",
         )
     _check(
-        optimizer_type
-        not in {"adamw_bf16_sr", "adamw_8bit_sr", "flash_adamw", "flash_adamw_fused"}
+        not caps.requires_device_state
         or not bool(config.training.optimizer_cpu_offload),
         "BF16, 8-bit SR, and FlashAdamW optimizers require training.optimizer_cpu_offload=false.",
     )
@@ -1284,8 +1271,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         errors.append(str(exc))
     _check(
         not (
-            str(config.optimizer.type).strip().lower()
-            in {"adamw_8bit", "paged_adamw_8bit"}
+            caps.bitsandbytes
             and bool(config.training.optimizer_cpu_offload)
         ),
         "optimizer.type='adamw_8bit' requires training.optimizer_cpu_offload=false; "
@@ -1294,7 +1280,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     )
     _check(
         not bool(config.memory.trainable_parameter_offload)
-        or str(config.optimizer.type).strip().lower() == "paged_adamw_8bit"
+        or caps.paged
         or bool(config.training.optimizer_cpu_offload),
         "memory.trainable_parameter_offload requires "
         "optimizer.type='paged_adamw_8bit' or training.optimizer_cpu_offload=true.",
@@ -1354,10 +1340,8 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "2:4 expert execution requires adapter.target_preset='attn_only'.",
     )
     direct_expert = str(config.adapter.type).strip().lower() == "selected_expert"
-    selected_expert_optimizer = optimizer_type in SELECTED_EXPERT_OPTIMIZER_TYPES
-    skew_mesh_optimizer = optimizer_type in {
-        "selected_expert_skew_adam", "selected_expert_mesh_full", "selected_expert_mesh"
-    }
+    selected_expert_optimizer = caps.selected_expert
+    skew_mesh_optimizer = caps.skew_mesh
     mixed_roles = config.adapter.selected_expert_mixed_roles
     _check(isinstance(mixed_roles, bool),
            "adapter.selected_expert_mixed_roles must be a boolean.")
@@ -1391,7 +1375,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         not skew_mesh_optimizer or not bool(config.training.gradient_cpu_offload),
         "Selected-expert SkewAdam and MESH optimizers require gradient_cpu_offload=false.",
     )
-    if optimizer_type == "selected_expert_mesh":
+    if caps.hidden_momentum:
         _check(int(config.training.gradient_accumulation) == 1,
                "MESH hidden momentum requires training.gradient_accumulation=1.")
         _check(float(config.training.max_grad_norm) == math.inf,
@@ -1629,7 +1613,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         bool(str(config.adapter.lora_init).strip()),
         "adapter.lora_init must name a registered LoRA initializer.",
     )
-    if paired_lora_optimizer:
+    if caps.paired_lora:
         _check(
             str(config.adapter.type).strip().lower() == "lora",
             "Paired LoRA optimizers require adapter.type='lora'.",
@@ -1674,7 +1658,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             int(config.adapter.condenser_rank) == 0,
             "Paired LoRA optimizers require adapter.condenser_rank=0.",
         )
-    if lora_pro:
+    if caps.requires_zero_decay:
         _check(
             float(config.optimizer.weight_decay) == 0.0,
             "optimizer.type='lora_pro_adamw' requires optimizer.weight_decay=0; "
@@ -1685,7 +1669,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             and float(config.optimizer.lora_pro_damping) > 0.0,
             "optimizer.lora_pro_damping must be finite and > 0.",
         )
-    if lora_muon:
+    if caps.paired_lora and caps.muon:
         _check(
             math.isfinite(float(config.optimizer.muon_momentum))
             and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,
@@ -1712,7 +1696,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "optimizer.weight_decay_filter='none' so both factors receive the "
             "paper's split decay.",
         )
-    if lora_muon_hybrid:
+    if caps.hybrid_lora:
         _check(
             str(config.adapter.type).strip().lower() == "lora",
             "optimizer.type='lora_muon_hybrid' requires adapter.type='lora'.",
@@ -1762,7 +1746,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             <= 1.0,
             "optimizer.lora_muon_gauge_rebalance_alpha must be in (0, 1].",
         )
-    if selected_expert_muon:
+    if caps.selected_expert and caps.muon:
         _check(
             math.isfinite(float(config.optimizer.muon_momentum))
             and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,

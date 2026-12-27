@@ -818,3 +818,40 @@ def test_unprofiled_replica(tmp_path, marker, monkeypatch):
             with reader._select_shard_reader(primary.name, 8) as selected:
                 assert selected is sources[mirror if marker == 1 else primary]
                 assert selected.getvalue() == sources[primary].getvalue()
+
+
+@pytest.mark.parametrize("run,protect", [(True, True), (False, True), (False, False)])
+def test_lru_skips_active_rows_and_batches_slab_eviction(run, protect):
+    cache = PackedStreamHostCache(20 if protect else 16, share_runs=True)
+    active = ("s", "active", (0,))
+    keys = tuple(("s", "inactive", (n,)) for n in range(4))
+    incoming = tuple(("s", "new", (n,)) for n in range(3))
+    if protect:
+        assert cache.put(active, [torch.ones(1)])
+    cache.admit_run(keys, torch.ones(4, 1), speculative=False, generation=cache.generation)
+    cache._compact_slabs = Mock(wraps=cache._compact_slabs)
+    with cache.protect_active_fields(["active"] if protect else []):
+        if run:
+            assert cache.admit_run(incoming, torch.ones(3, 1), speculative=True,
+                                   generation=cache.generation, fallback=False) is not None
+        else:
+            assert cache.put(incoming[0], [torch.ones(3)], speculative=protect)
+        assert cache.contains(active) == protect and cache.contains(keys[-1])
+        cache._compact_slabs.assert_called_once()
+        assert tuple(cache._compact_slabs.call_args.args[0]) == keys[:3]
+        assert cache._compacted_bytes == 4
+
+
+def test_lru_preserves_mixed_slab_with_active_survivor():
+    cache = PackedStreamHostCache(12, share_runs=True)
+    slab = (("s", "cold", (0,)), ("s", "active", (0,)))
+    spare = ("s", "spare", (0,))
+    cache.admit_run(slab, torch.ones(2, 1), speculative=False, generation=cache.generation)
+    assert cache.put(spare, [torch.ones(1)])
+    with cache.protect_active_fields(["active"]):
+        assert not cache.put(("s", "too_big", (0,)), [torch.ones(2)], speculative=True)
+        assert cache.contains(spare)
+        assert cache.put(("s", "new", (0,)), [torch.ones(1)], speculative=True)
+        assert not cache.contains(spare)
+        assert all(cache._slabs[key] is slab for key in slab)
+        assert cache._compacted_bytes == 0

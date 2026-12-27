@@ -1307,3 +1307,58 @@ class SparseMoEContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_router_optional_stats_and_sorted_routes(monkeypatch):
+    x = torch.eye(4).unsqueeze(0)
+    common = dict(hidden_size=4, num_experts=4, layer_name="router")
+    token = TokenChoiceRouter(**common, experts_per_token=3)
+    expert = ExpertChoiceRouter(**common, capacity_factor=3)
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unexpected host read or dense one-hot encoding")
+
+    monkeypatch.setattr(torch.nn.functional, "one_hot", unexpected)
+    original = torch.Tensor.cpu
+    transfers = []
+
+    def cpu(t):
+        transfers.append(t.shape)
+        return original(t)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", cpu)
+    for router in (token, expert):
+        transfers.clear()
+        result = router(x)
+        assert len(transfers) <= 1
+        assert result.stats.selected_tokens == 12
+        assert result.stats.as_dict() == router(x, collect_stats=True).stats.as_dict()
+        assert result.stats.mean_router_probability == tuple(router.gate(x).softmax(-1).mean((0, 1)).tolist())
+        if router is expert:
+            idx = result.expert_token_indices
+            counts = torch.bincount(idx.flatten(), minlength=4)
+            covered = int((counts > 0).sum())
+            assert result.coverage.as_dict() == {
+                "capacity_per_expert": 3, "per_sample_capacity": [3],
+                "covered_tokens": covered, "uncovered_tokens": 4 - covered,
+                "coverage_fraction": covered / 4, "multiply_selected_tokens": int((counts > 1).sum()),
+                "max_experts_per_token": int(counts.max()), "mean_experts_per_token": 3.0,
+                "per_sample_covered_tokens": [covered],
+            }
+            assert result.stats.expert_fraction == (0.25,) * 4
+        else:
+            idx = result.topk_indices
+            assert result.stats.expert_fraction == tuple((torch.bincount(idx.flatten(), minlength=4) / 12).tolist())
+        scores = router.gate(x).softmax(-1)
+        expected = scores.transpose(1, 2) if router is expert else scores.reshape(-1, 4)
+        assert torch.equal(idx, expected.topk(3, sorted=True).indices)
+        with monkeypatch.context() as patch:
+            for attr in ("item", "tolist", "cpu", "__bool__"):
+                patch.setattr(torch.Tensor, attr, unexpected)
+            quiet = router(x, collect_stats=False)
+        assert quiet.stats is None
+        if router is expert:
+            assert quiet.coverage is None
+            assert torch.equal(quiet.expert_token_indices, idx)
+        else:
+            assert torch.equal(quiet.topk_indices, idx)
+        torch.testing.assert_close(quiet.load_balance_loss, result.load_balance_loss)

@@ -124,9 +124,6 @@ def build_preview_samples(
     sample_name_override: str = "",
     prompt_override: str = "",
 ) -> list[PreviewSampleResult]:
-    sample_every = int(config.logging.sample_every_n_steps)
-    if not bool(force) and (sample_every <= 0 or int(step) % sample_every != 0):
-        return []
     metrics_with_pause = dict(base_metrics)
     metrics_with_pause.update(
         _prepare_preview_pause(

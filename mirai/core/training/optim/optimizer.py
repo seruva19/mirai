@@ -7,7 +7,11 @@ import warnings
 from dataclasses import dataclass
 import importlib
 import math
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
+from mirai.core.training.optim.router_fp32_master import (
+    is_router_parameter_name as _is_router_parameter,
+)
 from mirai.core.registry import Registry
 from mirai.core.training.optim.prodigy import Prodigy
 
@@ -20,18 +24,36 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 _TORCH_ADAMW = torch.optim.AdamW
 
-SELECTED_EXPERT_OPTIMIZER_TYPES = frozenset(
-    {
-        "selected_expert_adamw",
-        "selected_expert_adamw_4_2bit",
-        "selected_expert_adam_mini",
-        "selected_expert_muon",
-        "selected_expert_adamuon",
-        "selected_expert_skew_adam",
-        "selected_expert_mesh_full",
-        "selected_expert_mesh",
-    }
-)
+
+@dataclass(frozen=True)
+class OptimizerCapabilities:
+    supports_stochastic_rounding: bool = False
+    async_cpu: bool = False
+    requires_device_state: bool = False
+    bitsandbytes: bool = False
+    paged: bool = False
+    paired_lora: bool = False
+    hybrid_lora: bool = False
+    requires_zero_decay: bool = False
+    muon: bool = False
+    selected_expert: bool = False
+    skew_mesh: bool = False
+    hidden_momentum: bool = False
+
+    @property
+    def supports_cpu_offload(self) -> bool:
+        return not (self.async_cpu or self.requires_device_state or self.bitsandbytes
+                    or self.paired_lora or self.hybrid_lora or self.selected_expert)
+
+
+_DEFAULT_CAPABILITIES = OptimizerCapabilities()
+_capabilities: dict[str, OptimizerCapabilities] = {}
+OPTIMIZER_CAPABILITIES: Mapping[str, OptimizerCapabilities] = MappingProxyType(_capabilities)
+
+
+def get_optimizer_capabilities(name: str) -> OptimizerCapabilities:
+    """Leave unknown names to the builder or aggregate runtime validation."""
+    return OPTIMIZER_CAPABILITIES.get(name.strip().lower(), _DEFAULT_CAPABILITIES)
 
 
 @dataclass
@@ -83,8 +105,15 @@ OptimizerBuilder = Callable[[_OptimizerBuildContext], OptimizerBuildResult]
 OptimizerRegistry: Registry[OptimizerBuilder] = Registry("optimizer")
 
 
-def register_optimizer(name: str) -> Callable[[OptimizerBuilder], OptimizerBuilder]:
-    return OptimizerRegistry.decorator(name)
+def register_optimizer(
+    name: str, capabilities: OptimizerCapabilities = _DEFAULT_CAPABILITIES,
+) -> Callable[[OptimizerBuilder], OptimizerBuilder]:
+    def register(builder: OptimizerBuilder) -> OptimizerBuilder:
+        OptimizerRegistry.register(name, builder)
+        _capabilities[name.strip().lower()] = capabilities
+        return builder
+
+    return register
 
 
 class CPUOffloadOptimizer(torch.optim.Optimizer):
@@ -266,20 +295,6 @@ def warmup_optimizer_warning(*, optimizer_type: str, warmup_steps: int) -> str |
     return None
 
 
-def _is_router_parameter(name: str) -> bool:
-    """Match sparse-MoE router parameters by module path segment.
-
-    Covers both a directly tuned router weight and adapter factors attached to
-    it (including MoE ``gate`` modules such as ``moe_mlp.gate``);
-    ``routed``/``routing`` and SwiGLU ``gate_proj`` siblings do not match.
-    """
-    key = name.lower()
-    if "router" in key:
-        return True
-    parts = key.split(".")
-    return "gate" in parts and any("moe" in part for part in parts)
-
-
 def _is_routed_expert_parameter(name: str) -> bool:
     """Match routed MoE expert weights/adapters while excluding routers and shared experts."""
     key = name.lower()
@@ -420,15 +435,15 @@ def build_optimizer(
         named_params = tuple(named_params)
     param_groups = None
     normalized_type = str(optimizer_type).strip().lower()
-    selected_expert_optimizer = normalized_type in SELECTED_EXPERT_OPTIMIZER_TYPES
+    capabilities = get_optimizer_capabilities(normalized_type)
     paired_param_ids: frozenset[int] | None = None
-    if normalized_type == "lora_muon_hybrid" and lora_pairs:
+    if capabilities.hybrid_lora and lora_pairs:
         paired_param_ids = frozenset(
             pid
             for pair in lora_pairs
             for pid in (id(pair.lora_a), id(pair.lora_b))
         )
-    if named_params is not None and not selected_expert_optimizer:
+    if named_params is not None and not capabilities.selected_expert:
         param_groups = build_param_groups(
             named_params=named_params,
             base_lr=lr,
@@ -481,11 +496,13 @@ def build_optimizer(
         router_lr_scale=float(router_lr_scale),
         moe_weight_decay=None if moe_weight_decay is None else float(moe_weight_decay),
     )
-    builder = OptimizerRegistry.get(optimizer_type)
+    builder = OptimizerRegistry.get(normalized_type)
     return builder(ctx)
 
 
-@register_optimizer("adamw")
+@register_optimizer("adamw", OptimizerCapabilities(
+    supports_stochastic_rounding=True,
+))
 def _build_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     if ctx.stochastic_rounding:
         from mirai.core.training.optim.stochastic_rounding import (
@@ -549,17 +566,23 @@ def _async_cpu_adamw(ctx, compressed):
     return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
 
 
-@register_optimizer("async_cpu_adamw")
+@register_optimizer("async_cpu_adamw", OptimizerCapabilities(
+    async_cpu=True,
+))
 def _build_async_cpu_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _async_cpu_adamw(ctx, False)
 
 
-@register_optimizer("async_cpu_flash_adamw")
+@register_optimizer("async_cpu_flash_adamw", OptimizerCapabilities(
+    async_cpu=True,
+))
 def _build_async_cpu_flash_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _async_cpu_adamw(ctx, True)
 
 
-@register_optimizer("adamw_bf16_sr")
+@register_optimizer("adamw_bf16_sr", OptimizerCapabilities(
+    requires_device_state=True,
+))
 def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.philox_adamw import PhiloxAdamW
 
@@ -572,7 +595,9 @@ def _build_adamw_bf16_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw_bf16_sr", used_fallback=False)
 
 
-@register_optimizer("adamw_8bit_sr")
+@register_optimizer("adamw_8bit_sr", OptimizerCapabilities(
+    supports_stochastic_rounding=True, requires_device_state=True,
+))
 def _build_adamw_8bit_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.adamw_8bit_sr import AdamW8BitSR
 
@@ -586,7 +611,9 @@ def _build_adamw_8bit_sr(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(optimizer=optimizer, resolved_type="adamw_8bit_sr", used_fallback=False)
 
 
-@register_optimizer("flash_adamw")
+@register_optimizer("flash_adamw", OptimizerCapabilities(
+    requires_device_state=True,
+))
 def _build_flash_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.flash_adamw import FlashAdamWReference
 
@@ -598,7 +625,9 @@ def _build_flash_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(optimizer=optimizer, resolved_type="flash_adamw", used_fallback=False)
 
 
-@register_optimizer("flash_adamw_fused")
+@register_optimizer("flash_adamw_fused", OptimizerCapabilities(
+    requires_device_state=True,
+))
 def _build_flash_adamw_fused(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.flash_adamw import build_fused_flash_adamw
 
@@ -610,7 +639,9 @@ def _build_flash_adamw_fused(ctx: _OptimizerBuildContext) -> OptimizerBuildResul
     return OptimizerBuildResult(optimizer=optimizer, resolved_type="flash_adamw_fused", used_fallback=False)
 
 
-@register_optimizer("lora_pro_adamw")
+@register_optimizer("lora_pro_adamw", OptimizerCapabilities(
+    supports_stochastic_rounding=True, paired_lora=True, requires_zero_decay=True,
+))
 def _build_lora_pro_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.lora_pro import LoRAProAdamW
 
@@ -629,7 +660,9 @@ def _build_lora_pro_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     )
 
 
-@register_optimizer("lora_muon")
+@register_optimizer("lora_muon", OptimizerCapabilities(
+    supports_stochastic_rounding=True, paired_lora=True, muon=True,
+))
 def _build_lora_muon(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.lora_muon import LoRAMuon
 
@@ -650,7 +683,9 @@ def _build_lora_muon(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     )
 
 
-@register_optimizer("lora_muon_hybrid")
+@register_optimizer("lora_muon_hybrid", OptimizerCapabilities(
+    supports_stochastic_rounding=True, hybrid_lora=True, muon=True,
+))
 def _build_lora_muon_hybrid(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     from mirai.core.training.optim.lora_muon import LoRAMuonHybrid
 
@@ -678,7 +713,9 @@ def _build_lora_muon_hybrid(ctx: _OptimizerBuildContext) -> OptimizerBuildResult
     )
 
 
-@register_optimizer("selected_expert_adamw")
+@register_optimizer("selected_expert_adamw", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True,
+))
 def _build_selected_expert_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _build_selected_expert_adamw_family(ctx, low_bit=False)
 
@@ -721,14 +758,18 @@ def _build_selected_expert_adamw_family(
     )
 
 
-@register_optimizer("selected_expert_adamw_4_2bit")
+@register_optimizer("selected_expert_adamw_4_2bit", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True,
+))
 def _build_selected_expert_adamw_4_2bit(
     ctx: _OptimizerBuildContext,
 ) -> OptimizerBuildResult:
     return _build_selected_expert_adamw_family(ctx, low_bit=True)
 
 
-@register_optimizer("selected_expert_adam_mini")
+@register_optimizer("selected_expert_adam_mini", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True,
+))
 def _build_selected_expert_adam_mini(
     ctx: _OptimizerBuildContext,
 ) -> OptimizerBuildResult:
@@ -783,17 +824,23 @@ def _build_selected_expert_skew_mesh(ctx: _OptimizerBuildContext, *, mesh_full: 
     return OptimizerBuildResult(optimizer=optimizer, resolved_type=name, used_fallback=False)
 
 
-@register_optimizer("selected_expert_skew_adam")
+@register_optimizer("selected_expert_skew_adam", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True, skew_mesh=True,
+))
 def _build_selected_expert_skew_adam(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _build_selected_expert_skew_mesh(ctx, mesh_full=False)
 
 
-@register_optimizer("selected_expert_mesh_full")
+@register_optimizer("selected_expert_mesh_full", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True, skew_mesh=True,
+))
 def _build_selected_expert_mesh_full(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _build_selected_expert_skew_mesh(ctx, mesh_full=True)
 
 
-@register_optimizer("selected_expert_mesh")
+@register_optimizer("selected_expert_mesh", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True, skew_mesh=True, hidden_momentum=True,
+))
 def _build_selected_expert_mesh(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return _build_selected_expert_skew_mesh(ctx, mesh_full=False, hidden=True)
 
@@ -839,14 +886,18 @@ def _build_selected_expert_muon_family(
     )
 
 
-@register_optimizer("selected_expert_muon")
+@register_optimizer("selected_expert_muon", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True, muon=True,
+))
 def _build_selected_expert_muon(
     ctx: _OptimizerBuildContext,
 ) -> OptimizerBuildResult:
     return _build_selected_expert_muon_family(ctx, adaptive=False)
 
 
-@register_optimizer("selected_expert_adamuon")
+@register_optimizer("selected_expert_adamuon", OptimizerCapabilities(
+    supports_stochastic_rounding=True, selected_expert=True, muon=True,
+))
 def _build_selected_expert_adamuon(
     ctx: _OptimizerBuildContext,
 ) -> OptimizerBuildResult:
@@ -871,7 +922,9 @@ def _build_prodigy(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     return OptimizerBuildResult(optimizer=opt, resolved_type="prodigy", used_fallback=False)
 
 
-@register_optimizer("adamw_8bit")
+@register_optimizer("adamw_8bit", OptimizerCapabilities(
+    bitsandbytes=True,
+))
 def _build_adamw_8bit(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     try:
         if not torch.cuda.is_available():
@@ -1026,7 +1079,9 @@ def _build_came(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
         )
 
 
-@register_optimizer("paged_adamw_8bit")
+@register_optimizer("paged_adamw_8bit", OptimizerCapabilities(
+    bitsandbytes=True, paged=True,
+))
 def _build_paged_adamw_8bit(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
     try:
         if not torch.cuda.is_available():
@@ -1082,3 +1137,8 @@ def offload_optimizer_state_to_cpu(optimizer: torch.optim.Optimizer) -> int:
                 state[key] = value.detach().cpu()
                 moved += 1
     return moved
+
+
+SELECTED_EXPERT_OPTIMIZER_TYPES = frozenset(
+    name for name, caps in OPTIMIZER_CAPABILITIES.items() if caps.selected_expert
+)

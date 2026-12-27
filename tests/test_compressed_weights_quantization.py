@@ -852,12 +852,21 @@ class CompressedWeightQuantizationTests(unittest.TestCase):
             torch.testing.assert_close(observed, reference, rtol=2e-5, atol=2e-4)
 
         with patch("mirai.core.moe.runtime.gemm.probe_backend", return_value=SimpleNamespace(available=True)), \
-             patch.object(torch, "_scaled_mm", side_effect=fake_mm), \
+             patch.object(torch, "_scaled_mm", side_effect=fake_mm) as mm, \
              patch.object(F, "ScalingType", SimpleNamespace(RowWise=recipe), create=True), \
              patch.object(F, "scaled_addmm", side_effect=NotImplementedError("recipe unavailable"), create=True):
             residual = torch.randn(5, 133)
+            from mirai.core.models.compressed_weights.quantization import blockwise_fp8 as fp8
+
+            activation, factors = fp8._quantize_activation_tiles(x.detach(), padded_in=384)
+            expected = F.pad(residual, (0, 123))
+            weight = F.pad(codes, (0, 125, 0, 123)).view(torch.float8_e4m3fn)
+            for tile in range(3):
+                partial = activation[:, tile].view(torch.float8_e4m3fn).float() @ weight[:, tile*128:(tile+1)*128].float().T
+                expected.addcmul_(partial * factors[:, tile, None], scales[:, tile].repeat_interleave(128))
+            expected = expected[:, :133]
             actual = blockwise_fp8_linear_with_residual(x.detach(), codes, scales, meta, residual)
-            expected = blockwise_fp8_linear(x.detach(), codes, scales, meta, native=True) + residual
+            self.assertEqual(mm.call_count, 3)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         with patch.object(torch, "_scaled_mm", side_effect=fake_mm), \
              patch.object(F, "ScalingType", SimpleNamespace(RowWise=recipe), create=True), \

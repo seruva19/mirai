@@ -656,3 +656,102 @@ def test_conditioned_prior_preserves_scale_and_statistics():
     with pytest.raises(RuntimeError, match="prior failed"):
         evaluate()
     assert pipeline.scale == 0.5
+
+
+def test_epoch_order_is_shared_and_immutable():
+    from mirai.core.training.data.batches import _shuffled_epoch_indices
+
+    def order(epoch):
+        return _shuffled_epoch_indices(record_count=100, base_seed=5, epoch_index=epoch)
+
+    first = order(1)
+    assert isinstance(first, tuple) and first is order(1)
+    assert first != order(2) and sorted(first) == list(range(100))
+
+
+def test_idle_control_poll_and_external_wal_commit(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from mirai.core.training.control import live_control
+
+    clock = [0.0]
+    monkeypatch.setattr(live_control, "time", SimpleNamespace(time=lambda: 1.0, monotonic=lambda: clock[0]))
+    path = tmp_path / "live.db"
+    connect = sqlite3.connect
+    counts = [0, 0]
+
+    class Connection(sqlite3.Connection):
+        def commit(self):
+            counts[1] += 1
+            super().commit()
+
+    def tracked(*args, **kwargs):
+        counts[0] += 1
+        return connect(*args, **kwargs, factory=Connection)
+
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    controller = LiveTrainingController(
+        db_path=path, job_id="job", run_id="run", callbacks=[], gradient_accumulation=2,
+        event_bus=TrainingEventBus(run_id="run", job_id="job"),
+    )
+    controller.publish_capabilities(global_step=0)
+    with closing(connect(path)) as writer:
+        mode = writer.execute("PRAGMA journal_mode").fetchone()[0]
+        writer.execute("PRAGMA journal_mode=WAL")
+        for step in range(100):
+            controller.publish_capabilities(global_step=step)
+            assert controller.poll_pending_request(global_step=step) is None
+        before = path.stat().st_mtime_ns
+        request = build_live_training_control_request_payload(
+            job_id="job", run_id="run", seq=1, command="stop", updated_at=1.0,
+        )
+        writer.execute("INSERT INTO control_plane_state VALUES (?, ?, ?, ?)",
+                       (TRAINING_CONTROL_REQUESTS_NAMESPACE, "job", json.dumps(request), 1.0))
+        writer.commit()
+        assert path.stat().st_mtime_ns == before
+        assert controller.poll_pending_request(global_step=100)["status"] == "accepted"
+        assert max(counts) < 12, counts
+        assert mode == "wal"
+        commits = counts[1]
+        controller.publish_capabilities(global_step=101)
+        assert counts[1] == commits
+        clock[0] += 1.1
+        controller.publish_capabilities(global_step=102)
+        assert counts[1] == commits + 1
+        controller.close(global_step=103)
+        assert counts[1] == commits + 2
+
+
+def test_live_preview_intervals_and_empty_policy_result():
+    from unittest import mock
+    from mirai.core.training.lifecycle import training_step_post as post
+    from mirai.core.training.lifecycle.session_state import init_training_run_state
+    from mirai.core.training.preview import preview_samples
+
+    for base, interval in ((10, 6), (0, 5)):
+        config = TrainingConfig()
+        config.logging.sample_every_n_steps = base
+        config.training.val_every_n_steps = 0
+        session = mock.Mock(config=config, callbacks=[], runtime_overrides=build_training_runtime_overrides())
+        session.runtime_overrides.sample_every_n_steps_override = interval
+        session.run_state = init_training_run_state(trainer=session.trainer, config=config)
+        session.trainer.pipeline.get_sparse_moe_capabilities.return_value.is_sparse_moe = False
+        session.optimizer.param_groups = [{"lr": 0.01}]
+        previews = session.trainer.training_policies.run_previews
+        previews.side_effect = lambda ctx: [] if ctx.step == 30 else [mock.Mock(metrics={}, preview={})]
+        generated = []
+        with mock.patch.multiple(post, build_step_metrics=lambda **kw: {}, emit_preview_generated=mock.Mock(),
+                                 current_vram_used_mb=lambda: 0), mock.patch.object(
+            preview_samples, "_prepare_preview_pause", return_value={}
+        ):
+            for step in range(1, 31):
+                session.run_state.global_step = step
+                result = post.process_completed_training_step(
+                    session, curriculum_profile=mock.Mock(), grad_norm_value=0.
+                )
+                if result.preview_generated:
+                    generated.append(step)
+        assert [call.args[0].step for call in previews.call_args_list] == list(range(interval, 31, interval))
+        assert generated == list(range(interval, 30, interval))

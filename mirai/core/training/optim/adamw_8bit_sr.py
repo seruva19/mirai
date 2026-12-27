@@ -9,8 +9,11 @@ parameter updates.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import math
+import struct
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 import torch
@@ -24,6 +27,7 @@ except ImportError:
 
 
 ADAMW_8BIT_SR_BLOCK_SIZE = 128
+_GROUP_LIMIT = 256
 _U32_MASK = (1 << 32) - 1
 _INV_2_24 = 1.0 / float(1 << 24)
 
@@ -270,7 +274,8 @@ if triton is not None:
         return lo, span
 
     @triton.jit
-    def _adamw_8bit_sr_kernel(
+    def _update_block(
+        block_id,
         p_ptr,
         g_ptr,
         m_codes_ptr,
@@ -291,7 +296,6 @@ if triton is not None:
         BLOCK_SIZE: tl.constexpr,
         IS_BF16: tl.constexpr,
     ):
-        block_id = tl.program_id(0)
         offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < numel
 
@@ -384,6 +388,109 @@ if triton is not None:
             tl.store(p_ptr + offsets, _stochastic_round_bf16_triton(p_new, r_w), mask=mask)
         else:
             tl.store(p_ptr + offsets, p_new.to(p_ptr.dtype.element_ty), mask=mask)
+
+
+    @triton.jit
+    def _adamw_8bit_sr_kernel(
+        p, g, mc, ms, vc, vs, numel, step, key0, key1, lr, wd, beta1, beta2,
+        eps, bc1, bc2, BLOCK_SIZE: tl.constexpr, IS_BF16: tl.constexpr,
+    ):
+        _update_block(
+            tl.program_id(0), p, g, mc, ms, vc, vs, numel, step, key0, key1,
+            lr, wd, beta1, beta2, eps, bc1, bc2, BLOCK_SIZE, IS_BF16,
+        )
+
+    @triton.jit
+    def _grouped_adamw_8bit_sr_kernel(
+        table, count, lr, wd, beta1, beta2, eps,
+        WIDTH: tl.constexpr, BLOCK_SIZE: tl.constexpr, IS_BF16: tl.constexpr,
+    ):
+        program = tl.program_id(0)
+        low = 0
+        high = count - 1
+        # Find the last tensor whose first block is at or before this program.
+        for _ in range(8):
+            middle = (low + high + 1) // 2
+            start = tl.load(table + middle * WIDTH + 7)
+            low = tl.where(start <= program, middle, low)
+            high = tl.where(start <= program, high, middle - 1)
+        row = table + low * WIDTH
+        block_id = program - tl.load(row + 7)
+        if IS_BF16:
+            p = tl.load(row).to(tl.pointer_type(tl.bfloat16))
+            g = tl.load(row + 1).to(tl.pointer_type(tl.bfloat16))
+        else:
+            p = tl.load(row).to(tl.pointer_type(tl.float32))
+            g = tl.load(row + 1).to(tl.pointer_type(tl.float32))
+        mc = tl.load(row + 2).to(tl.pointer_type(tl.uint8))
+        ms = tl.load(row + 3).to(tl.pointer_type(tl.float32))
+        vc = tl.load(row + 4).to(tl.pointer_type(tl.uint8))
+        vs = tl.load(row + 5).to(tl.pointer_type(tl.float32))
+        numel = tl.load(row + 6)
+        step = tl.load(row + 8)
+        key0 = tl.load(row + 9)
+        key1 = tl.load(row + 10)
+        bc1 = tl.load(row + 11).to(tl.int32).to(tl.float32, bitcast=True)
+        bc2 = tl.load(row + 12).to(tl.int32).to(tl.float32, bitcast=True)
+        _update_block(
+            block_id, p, g, mc, ms, vc, vs, numel, step, key0, key1,
+            lr, wd, beta1, beta2, eps, bc1, bc2, BLOCK_SIZE, IS_BF16,
+        )
+
+
+@dataclass(frozen=True)
+class _Update:
+    param: torch.Tensor
+    grad: torch.Tensor
+    state: dict[str, Any]
+    key: tuple[int, int]
+    bc1: float
+    bc2: float
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return (self.param, self.grad, self.state["m_codes"], self.state["m_absmax"],
+                self.state["v_codes"], self.state["v_absmax"])
+
+
+def _launch_updates(
+    updates: list[_Update], block_size: int, lr: float, wd: float,
+    beta1: float, beta2: float, eps: float,
+) -> None:
+    first = updates[0]
+    device = first.param.device
+    bf16 = first.param.dtype == torch.bfloat16
+    if len(updates) == 1:
+        n = first.param.numel()
+        _adamw_8bit_sr_kernel[((n + block_size - 1) // block_size,)](
+            *first.tensors(), n, first.state["step"], *first.key, lr, wd,
+            beta1, beta2, eps, first.bc1, first.bc2, BLOCK_SIZE=block_size, IS_BF16=bf16,
+        )
+        torch.autograd.graph.increment_version(first.param)
+        return
+
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    for start in range(0, len(updates), _GROUP_LIMIT):
+        batch = updates[start:start + _GROUP_LIMIT]
+        rows = []
+        programs = 0
+        for item in batch:
+            tensors = item.tensors()
+            if stream is not None:
+                for tensor in tensors:
+                    tensor.record_stream(stream)
+            # Missing gradients can leave tensors in the same group at different steps.
+            corrections = struct.unpack("ii", struct.pack("ff", item.bc1, item.bc2))
+            n = item.param.numel()
+            rows.append([*(t.data_ptr() for t in tensors), n, programs,
+                         item.state["step"], *item.key, *corrections])
+            programs += (n + block_size - 1) // block_size
+        host = torch.tensor(rows, device="cpu", dtype=torch.int64, pin_memory=stream is not None)
+        table = host.to(device=device, non_blocking=True)
+        _grouped_adamw_8bit_sr_kernel[(programs,)](
+            table, len(batch), lr, wd, beta1, beta2, eps,
+            WIDTH=len(rows[0]), BLOCK_SIZE=block_size, IS_BF16=bf16,
+        )
+        torch.autograd.graph.increment_version([item.param for item in batch])
 
 
 _ResumeGroups = tuple[int, list[tuple[int, ...]]]
@@ -583,6 +690,7 @@ class AdamW8BitSR(torch.optim.Optimizer):
             beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
             eps = float(group["eps"])
             wd = float(group["weight_decay"])
+            pending: dict[tuple[torch.device, torch.dtype], list[_Update]] = {}
             for param in group["params"]:
                 grad = param.grad
                 if grad is None:
@@ -614,30 +722,9 @@ class AdamW8BitSR(torch.optim.Optimizer):
                     and param.is_cuda
                     and param.is_contiguous()
                 ):
-                    p_view = param.view(-1)
-                    num_blocks = triton.cdiv(numel, self.block_size)
-                    _adamw_8bit_sr_kernel[(num_blocks,)](
-                        p_view,
-                        g_view,
-                        m_codes,
-                        m_absmax,
-                        v_codes,
-                        v_absmax,
-                        numel,
-                        step_num,
-                        key0,
-                        key1,
-                        lr,
-                        wd,
-                        beta1,
-                        beta2,
-                        eps,
-                        bc1,
-                        bc2,
-                        BLOCK_SIZE=self.block_size,
-                        IS_BF16=(param.dtype == torch.bfloat16),
+                    pending.setdefault((param.device, param.dtype), []).append(
+                        _Update(param, g_view, state, (key0, key1), bc1, bc2)
                     )
-                    torch.autograd.graph.increment_version(param)
                     continue
 
                 p_view = param.view(-1) if param.is_contiguous() else param.contiguous().view(-1)
@@ -689,6 +776,10 @@ class AdamW8BitSR(torch.optim.Optimizer):
                     p_view.copy_(updated)
                 else:
                     param.copy_(updated.view(param.shape))
+
+            for (device, _), updates in pending.items():
+                with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+                    _launch_updates(updates, self.block_size, lr, wd, beta1, beta2, eps)
 
         return loss
 

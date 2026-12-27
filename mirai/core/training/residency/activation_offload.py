@@ -63,6 +63,7 @@ class _LayeredStorage:
     nbytes: int
     owner: "SelectiveActivationOffload"
     layer_index: int
+    key: tuple[Any, ...]
     source: "torch.Tensor | None"
     staged: "torch.cuda.Event | None" = None
     restored: "torch.Tensor | None" = None
@@ -281,8 +282,8 @@ class SelectiveActivationOffload:
         self._free_buffers: dict[tuple, list[_PooledBuffer]] = {}
         self._copy_streams: dict[int, "torch.cuda.Stream"] = {}
         self._layer_stack: list[int] = []
-        self._pending_by_layer: dict[int, list[_LayeredStorage]] = {}
-        self._storages_by_layer: dict[int, list[_LayeredStorage]] = {}
+        self._pending_by_layer: dict[int, dict[tuple[Any, ...], _LayeredStorage]] = {}
+        self._storages_by_layer: dict[int, dict[tuple[Any, ...], _LayeredStorage]] = {}
         self._shared_storages: dict[tuple[Any, ...], _LayeredStorage] = {}
         self._unique_storage_id = 0
         self._offloaded_tensors = 0
@@ -505,18 +506,13 @@ class SelectiveActivationOffload:
             storage.host = None
         storage.restored = storage.source = None
         self._release_storage_reservation(storage)
-        for key, candidate in tuple(self._shared_storages.items()):
-            if candidate is storage:
-                del self._shared_storages[key]
+        del self._shared_storages[storage.key]
         for mapping in (self._pending_by_layer, self._storages_by_layer):
-            for layer_index, candidates in tuple(mapping.items()):
-                remaining = [
-                    candidate for candidate in candidates if candidate is not storage
-                ]
-                if remaining:
-                    mapping[layer_index] = remaining
-                else:
-                    del mapping[layer_index]
+            layer = mapping.get(storage.layer_index)
+            if layer is not None:
+                layer.pop(storage.key, None)
+                if not layer:
+                    del mapping[storage.layer_index]
 
     def _pack_layered(self, tensor: "torch.Tensor"):
         if self.layer_aware:
@@ -551,14 +547,17 @@ class SelectiveActivationOffload:
                 nbytes=nbytes,
                 owner=self,
                 layer_index=layer_index,
-                # A deferred transfer must snapshot the saved version even when
-                # another alias mutates the tensor before the copy starts.
-                source=source.clone() if self.defer_layers else source,
+                key=key,
+                # contiguous() may already own a private snapshot. Aliases still
+                # need isolation from in-place writes until deferred D2H finishes.
+                source=source.clone() if self.defer_layers and (
+                    source.untyped_storage()._cdata == tensor.untyped_storage()._cdata
+                ) else source,
             )
             self._shared_storages[key] = storage
-            self._storages_by_layer.setdefault(layer_index, []).append(storage)
+            self._storages_by_layer.setdefault(layer_index, {})[key] = storage
             if self.defer_layers:
-                self._pending_by_layer.setdefault(layer_index, []).append(storage)
+                self._pending_by_layer.setdefault(layer_index, {})[key] = storage
             else:
                 self._start_offload(storage)
         storage.handle_count += 1
@@ -576,7 +575,7 @@ class SelectiveActivationOffload:
         for source_layer in sorted(
             layer for layer in self._pending_by_layer if layer <= due
         ):
-            pending = self._pending_by_layer.pop(source_layer, ())
+            pending = self._pending_by_layer.pop(source_layer, {}).values()
             for storage in pending:
                 self._start_offload(storage)
 
@@ -624,7 +623,7 @@ class SelectiveActivationOffload:
         target = int(layer_index) - self.prefetch_layers
         if target < 0:
             return
-        for storage in self._storages_by_layer.get(target, ()):
+        for storage in self._storages_by_layer.get(target, {}).values():
             if storage.offload_started and not storage.restore_started:
                 self._start_restore(storage)
                 self._prefetched_tensors += 1

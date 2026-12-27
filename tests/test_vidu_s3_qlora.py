@@ -1065,3 +1065,44 @@ def test_runtime_policy_does_not_swallow_internal_validator_type_error(
     cfg = TrainingConfig(model=ModelConfig(type="vidu-s3"))
     with pytest.raises(TypeError, match="internal validator bug"):
         validate_runtime_compatibility(cfg, entrypoint="train")
+
+
+def test_nvfp4_lora_device_schedule_matches_host(monkeypatch):
+    from mirai.core.models.vidu_s3.qlora import ViduS3ExpertLoRA
+
+    base = ops.GroupedNVFP4MLP.from_float(torch.randn(3, 32, 32), torch.randn(3, 32, 32), use_native=False)
+    layer = ViduS3ExpertLoRA(base, rank=4, alpha=4)
+    for part in (layer.fc1_lora, layer.fc2_lora):
+        torch.nn.init.normal_(part.lora_b)
+    x = torch.randn(1, 3, 32, requires_grad=True)
+    ids = torch.tensor([[[2, 0], [0, 2], [2, 0]]])
+    weights = torch.randn(1, 3, 2, requires_grad=True)
+    params = (x, weights, *layer.parameters())
+    expected = layer(x, ids, weights)
+    grads = torch.autograd.grad(expected.sum(), params)
+    with pytest.raises(IndexError):
+        layer(x, ids + 1, weights)
+
+    def segmented(x, weight, offsets, *_):
+        assert torch.equal(offsets, torch.tensor([0, 3, 3, 6]))
+        return torch.cat([x[:3] @ weight[0].T, x[3:] @ weight[2].T])
+
+    monkeypatch.setattr(ops, "_triton_enabled", lambda *args: True)
+    monkeypatch.setattr(ops._SegmentedLinear, "apply", segmented)
+    monkeypatch.setattr(ops, "_route_assignments", lambda *a, **kw: pytest.fail("host routing"))
+    project = base._project
+    tolist = torch.Tensor.tolist
+
+    def checked_project(x, payload, boundaries, **kwargs):
+        assert torch.equal(boundaries, torch.tensor([3, 3, 6]))
+        assert boundaries.dtype == torch.int64
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "tolist", tolist)
+            return project(x, payload, boundaries, **kwargs)
+
+    monkeypatch.setattr(base, "_project", checked_project)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: pytest.fail("host routing read"))
+    actual = layer(x, ids, weights)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for got, ref in zip(torch.autograd.grad(actual.sum(), params), grads, strict=True):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)

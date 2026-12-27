@@ -421,3 +421,130 @@ def test_long_sequence_workspace(monkeypatch):
     result = dx.sm120_fp8_dx_from_dense_weight(dy, weight)
     torch.testing.assert_close(result, (dy.float() @ weight).bfloat16())
     assert seen == [(16, 128)] * 6 + [(3, 128)] * 3
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("local,value", [
+    (True, 0x7F), (True, 0xFF), (False, 0.0), (False, -1.0),
+    (False, float("nan")), (False, float("inf")), (False, -float("inf")),
+])
+def test_nvfp4_dx_invalid_scales(monkeypatch, grouped, local, value):
+    from mirai.core.models.compressed_weights.quantization import sm120_fp8_dx as dx
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import quantize_microscaling
+    from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
+
+    codes, scales, multiplier, meta = quantize_microscaling("nvfp4", torch.ones(8, 32))
+    dy = torch.ones(2, 8)
+    ends = torch.tensor([1, 2], dtype=torch.int32)
+    if grouped:
+        codes, scales, multiplier = (torch.stack([t, t]) for t in (codes, scales, multiplier))
+    if local:
+        scales.flatten()[-1] = value
+        reason = "NVFP4 block scales cannot contain E4M3 NaN codes"
+    else:
+        multiplier.flatten()[-1] = value
+        reason = "NVFP4 global scales must be finite and positive"
+
+    transfers = []
+    cpu = torch.Tensor.cpu
+
+    def track(tensor):
+        transfers.append(tensor.numel())
+        return cpu(tensor)
+
+    with monkeypatch.context() as guard, pytest.raises(ValueError, match=reason):
+        guard.setattr(torch.Tensor, "cpu", track)
+        if grouped:
+            payload = GroupedFP4Payload(codes, scales, multiplier, meta)
+            dx.sm120_grouped_fp8_dx_nvfp4(dy, payload, ends)
+        else:
+            dx.sm120_fp8_dx_nvfp4(dy, codes, scales, multiplier, meta)
+    assert transfers == [2 + ends.numel() if grouped else 2]
+
+
+def test_nvfp4_tiled_grouped_decode(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sm120_fp8_dx as dx
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        dequantize_microscaling, quantize_microscaling,
+    )
+    from mirai.core.models.compressed_weights.quantization.sm120_grouped_fp4 import GroupedFP4Payload
+
+    parts = [quantize_microscaling("nvfp4", torch.randn(259, 19)) for _ in range(3)]
+    payload = GroupedFP4Payload(*(torch.stack(t) for t in zip(*(p[:3] for p in parts))), parts[0][-1])
+    dense = torch.stack([dequantize_microscaling(*p, dtype=torch.float32, device="cpu") for p in parts])
+    dy = torch.randn(7, 259)
+    ends = torch.tensor([3, 3, 7])
+    expected = dx.sm120_grouped_fp8_dx_from_dense_weights(dy, dense, ends)
+    sizes = []
+    decode = dx._decode_e2m1
+
+    def track(codes):
+        sizes.append(codes.numel())
+        return decode(codes)
+
+    monkeypatch.setattr(dx, "_decode_e2m1", track)
+    actual = dx.sm120_grouped_fp8_dx_nvfp4(dy, payload, ends)
+    assert len(sizes) == 3 and max(sizes) <= 3 * 128 * 19
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    fixed, row = dx._workspace_bytes(19)
+    monkeypatch.setattr(dx, "MAX_FP8_DX_TILE_WORKSPACE_BYTES", fixed + 16 * row)
+    chunked = dx.sm120_grouped_fp8_dx_nvfp4(dy, payload, ends)
+    torch.testing.assert_close(chunked, expected, rtol=0, atol=0)
+    monkeypatch.setattr(dx, "MAX_FP8_DX_TILE_WORKSPACE_BYTES", 1)
+    with pytest.raises(ValueError, match="workspace budget"):
+        dx.sm120_fp8_dx_nvfp4(dy, *parts[0])
+
+
+@pytest.mark.parametrize(("activation", "weight", "reason"), [
+    (float("inf"), 1., "activation scales cause nonfinite or underflowed values"),
+    (1., float("nan"), "local x global weight scales are nonfinite or underflowed"),
+    (1., 1e38, "decoded weight values can overflow or underflow"),
+    (2.**100, 2.**30, "activation x weight scales are nonfinite or underflowed"),
+    (2.**90, 2.**25, "scale range exceeds the finite accumulator bound"),
+])
+def test_nvfp4_scale_guard_messages(activation, weight, reason):
+    from mirai.core.models.compressed_weights.quantization import sm120_grouped_fp4 as sm
+
+    def check(a, w):
+        sm._check_nvfp4_scales(
+            torch.ones(2, 32, dtype=torch.uint8), torch.full((2, 1), a),
+            torch.ones(3, 1, 16, dtype=torch.uint8), torch.ones(3, 1, 2),
+            torch.full((3, 1, 2), w), (1, 1, 2),
+        )
+
+    check(1., 1.)
+    with pytest.raises(RuntimeError) as exc:
+        check(activation, weight)
+    assert str(exc.value) == "native mixed Q16 FP8/NVFP4 " + reason
+
+
+def test_nvfp4_mixed_forward_scale_transfer_and_parity(monkeypatch):
+    from mirai.core.models.compressed_weights.quantization import sm120_grouped_fp4 as sm
+    from mirai.core.models.compressed_weights.quantization.microscaling_quant import (
+        _decode_e2m1, _decode_e4m3, _unpack_nibbles,
+    )
+
+    parts = [sm.quantize_microscaling("nvfp4", torch.randn(8, 32)) for _ in range(3)]
+    payload = sm.GroupedFP4Payload(*(torch.stack(t) for t in zip(*(p[:3] for p in parts))), parts[0][-1])
+    inputs = torch.randn(5, 32, dtype=torch.bfloat16)
+    expected = sm.grouped_fp8_fp4_reference(inputs, payload, torch.tensor([2, 2, 5]))
+    transfers = []
+    cpu = torch.Tensor.cpu
+
+    def track(t):
+        transfers.append(t.shape)
+        return cpu(t)
+
+    def kernel(x, codes, scales, weights, factors, work, output):
+        activations = _decode_e4m3(codes) * scales
+        decoded = (_decode_e2m1(_unpack_nibbles(weights.view(3, 8, 2, 8))) * factors[..., None]).flatten(2)
+        assert torch.equal(work, torch.tensor([[0, 0, 2], [2, 2, 5]]))
+        output[:2] = activations[:2] @ decoded[0].T
+        output[2:] = activations[2:] @ decoded[2].T
+
+    monkeypatch.setattr(torch.Tensor, "cpu", track)
+    actual = sm._run_nvfp4_mixed(
+        inputs, payload.codes, payload.scales, payload.global_scales, payload.meta, (2, 2, 5), kernel,
+    )
+    assert transfers == [(5,)]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

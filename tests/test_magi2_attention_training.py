@@ -1055,3 +1055,34 @@ def _attention_stub() -> torch.nn.Module:
     torch.nn.Module.__init__(module)
     module._mirai_attention_backend = None
     return module
+
+
+@pytest.mark.parametrize("with_lse", [False, True])
+def test_sage_host_offsets_and_packed_views(monkeypatch, with_lse):
+    from mirai.core.models import attention_backends as attention
+
+    monkeypatch.setattr(attention, "_require_backend", lambda *a, **kw: None)
+    x = torch.randn(5, 2, 128, dtype=torch.float16)[..., ::2]
+    offsets = torch.tensor([0, 2, 5])
+    seen = []
+
+    def kernel(q, k, v, **kwargs):
+        seen.append(tuple(t.untyped_storage().data_ptr() for t in (q, k, v)))
+        if with_lse:
+            return q + k + v, q.float().sum(-1)
+        return q + k + v
+
+    monkeypatch.setattr(attention, "_load_external_function", lambda *a, **kw: kernel)
+    with pytest.raises(ValueError):
+        attention._sage_offsets(torch.tensor([0, 4, 3, 5]), x, 5)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: pytest.fail("unexpected offsets read"))
+    kwargs = dict(cu_seqlens_q=offsets, cu_seqlens_k=offsets, host_offsets_q=(0, 2, 5), host_offsets_k=(0, 2, 5))
+    if with_lse:
+        actual, lse = attention.sage2_varlen_with_lse(x, x, x, **kwargs)
+        torch.testing.assert_close(lse, x.float().sum(-1))
+    else:
+        actual = attention.dispatch_varlen_attention(
+            x, x, x, max_seqlen_q=3, max_seqlen_k=3, backend="sage2", **kwargs,
+        )
+    assert seen[0] == seen[1]
+    torch.testing.assert_close(actual, x + x + x)
