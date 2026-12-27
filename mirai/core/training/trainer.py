@@ -89,6 +89,14 @@ class Trainer:
                 f"pipeline construction:\n{joined}"
             )
         validate_native_backend_availability(config, entrypoint="trainer")
+        if config.memory.frozen_weight_backward_precision != "bf16":
+            from mirai.core.models.compressed_weights.quantization.sm120_fp8_dx import (
+                probe_sm120_scaled_mm_backward_support,
+            )
+
+            status = probe_sm120_scaled_mm_backward_support(config.memory.frozen_weight_backward_precision)
+            if not status.available:
+                raise RuntimeError(status.reason)
         model_cls = provider.require_pipeline_type()
         strategy_cls = StrategyRegistry.get(config.strategy.type)
         self.loss_fn = LossRegistry.get(config.training.loss_function)
@@ -106,6 +114,18 @@ class Trainer:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(int(config.training.seed))
                 self.pipeline = _instantiate_model_pipeline(model_cls, config)
+        if config.training.fused_dit_block:
+            from mirai.core.models.fused_dit_triton import FusedDiTBlockPolicy
+
+            self.pipeline.configure_fused_dit_block(FusedDiTBlockPolicy(enabled=True))
+        if config.training.sparse_video_attention_train_mode != "none":
+            from mirai.core.models.block_sparse_video_attention import SparseVideoAttentionTrainPolicy
+
+            self.pipeline.configure_sparse_video_attention_train(SparseVideoAttentionTrainPolicy(
+                mode=config.training.sparse_video_attention_train_mode,
+                density=config.training.sparse_video_attention_density,
+                sla_linear_weight=config.training.sla_linear_weight,
+            ))
         lazy_backward = getattr(config.training, "lazy_sparse_attention_backward", False)
         if type(lazy_backward) is not bool:
             raise ValueError("training.lazy_sparse_attention_backward must be a boolean.")

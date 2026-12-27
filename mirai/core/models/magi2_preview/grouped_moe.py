@@ -202,7 +202,7 @@ class Magi2GroupedMoEPlan:
             if field == "forward_backend" and normalized == "scaled_mm_fp4":
                 object.__setattr__(self, field, normalized)
                 continue
-            if field == "dx_backend" and normalized in {"w4a16_triton", "sm120_fp8_dx"}:
+            if field == "dx_backend" and normalized in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"}:
                 object.__setattr__(self, field, normalized)
                 continue
             if normalized not in MAGI2_GROUPED_GEMM_BACKENDS:
@@ -859,7 +859,7 @@ class Magi2GroupedMoEBackend:
             or plan.dx_backend not in {"auto", "bmm"}
         ):
             raise Magi2GroupedMoEPolicyError("Dense MAGI-2 relay requires unfused BMM execution.")
-        if type(self) is Magi2GroupedMoEBackend and plan.dx_backend in {"w4a16_triton", "sm120_fp8_dx"}:
+        if type(self) is Magi2GroupedMoEBackend and plan.dx_backend in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"}:
             raise Magi2GroupedMoEPolicyError(
                 f"Dense MAGI-2 does not support memory.moe_gemm_backend_dx={plan.dx_backend!r}; use packed quantized experts."
             )
@@ -2063,7 +2063,9 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 )
                 record_dx_kernel_call("w4a16_triton")
                 return grad_x, *extra
-            if ctx.dx_backend == "sm120_fp8_dx":
+            if ctx.dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
+                if ctx.dx_backend == "sm120_nvfp4_dx" and getattr(physical_store, "quant_format", None) != "nvfp4":
+                    raise Magi2GroupedMoEPolicyError("NVFP4 scaled backward requires packed NVFP4 experts.")
                 if getattr(physical_store, "quant_format", None) not in {"nvfp4", "fp8"}:
                     raise Magi2GroupedMoEPolicyError(
                         "MAGI-2 memory.moe_gemm_backend_dx='sm120_fp8_dx' requires packed NVFP4 or FP8 experts."
@@ -2084,7 +2086,7 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                         grad_output[segment.row_start : segment.row_stop],
                         w_seg.transpose(-2, -1),
                         local_offsets,
-                        native=True,
+                        native=True, dx_backend=ctx.dx_backend,
                     )
                 return grad_x, *extra
             if ctx.fused_packed_metadata is not None and not torch.is_grad_enabled():
@@ -3788,6 +3790,7 @@ _CONSUMED_POLICY_FIELDS = frozenset(
 # quantized checkpoint path.
 _QUANTIZED_CONSUMED_POLICY_FIELDS = _CONSUMED_POLICY_FIELDS | frozenset(
     {
+        "frozen_weight_backward_precision",
         "expert_weight_access",
         "expert_dequant_chunk_size",
         "quantize_experts_on_load",
@@ -3937,7 +3940,7 @@ def resolve_magi2_moe_execution(
     dx = normalize_moe_gemm_role_backend(getattr(policy, "moe_gemm_backend_dx", ""))
     if (forward or main) == "scaled_mm_fp4" and not quantized_experts:
         raise Magi2GroupedMoEPolicyError("Native MAGI-2 FP4 GEMM requires packed experts.")
-    if (dx or main) in {"w4a16_triton", "sm120_fp8_dx"} and not quantized_experts:
+    if (dx or main) in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"} and not quantized_experts:
         raise Magi2GroupedMoEPolicyError(
             f"MAGI-2 memory.moe_gemm_backend_dx={dx or main!r} requires packed quantized experts."
         )

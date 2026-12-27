@@ -8,6 +8,7 @@ This eager implementation is intended for bounded correctness experiments.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import math
 import uuid
@@ -1034,3 +1035,150 @@ class BlockSparseRun:
         self.west_adapter_guard = None
         self.generators.clear()
         self.end_branch()
+
+
+@dataclass(frozen=True)
+class SparseVideoAttentionTrainPolicy:
+    mode: str = "none"
+    density: float = 0.25
+    sla_linear_weight: float = 0.05
+    block_size: int = 128
+
+    def __post_init__(self):
+        if self.mode not in ("none", "sla", "radial") or not 0 < self.density <= 1:
+            raise ValueError("Invalid sparse video training mode or density")
+        if not 0 <= self.sla_linear_weight <= 1 or self.block_size < 1:
+            raise ValueError("Invalid SLA weight or attention block size")
+
+
+# Radial Attention (github.com/mit-han-lab/radial-attention). Rank blocks by
+# decreasing radial energy, keeping mutual neighbors for transpose traversal.
+@lru_cache(maxsize=16)
+def _radial_neighbors(grid, size, block, density, device):
+    t, h, w = grid
+    video = t * h * w
+    if min(grid) < 1 or video > size:
+        raise ValueError("grid_thw must describe the video prefix of each sample")
+    n = math.ceil(size / block)
+    m = math.ceil(video / block)
+    indices = torch.arange(video)
+    coords = torch.stack((indices // (h * w) / t, indices // w % h / h, indices % w / w), 1)
+    centers = torch.zeros(m, 3).index_add_(0, indices // block, coords)
+    centers /= torch.bincount(indices // block)[:, None]
+    dist = torch.cdist(centers, centers)
+    dist.fill_diagonal_(-1)
+    keep = math.ceil(m * density)
+    nearest = torch.zeros(m, m, dtype=torch.bool).scatter_(
+        1, dist.topk(keep, largest=False).indices, True
+    )
+    allowed = torch.ones(n, n, dtype=torch.bool)
+    count = m if video == size else video // block
+    allowed[:count, :count] = (nearest & nearest.T)[:count, :count]
+    lengths = allowed.sum(1, dtype=torch.int32)
+    cols = allowed.int().topk(int(lengths.max()), dim=1).indices.int()
+    return cols.to(device), lengths.to(device), allowed.to(device)
+
+
+def _sla_linear(q, k, v, mask):
+    # SLA (github.com/thu-ml/SLA), normalized positive kernel attention.
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    x, y = (F.elu(z.to(dtype)) + 1 for z in (q, k))
+    z = v.to(dtype)
+    if mask is not None:
+        weights = mask.to(dtype) if mask.dtype == torch.bool else mask.to(dtype).exp()
+        if weights.size(-2) == 1:
+            y = y * weights.transpose(-1, -2)
+        else:
+            features = (x @ y.transpose(-1, -2)) * weights
+            return ((features @ z) / features.sum(-1, keepdim=True).clamp_min(1e-12)).to(q.dtype)
+    denom = x @ y.sum(-2, keepdim=True).transpose(-1, -2)
+    return ((x @ (y.transpose(-1, -2) @ z)) / denom.clamp_min(1e-12)).to(q.dtype)
+
+
+def sparse_video_attention_train(
+    query,
+    key,
+    value,
+    *,
+    policy: SparseVideoAttentionTrainPolicy,
+    grid_thw=None,
+    attn_mask=None,
+    cu_seqlens=None,
+    use_triton=None,
+):
+    """BSHD joint attention. Each packed sample starts with its own THW video grid."""
+    size = query.size(1)
+    if (
+        attn_mask is not None
+        and attn_mask.ndim == 2
+        and attn_mask.shape == (query.size(0), key.size(1))
+    ):
+        attn_mask = attn_mask[:, None, None, :]
+    if cu_seqlens is not None:
+        bounds = cu_seqlens.tolist()
+        if (
+            query.size(0) != 1
+            or bounds[0] != 0
+            or bounds[-1] != size
+            or any(a >= b for a, b in zip(bounds, bounds[1:]))
+        ):
+            raise ValueError("Invalid packed self-attention boundaries")
+        parts = []
+        for a, b in zip(bounds, bounds[1:]):
+            mask = None if attn_mask is None else attn_mask[..., a:b]
+            if mask is not None and mask.size(-2) > 1:
+                mask = mask[..., a:b, :]
+            parts.append(
+                sparse_video_attention_train(
+                    query[:, a:b],
+                    key[:, a:b],
+                    value[:, a:b],
+                    policy=policy,
+                    grid_thw=grid_thw,
+                    attn_mask=mask,
+                    use_triton=use_triton,
+                )
+            )
+        return torch.cat(parts, dim=1)
+    q, k, v = (x.transpose(1, 2) for x in (query, key, value))
+    if policy.mode == "none":
+        return F.scaled_dot_product_attention(q, k, v, attn_mask).transpose(1, 2)
+    if grid_thw is None or q.shape != k.shape or k.shape != v.shape:
+        raise ValueError("Sparse video self-attention requires grid_thw and equal Q/K/V shapes")
+    block = policy.block_size
+    cols, lengths, allowed = _radial_neighbors(
+        tuple(grid_thw), size, block, policy.density, q.device
+    )
+    supported = (
+        q.is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.size(-1) in (32, 64, 128)
+        and block in (64, 128)
+        and attn_mask is None
+    )
+    if use_triton and not supported:
+        raise RuntimeError("Unsupported Triton radial attention layout or mask")
+    if supported and use_triton is not False:
+        from .radial_attention_triton import RadialAttention
+
+        out = RadialAttention.apply(
+            q.contiguous(), k.contiguous(), v.contiguous(), cols, lengths, block
+        )
+    else:
+        pieces = []
+        for i in range(0, size, block):
+            ids = allowed[i // block].repeat_interleave(block)[:size].nonzero().flatten()
+            mask = attn_mask
+            if mask is not None:
+                if mask.size(-2) > 1:
+                    mask = mask[..., i : i + block, :]
+                mask = mask.index_select(-1, ids)
+            pieces.append(
+                F.scaled_dot_product_attention(
+                    q[:, :, i : i + block], k.index_select(2, ids), v.index_select(2, ids), mask
+                )
+            )
+        out = torch.cat(pieces, 2)
+    if policy.mode == "sla":
+        out = torch.lerp(out, _sla_linear(q, k, v, attn_mask), policy.sla_linear_weight)
+    return out.transpose(1, 2)

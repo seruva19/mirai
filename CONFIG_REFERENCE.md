@@ -4519,6 +4519,41 @@ Grad-breakdown log interval ([`gradients.py`](mirai/core/training/optim/gradient
 
 Activation checkpointing mode; `selective` caches expensive matrix/attention operators while recomputing elementwise work; TOML `true`/`false` coerce to `standard`/`off`.
 
+### `fused_dit_block`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental Triton normalization, modulation, rotary and gated activation fusion on compatible layers. Execution-only on resume. The table identifies the fused operations and the family-specific paths that retain their native implementations.
+
+| Family | Normalization and modulation | Rotary layout | MLP |
+|---|---|---|---|
+| LingBot-Video | Fused RMSNorm including Q/K outside BF16 fast math | Fused interleaved complex pairs | Fused dense SwiGLU with separate projections |
+| Magi-2 Preview | Fused per-pattern multimodal RMSNorm with unit-offset weights | Native half-split | Native clamped SwiGLU7 |
+| Vidu S3 | Fused output RMSNorm and selected AdaLN scale | Native half-split within each axis | Native GELU |
+| Agnes Video | Fused multimodal RMSNorm with unit-offset weights | Native half-split rotary prefix | Native GELU7 or clamped SwiGLU7 |
+
+### `sparse_video_attention_train_mode`
+
+- **Type:** str
+- **Default:** `"none"`
+
+Choose `none`, `radial` or `sla` for LingBot-Video self-attention with automatic backend and explicit geometry. Unmasked FP16/BF16 CUDA layouts with head widths 32, 64 or 128 support partial final tiles. Masked inputs and other widths use the differentiable reference. Video blocks attend to nearby blocks and the joint text suffix. Sparse modes exclude lazy sparse backward and positive MaskDiT ratios. Strict on resume.
+
+### `sparse_video_attention_density`
+
+- **Type:** float
+- **Default:** `0.25`
+
+Target fraction of neighboring blocks in (0, 1]. Symmetric distance ties and block rounding affect actual density. Strict on resume.
+
+### `sla_linear_weight`
+
+- **Type:** float
+- **Default:** `0.05`
+
+Linear attention fraction in [0, 1] for SLA. Strict on resume.
+
 ### `lazy_sparse_attention_backward`
 
 - **Type:** bool
@@ -8863,6 +8898,27 @@ two adjacent pairs per eight channels, scoring a pair by its largest magnitude.
 Equal scores select lower channel or pair indices first. The PyTorch reference
 and dense SM120 backend support both; the optional SM120 provider requires
 `pair48`.
+
+### `frozen_weight_backward_precision`
+
+- **Type:** str
+- **Default:** `"bf16"`
+
+Default `bf16` preserves backend selection. SM120 `fp8_scaled_mm` requires FP8 or NVFP4 weights and inherited, auto or sm120_fp8_dx selection. `nvfp4_scaled_mm` requires NVFP4 and inherited or auto selection. Both require standard autograd without routed fusion, activation quantization, gated fusion, SharQ, grid rotation or packed fused backward. Strict on resume.
+
+### `moe_permutation_elision`
+
+- **Type:** bool
+- **Default:** `false`
+
+For resident uncompressed LingBot-Video experts, gather token rows directly for indexed expert projections and scatter weighted results. Execution-only on resume.
+
+### `moe_tile_skip_null_experts`
+
+- **Type:** bool
+- **Default:** `false`
+
+For resident uncompressed LingBot-Video experts, schedule only active expert tiles for indexed expert projections. Execution-only on resume.
 
 ### `moe_gemm_backend_dx`
 

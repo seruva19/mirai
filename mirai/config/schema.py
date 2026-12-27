@@ -764,6 +764,10 @@ class TrainingSection:
     prior_ratio: float = 0.0
     log_grad_breakdown_every_n_steps: int = 0
     gradient_checkpointing: str = "standard"
+    fused_dit_block: bool = False
+    sparse_video_attention_train_mode: str = "none"
+    sparse_video_attention_density: float = 0.25
+    sla_linear_weight: float = 0.05
     lazy_sparse_attention_backward: bool = False
     lazy_sparse_attention_energy_fraction: float = 0.9
     lazy_sparse_attention_tail_probability: float = 0.25
@@ -1148,6 +1152,9 @@ class MemoryConfig:
     # keys are "" = inherit the main key. See CONFIG_REFERENCE.md for full semantics.
     moe_gemm_backend: str = "auto"  # auto|bmm|persistent|torch_grouped
     moe_gemm_backend_forward: str = ""  # inherited backend or deepgemm_fp8
+    frozen_weight_backward_precision: str = "bf16"
+    moe_permutation_elision: bool = False
+    moe_tile_skip_null_experts: bool = False
     moe_gemm_backend_dx: str = ""  # ""|auto|bmm|persistent|torch_grouped
     moe_gemm_backend_dw: str = ""  # ""|auto|bmm|persistent|torch_grouped
     sharq_activation_decomp: bool = False
@@ -1456,6 +1463,7 @@ class TrainingConfig:
         logging_cfg, compliance_cfg = _parse_logging_and_compliance(payload)
         memory_table = _expect_table("memory", payload.get("memory", {}))
         memory_cfg = _parse_memory(memory_table, model)
+        validate_video_execution(training, memory_cfg)
         _validate_expert_cache(memory_cfg, inference, model, training, adapter)
         _validate_training_memory(memory_cfg, model, training, adapter, optimizer)
         _validate_weight_residency(memory_table, memory_cfg, inference, model, training, adapter, optimizer)
@@ -3745,6 +3753,10 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
         "prior_ratio",
         "log_grad_breakdown_every_n_steps",
         "gradient_checkpointing",
+        "fused_dit_block",
+        "sparse_video_attention_train_mode",
+        "sparse_video_attention_density",
+        "sla_linear_weight",
         "lazy_sparse_attention_backward",
         "lazy_sparse_attention_energy_fraction",
         "lazy_sparse_attention_tail_probability",
@@ -4250,6 +4262,10 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
                 else str(training_table.get("gradient_checkpointing", "standard"))
             )
         ),
+        fused_dit_block=training_table.get("fused_dit_block", False),
+        sparse_video_attention_train_mode=training_table.get("sparse_video_attention_train_mode", "none"),
+        sparse_video_attention_density=training_table.get("sparse_video_attention_density", 0.25),
+        sla_linear_weight=training_table.get("sla_linear_weight", 0.05),
         lazy_sparse_attention_backward=training_table.get("lazy_sparse_attention_backward", False),
         lazy_sparse_attention_energy_fraction=float(training_table.get("lazy_sparse_attention_energy_fraction", 0.9)),
         lazy_sparse_attention_tail_probability=float(training_table.get("lazy_sparse_attention_tail_probability", 0.25)),
@@ -5233,6 +5249,50 @@ def _parse_logging_and_compliance(
     return logging_cfg, compliance_cfg
 
 
+def validate_video_execution(training, memory) -> None:
+    for section, key, value in (
+        ("training", "fused_dit_block", training.fused_dit_block),
+        ("memory", "moe_permutation_elision", memory.moe_permutation_elision),
+        ("memory", "moe_tile_skip_null_experts", memory.moe_tile_skip_null_experts),
+    ):
+        if type(value) is not bool:
+            raise ConfigError(f"{section}.{key} must be a boolean.")
+    mode = training.sparse_video_attention_train_mode
+    if mode not in ("none", "radial", "sla"):
+        raise ConfigError("training.sparse_video_attention_train_mode must be none, radial or sla.")
+    for key, lower in (("sparse_video_attention_density", 0), ("sla_linear_weight", 0)):
+        value = getattr(training, key)
+        if type(value) not in (int, float) or not lower <= value <= 1 or (
+            value == 0 and key == "sparse_video_attention_density"
+        ):
+            raise ConfigError(f"training.{key} must be in [0, 1] with strictly positive density.")
+    if mode != "none":
+        for key in ("lazy_sparse_attention_backward", "maskdit_mask_ratio"):
+            if getattr(training, key):
+                raise ConfigError(f"training.sparse_video_attention_train_mode conflicts with training.{key}.")
+    precision = memory.frozen_weight_backward_precision
+    label = "memory.frozen_weight_backward_precision"
+    if precision == "bf16":
+        return
+    if precision not in ("fp8_scaled_mm", "nvfp4_scaled_mm"):
+        raise ConfigError(f"{label} must be bf16, fp8_scaled_mm or nvfp4_scaled_mm.")
+    fp8 = precision == "fp8_scaled_mm"
+    allowed = ("", "auto", "sm120_fp8_dx") if fp8 else ("", "auto")
+    if memory.moe_gemm_backend_dx.strip().lower() not in allowed:
+        raise ConfigError(f"{label} conflicts with memory.moe_gemm_backend_dx.")
+    formats = ("fp8", "nvfp4") if fp8 else ("nvfp4",)
+    if memory.frozen_weight_quantization not in formats:
+        raise ConfigError(f"{label} requires memory.frozen_weight_quantization in {formats}.")
+    for key, required in (
+        ("moe_expert_autograd", "standard"), ("moe_routed_gemm", "disabled"),
+        ("moe_fused_gated_mlp", False), ("sharq_activation_decomp", False),
+        ("quant_grid_rotation_mode", "off"), ("moe_packed_backward", "reference"),
+        ("moe_activation_quant", "none"),
+    ):
+        if getattr(memory, key) != required:
+            raise ConfigError(f"{label} requires memory.{key}={required!r}.")
+
+
 def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryConfig:
     if not isinstance(memory_table.get("sharq_activation_decomp", False), bool):
         raise ConfigError("memory.sharq_activation_decomp must be a boolean.")
@@ -5359,6 +5419,9 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         "moe_autotune_warmup_rows",
         "moe_gemm_backend",
         "moe_gemm_backend_forward",
+        "frozen_weight_backward_precision",
+        "moe_permutation_elision",
+        "moe_tile_skip_null_experts",
         "moe_gemm_backend_dx",
         "moe_gemm_backend_dw",
         "sharq_activation_decomp",
@@ -5645,6 +5708,9 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         moe_gemm_backend_forward=str(
             memory_table.get("moe_gemm_backend_forward", "")
         ),
+        frozen_weight_backward_precision=memory_table.get("frozen_weight_backward_precision", "bf16"),
+        moe_permutation_elision=memory_table.get("moe_permutation_elision", False),
+        moe_tile_skip_null_experts=memory_table.get("moe_tile_skip_null_experts", False),
         moe_gemm_backend_dx=str(memory_table.get("moe_gemm_backend_dx", "")),
         moe_gemm_backend_dw=str(memory_table.get("moe_gemm_backend_dw", "")),
         sharq_activation_decomp=memory_table.get("sharq_activation_decomp", False),

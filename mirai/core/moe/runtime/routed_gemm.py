@@ -62,6 +62,9 @@ class RoutedGroupLayout:
     group_count: int
     provider_mapping: tuple[str, ...] = ("expert",)
 
+    def group_counts(self) -> torch.Tensor:
+        return torch.diff(self.boundaries, prepend=self.boundaries.new_zeros(1)).long()
+
     def validate(
         self,
         *,

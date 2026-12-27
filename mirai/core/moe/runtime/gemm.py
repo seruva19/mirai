@@ -50,7 +50,7 @@ except ModuleNotFoundError:  # pragma: no cover - torch-less static analysis
 
 MOE_GEMM_BACKENDS = (
     "auto", "bmm", "persistent", "torch_grouped", "deepgemm_fp8",
-    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120", "w4a16_triton", "sm120_fp8_dx",
+    "scaled_mm_fp8", "scaled_mm_fp4", "triton_nf4_w4a16", "grouped_fp8_fp4_ref", "sm120_grouped_fp8_fp4", "sm120_flashinfer_mxfp8_mxfp4", "sm120_flashinfer_nvfp4", "sharq_nvfp4_sm120", "sharq_nvfp4_dense_sm120", "sharq_nvfp4_sparse_triton_sm120", "sharq_nvfp4_cusparselt_sm120", "w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx",
 )
 FORWARD_ONLY_BACKENDS = frozenset({
     "deepgemm_fp8",
@@ -66,7 +66,7 @@ FORWARD_ONLY_BACKENDS = frozenset({
     "sharq_nvfp4_sparse_triton_sm120",
     "sharq_nvfp4_cusparselt_sm120",
 })
-DX_ONLY_BACKENDS = frozenset({"w4a16_triton", "sm120_fp8_dx"})
+DX_ONLY_BACKENDS = frozenset({"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"})
 MOE_GEMM_ROLES = ("forward", "dx", "dw")
 
 _DX_KERNEL_CALL_COUNTS: dict[str, int] = {}
@@ -387,6 +387,13 @@ def probe_backend(name: str, *, device=None) -> BackendProbe:
                 f"SM{capability[0]}{capability[1]}",
             )
         return BackendProbe(name, True, "DeepGEMM M-grouped block-scaled FP8")
+    if name == "sm120_nvfp4_dx":
+        fp8 = probe_backend("sm120_fp8_dx", device=device)
+        if not fp8.available:
+            return BackendProbe(name, False, fp8.reason)
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            return BackendProbe(name, False, "SM120 NVFP4 requires PyTorch packed E2M1 support")
+        return BackendProbe(name, True, "SM120 NVFP4 scaled matmul")
     if name == "sm120_fp8_dx":
         if not callable(getattr(torch, "_scaled_mm", None)) or not hasattr(torch, "float8_e4m3fn"):
             return BackendProbe(name, False, "sm120_fp8_dx requires PyTorch FP8 scaled matmul")

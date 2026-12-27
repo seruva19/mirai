@@ -104,6 +104,20 @@ from .linear import (
 logger = logging.getLogger(__name__)
 
 
+def _reject_scaled_dx(dx_backend: str) -> None:
+    formats = "NVFP4" if dx_backend == "sm120_nvfp4_dx" else "FP8 or NVFP4"
+    raise RuntimeError(
+        f"memory.moe_gemm_backend_dx={dx_backend!r} requires {formats} frozen weights with a supported forward backend."
+    )
+
+
+def _scaled_dequant_backward(forward_backend):
+    from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+    return (forward_backend in {"auto", "bmm"}
+            and get_active_moe_optimization_policy().frozen_weight_backward_precision != "bf16")
+
+
 def _reject_gated_mlp_other_entry() -> None:
     from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
 
@@ -1516,7 +1530,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         backend = resolve_moe_gemm_backend("forward", device=x.device)
         dx_backend = resolve_moe_gemm_backend("dx", device=x.device)
         if backend == "deepgemm_fp8":
-            if dx_backend == "sm120_fp8_dx":
+            if dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
                 raise RuntimeError("memory.moe_gemm_backend_dx='sm120_fp8_dx' is not supported with deepgemm_fp8.")
             from ..quantization.deepgemm_fp8 import (
                 deepgemm_blockwise_fp8_batched_linear,
@@ -2300,17 +2314,21 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 "memory.moe_gemm_backend_dx='w4a16_triton' requires NVFP4 frozen weights with "
                 "scaled_mm_fp4, sm120_flashinfer_nvfp4, sm120_grouped_fp8_fp4, or grouped_fp8_fp4_ref forward."
             )
-        if dx_backend == "sm120_fp8_dx":
-            valid_fp8 = self._quant_format in BLOCKWISE_FP8_FORMATS and forward_backend in {"auto", "bmm", "scaled_mm_fp8"}
+        if dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
+            valid_fp8 = (
+                dx_backend == "sm120_fp8_dx"
+                and self._quant_format in BLOCKWISE_FP8_FORMATS
+                and forward_backend in {"auto", "bmm", "scaled_mm_fp8"}
+            )
             valid_nvfp4 = (
                 native_quantized
                 and self._quant_format == "nvfp4"
                 and forward_backend in {"scaled_mm_fp4", "sm120_flashinfer_nvfp4", "sm120_grouped_fp8_fp4", "grouped_fp8_fp4_ref"}
             )
+            if self._quant_format == "nvfp4" and _scaled_dequant_backward(forward_backend):
+                valid_nvfp4 = True
             if not (valid_fp8 or valid_nvfp4):
-                raise RuntimeError(
-                    "memory.moe_gemm_backend_dx='sm120_fp8_dx' requires FP8 or NVFP4 frozen weights with a supported forward backend."
-                )
+                _reject_scaled_dx(dx_backend)
         from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
         if get_active_moe_optimization_policy().moe_dispatch_counting_sort and (
             chunk_size <= 1 or self._whitening_calibration_observer is not None
@@ -2988,7 +3006,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
 
         forward_backend = resolve_moe_gemm_backend("forward", device=tokens.device)
         dx_backend = resolve_moe_gemm_backend("dx", device=tokens.device)
-        if dx_backend in {"w4a16_triton", "sm120_fp8_dx"}:
+        if dx_backend in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"}:
             if self._quant_format != "nvfp4":
                 raise RuntimeError(f"memory.moe_gemm_backend_dx={dx_backend!r} requires NVFP4 frozen weights.")
             if policy.sharq_activation_decomp or policy.quant_grid_rotation_mode != "off":
@@ -3054,7 +3072,7 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 self._microscaling_meta[key],
                 self._nvfp4_scale_rule if self._quant_format == "nvfp4" else "standard",
             )
-            if dx_backend in {"w4a16_triton", "sm120_fp8_dx"}:
+            if dx_backend in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"}:
                 act_quant = "nvfp4" if forward_backend == "sm120_flashinfer_nvfp4" else "fp8_e4m3"
                 result = sm120_grouped_forward_w4a16_backward(
                     inputs,
@@ -4469,14 +4487,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 "memory.moe_gemm_backend_dx='w4a16_triton' in batched expert execution requires "
                 "NVFP4 frozen weights with memory.moe_gemm_backend_forward='scaled_mm_fp4'."
             )
-        if dx_backend == "sm120_fp8_dx" and not (
-            (self._quant_format == "nvfp4" and forward_backend == "scaled_mm_fp4")
-            or self._quant_format in BLOCKWISE_FP8_FORMATS
+        if dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"} and not (
+            (self._quant_format == "nvfp4" and (forward_backend == "scaled_mm_fp4" or _scaled_dequant_backward(forward_backend)))
+            or (dx_backend == "sm120_fp8_dx" and self._quant_format in BLOCKWISE_FP8_FORMATS)
         ):
-            raise RuntimeError(
-                "memory.moe_gemm_backend_dx='sm120_fp8_dx' in batched expert execution requires "
-                "FP8 or NVFP4 (with scaled_mm_fp4) frozen weights."
-            )
+            _reject_scaled_dx(dx_backend)
         if self._quant_format == "nf4" and forward_backend == "triton_nf4_w4a16":
             output = self._native_nf4_batched(key, x, active)
         elif self._quant_format in {"nvfp4", "mxfp4"} and forward_backend == "scaled_mm_fp4":
@@ -4517,14 +4532,11 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 "memory.moe_gemm_backend_dx='w4a16_triton' in batched expert execution requires "
                 "NVFP4 frozen weights with memory.moe_gemm_backend_forward='scaled_mm_fp4'."
             )
-        if dx_backend == "sm120_fp8_dx" and not (
-            (self._quant_format == "nvfp4" and forward_backend == "scaled_mm_fp4")
-            or self._quant_format in BLOCKWISE_FP8_FORMATS
+        if dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"} and not (
+            (self._quant_format == "nvfp4" and (forward_backend == "scaled_mm_fp4" or _scaled_dequant_backward(forward_backend)))
+            or (dx_backend == "sm120_fp8_dx" and self._quant_format in BLOCKWISE_FP8_FORMATS)
         ):
-            raise RuntimeError(
-                "memory.moe_gemm_backend_dx='sm120_fp8_dx' in batched expert execution requires "
-                "FP8 or NVFP4 (with scaled_mm_fp4) frozen weights."
-            )
+            _reject_scaled_dx(dx_backend)
         if self._quant_format == "nf4" and forward_backend == "triton_nf4_w4a16":
             out_a = self._native_nf4_batched(key_a, x, active)
             out_b = self._native_nf4_batched(key_b, x, active)

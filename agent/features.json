@@ -3405,6 +3405,39 @@
       "promotion_evidence": ""
     },
     {
+      "name": "fused_dit_triton",
+      "kind": "training_policy",
+      "status": "experimental",
+      "owner": "mirai/core/models/fused_dit_triton.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "fused_swiglu"
+      ],
+      "config_keys": [
+        "training.fused_dit_block"
+      ],
+      "disabled_config": {
+        "training.fused_dit_block": false
+      },
+      "contract_paths": [
+        "tests/test_fused_dit_triton.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/fused_dit_triton.py",
+      "readme_claim": "Fused Triton DiT layers",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2212.09748",
+      "promotion_evidence": ""
+    },
+    {
       "name": "fused_dual_gemm_gated_moe",
       "kind": "compressed_weight",
       "status": "experimental",
@@ -9131,6 +9164,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "scatter_tile_skip_moe",
+      "kind": "moe_policy",
+      "status": "experimental",
+      "owner": "mirai/core/moe/runtime/triton_scatter_tile_skip_moe.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "gradients",
+        "documentation"
+      ],
+      "symbols": [
+        "scatter_tile_skip_moe"
+      ],
+      "config_keys": [
+        "memory.moe_permutation_elision",
+        "memory.moe_tile_skip_null_experts"
+      ],
+      "disabled_config": {
+        "memory.moe_permutation_elision": false,
+        "memory.moe_tile_skip_null_experts": false
+      },
+      "contract_paths": [
+        "tests/test_scatter_tile_skip_moe.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/runtime/triton_scatter_tile_skip_moe.py",
+      "readme_claim": "ScatterMoE permutation elision",
+      "readme_claims": [],
+      "provenance": "https://arxiv.org/abs/2403.08245",
+      "promotion_evidence": ""
+    },
+    {
       "name": "scheduled_balance_loss_relaxation",
       "kind": "moe_policy",
       "status": "experimental",
@@ -9875,6 +9944,42 @@
       "promotion_evidence": ""
     },
     {
+      "name": "sm120_scaled_mm_backward",
+      "kind": "compressed_weight",
+      "status": "experimental",
+      "owner": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "reference_parity",
+        "gradients",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "sm120_nvfp4_dx_scaled_mm"
+      ],
+      "config_keys": [
+        "memory.frozen_weight_backward_precision"
+      ],
+      "disabled_config": {
+        "memory.frozen_weight_backward_precision": "bf16"
+      },
+      "contract_paths": [
+        "tests/test_sm120_scaled_mm_backward.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/quantization/sm120_fp8_dx.py",
+      "readme_claim": "Native FP8 or NVFP4 input gradients",
+      "readme_claims": [],
+      "provenance": "https://github.com/pytorch/pytorch",
+      "promotion_evidence": ""
+    },
+    {
       "name": "solo_4_2bit_selected_expert_optimizer_state",
       "kind": "adapter",
       "status": "experimental",
@@ -10096,6 +10201,43 @@
       "readme_claim": "Sparse-only residual expert lookahead",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "sparse_video_attention_train",
+      "kind": "training_policy",
+      "status": "experimental",
+      "owner": "mirai/core/models/block_sparse_video_attention.py",
+      "check": "inference",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "documentation"
+      ],
+      "symbols": [
+        "sparse_video_attention_train"
+      ],
+      "config_keys": [
+        "training.sparse_video_attention_train_mode",
+        "training.sparse_video_attention_density",
+        "training.sla_linear_weight"
+      ],
+      "disabled_config": {
+        "training.sparse_video_attention_train_mode": "none",
+        "training.sparse_video_attention_density": 0.25,
+        "training.sla_linear_weight": 0.05
+      },
+      "contract_paths": [
+        "tests/test_sparse_video_attention_train.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/block_sparse_video_attention.py",
+      "readme_claim": "Radial and SLA video attention",
+      "readme_claims": [],
+      "provenance": "https://github.com/thu-ml/SLA",
       "promotion_evidence": ""
     },
     {

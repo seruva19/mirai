@@ -18,6 +18,9 @@ _HOT_CACHE = {
 }
 _ROOFLINE = {"expert_cpu_offload_policy": "roofline", "expert_cpu_roofline_profile_path": "cpu.json"}
 _NON_DEFAULT_POLICY_VALUES = {
+    "moe_permutation_elision": {"moe_permutation_elision": True},
+    "moe_tile_skip_null_experts": {"moe_tile_skip_null_experts": True},
+    "frozen_weight_backward_precision": {"frozen_weight_backward_precision": "fp8_scaled_mm"},
     "expert_device_cache_hysteresis_ratio": {
         "expert_device_cache_gib": 1.0,
         "expert_device_cache_policy": "routing_frequency",

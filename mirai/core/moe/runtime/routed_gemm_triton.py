@@ -1099,6 +1099,21 @@ def routed_projection(
     gather_rows: torch.Tensor | None = None,
     scatter_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    from .specs import get_active_moe_optimization_policy
+
+    policy = get_active_moe_optimization_policy()
+    if policy.moe_permutation_elision or policy.moe_tile_skip_null_experts:
+        from .triton_scatter_tile_skip_moe import indexed_projection
+
+        rows = len(gather_rows) if gather_rows is not None else len(activation)
+        indices = torch.arange(rows, device=activation.device)
+        return indexed_projection(
+            activation, weight.mT, indices if gather_rows is None else gather_rows,
+            indices if scatter_rows is None else scatter_rows, activation.new_ones(rows),
+            torch.diff(boundaries, prepend=boundaries.new_zeros(1)).long(), rows,
+            skip=policy.moe_tile_skip_null_experts, elide=policy.moe_permutation_elision,
+            unique=gather_rows is None,
+        )
     from .routed_gemm_ops import routed_projection_op
 
     empty = torch.empty(0, dtype=torch.int64, device=activation.device)
@@ -1159,6 +1174,18 @@ def routed_weighted_projection(
         torch._assert_async(
             torch.all((assignment_to_token >= 0) & (assignment_to_token < token_rows)),
             "assignment_to_token contains an out-of-range token index",
+        )
+    from .specs import get_active_moe_optimization_policy
+
+    policy = get_active_moe_optimization_policy()
+    if policy.moe_permutation_elision or policy.moe_tile_skip_null_experts:
+        from .triton_scatter_tile_skip_moe import indexed_projection
+
+        return indexed_projection(
+            activation, weight.mT, torch.arange(rows, device=activation.device),
+            assignment_to_token[grouped_to_assignment], coefficients.flatten()[grouped_to_assignment],
+            torch.diff(boundaries, prepend=boundaries.new_zeros(1)).long(), token_rows,
+            skip=policy.moe_tile_skip_null_experts, unique=True,
         )
     from .routed_gemm_ops import routed_weighted_projection_op
 

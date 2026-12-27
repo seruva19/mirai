@@ -277,6 +277,9 @@ class MoEOptimizationPolicy:
     moe_dispatch_counting_sort: bool = False
     moe_gemm_backend: str = "auto"
     moe_gemm_backend_forward: str = ""
+    frozen_weight_backward_precision: str = "bf16"
+    moe_permutation_elision: bool = False
+    moe_tile_skip_null_experts: bool = False
     moe_gemm_backend_dx: str = ""
     moe_gemm_backend_dw: str = ""
     sharq_activation_decomp: bool = False
@@ -347,6 +350,13 @@ class MoEOptimizationPolicy:
         gemm_backend = normalize_moe_gemm_backend(self.moe_gemm_backend)
         gemm_forward = normalize_moe_gemm_role_backend(self.moe_gemm_backend_forward)
         gemm_dx = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dx)
+        if self.frozen_weight_backward_precision != "bf16":
+            target = {"fp8_scaled_mm": "sm120_fp8_dx", "nvfp4_scaled_mm": "sm120_nvfp4_dx"}.get(
+                self.frozen_weight_backward_precision
+            )
+            if target is None or gemm_dx not in ("", "auto", target):
+                raise ValueError("Invalid frozen_weight_backward_precision or conflicting moe_gemm_backend_dx.")
+            gemm_dx = target
         gemm_dw = normalize_moe_gemm_role_backend(self.moe_gemm_backend_dw)
         from .gemm import DX_ONLY_BACKENDS
 
@@ -606,6 +616,9 @@ class MoEOptimizationPolicy:
             moe_gemm_backend_forward=getattr(
                 memory, "moe_gemm_backend_forward", ""
             ),
+            frozen_weight_backward_precision=getattr(memory, "frozen_weight_backward_precision", "bf16"),
+            moe_permutation_elision=getattr(memory, "moe_permutation_elision", False),
+            moe_tile_skip_null_experts=getattr(memory, "moe_tile_skip_null_experts", False),
             moe_gemm_backend_dx=getattr(memory, "moe_gemm_backend_dx", ""),
             moe_gemm_backend_dw=getattr(memory, "moe_gemm_backend_dw", ""),
             sharq_activation_decomp=bool(getattr(memory, "sharq_activation_decomp", False)),

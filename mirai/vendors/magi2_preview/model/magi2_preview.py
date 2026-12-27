@@ -639,6 +639,21 @@ class MultiModalityRMSNorm(nn.Module):
     def forward(
         self, x: torch.Tensor, modality_dispatcher: Optional[ModalityDispatcher] = None
     ) -> torch.Tensor:
+        if getattr(self, "_mirai_fused_dit", False):
+            from mirai.core.models.fused_dit_triton import fused_rmsnorm_adaln_modulate
+
+            def norm(t, w):
+                return fused_rmsnorm_adaln_modulate(
+                    t.float(), w.view(self.num_patterns, self.dim) + 1, None, None, eps=self.eps
+                ).to(self.out_dtype or x.dtype)
+
+            weight = self._weight_for_compute()
+            if self.num_modality == 1:
+                return norm(x, weight)
+            pieces = modality_dispatcher.dispatch(x)
+            return modality_dispatcher.undispatch(*[
+                norm(t, w) for t, w in zip(pieces, weight.chunk(self.num_modality), strict=True)
+            ])
         target_dtype = self.out_dtype
 
         if self.num_modality > 1:

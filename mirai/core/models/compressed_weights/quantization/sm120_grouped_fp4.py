@@ -870,7 +870,7 @@ def sm120_grouped_forward_w4a16_backward(
     if activation_quant not in {"fp8_e4m3", "nvfp4"}:
         raise ValueError("activation_quant must be fp8_e4m3 or nvfp4.")
     dx_choice = str(dx_backend or "w4a16_triton").strip().lower()
-    if dx_choice not in {"w4a16_triton", "sm120_fp8_dx"}:
+    if dx_choice not in {"w4a16_triton", "sm120_fp8_dx", "sm120_nvfp4_dx"}:
         raise ValueError("dx_backend must be w4a16_triton or sm120_fp8_dx.")
     training = torch.is_grad_enabled() and inputs.requires_grad
     if training and not allow_training_forward:
@@ -878,7 +878,7 @@ def sm120_grouped_forward_w4a16_backward(
     if training and backward_w4a16_fn is None:
         if payload is None or boundaries is None:
             raise ValueError("SM120 training requires packed payloads or an exact W4A16 backward callback.")
-        if dx_choice == "sm120_fp8_dx":
+        if dx_choice in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
             from .sm120_fp8_dx import sm120_grouped_fp8_dx_nvfp4
 
             def backward_w4a16_fn(grad_output):
@@ -886,7 +886,7 @@ def sm120_grouped_forward_w4a16_backward(
                     raise RuntimeError(
                         f"sm120_fp8_dx grouped backward requires NVFP4 weights, got {payload.meta.format!r}."
                     )
-                return sm120_grouped_fp8_dx_nvfp4(grad_output, payload, boundaries, native=True)
+                return sm120_grouped_fp8_dx_nvfp4(grad_output, payload, boundaries, native=True, dx_backend=dx_choice)
         else:
             from mirai.core.moe.runtime.gemm import record_dx_kernel_call
             from .grouped_fp4_triton import grouped_fp4_projection

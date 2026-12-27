@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
+    from mirai.core.models.block_sparse_video_attention import SparseVideoAttentionTrainPolicy
     from mirai.core.models.nvfp4_sparse_attention import VSQARequest
 
 try:  # torch>=2.3
@@ -653,6 +654,9 @@ def dispatch_attention(
     lazy_sparse_backward: Any | None = None,
     training: bool = False,
     vsqa: VSQARequest | None = None,
+    grid_thw: tuple[int, int, int] | None = None,
+    sparse_video_attention_train_policy: SparseVideoAttentionTrainPolicy | None = None,
+    cu_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute attention for BSHD tensors through one explicit backend contract."""
     name = normalize_attention_backend(backend)
@@ -689,6 +693,14 @@ def dispatch_attention(
         return function(query, key, value, policy=_lowbit_policy(name, vsqa=vsqa), attn_mask=attn_mask)
     if vsqa is not None:
         raise ValueError("VSQA request requires the nvfp4_vsqa backend")
+    policy = sparse_video_attention_train_policy
+    if training and self_attention and policy is not None and (policy.mode != "none" or cu_seqlens is not None):
+        if name != "auto" or lazy_sparse_backward is not None:
+            raise ValueError("Sparse training requires automatic attention without lazy sparse backward")
+        from .block_sparse_video_attention import sparse_video_attention_train
+
+        return sparse_video_attention_train(query, key, value, policy=policy, grid_thw=grid_thw,
+                                            attn_mask=attn_mask, cu_seqlens=cu_seqlens)
     if name == "open_vc":
         if lazy_sparse_backward is not None:
             raise ValueError("Open-VC does not support lazy sparse backward")

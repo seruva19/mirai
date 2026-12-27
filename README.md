@@ -120,6 +120,9 @@ configuration and compatibility rules are documented in
 
 #### Attention & Kernels
 
+- **Fused Triton DiT layers** — Opt-in normalization and AdaLN modulation, Q/K rotary transforms and SwiGLU on compatible paths. [(DiT)](https://arxiv.org/abs/2212.09748) [(RoFormer)](https://arxiv.org/abs/2104.09864)
+- **Native FP8 or NVFP4 input gradients** — Set `memory.frozen_weight_backward_precision` to select scaled matrix multiplication for compressed weights on SM120. [(PyTorch)](https://github.com/pytorch/pytorch)
+- **Radial and SLA video attention** — Video training on supported families can restrict self-attention to symmetric spatial and temporal neighborhoods. SLA mixes in normalized linear attention. [(Radial)](https://github.com/mit-han-lab/radial-attention) [(SLA)](https://github.com/thu-ml/SLA)
 - **Capability-gated attention backends** — Shared registry for PyTorch SDPA, cuDNN/Flash Attention, and optional FA3/FA4 kernels with fail-closed capability checks. [(FA3 repo)](https://github.com/Dao-AILab/flash-attention/tree/main/hopper) [(FA4 paper)](https://arxiv.org/abs/2603.05451) [(FA4 repo)](https://github.com/Dao-AILab/flash-attention)
 - **Modular attention selector reference** — Optional PARK, GSRS, iCATS, WEST, MC-Sparse, PSA, and EG-Sparse selectors for bounded inference on supported families. [(AB)](https://arxiv.org/abs/2610.39663) [(HVA)](https://arxiv.org/abs/2607.03012) [(SPADE)](https://arxiv.org/abs/2608.03335) [(paper)](https://arxiv.org/abs/2609.38978) [(paper)](https://arxiv.org/abs/2610.21129) [(paper)](https://arxiv.org/abs/2610.11302) [(paper)](https://arxiv.org/abs/2606.23019) [(paper)](https://arxiv.org/abs/2610.06801) [(paper)](https://arxiv.org/abs/2609.37001) [(paper)](https://arxiv.org/abs/2610.14672)
 - **Open-VC attention backend** — Opt-in backend for a supported dense self-attention path (experimental). [(repo)](https://github.com/MachGen/open-vc-attention)
@@ -288,6 +291,7 @@ configuration and compatibility rules are documented in
 
 #### Grouped GEMM & Kernels
 
+- **ScatterMoE permutation elision** — Indexed expert projections support compact null-aware tile schedules. [(ScatterMoE)](https://arxiv.org/abs/2403.08245)
 - **Provider-declared expert execution** — Model providers declare expert tensor names, projection roles, activation, and combiner for shared compressed execution.
 - **Vectorized token-choice dispatch** — Stably groups tokens by selected expert and restores original order without dense expert execution.
 - **On-device dispatch preprocessing** — Builds counts, offsets, and stable token order on device to reduce route-dependent host synchronization.

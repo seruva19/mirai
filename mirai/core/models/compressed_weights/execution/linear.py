@@ -110,11 +110,29 @@ if torch is not None:
             return dx.reshape(*grad_output.shape[:-1], columns).to(ctx.input_dtype), None
 
 
+    def _expert_dx(dy, weight, precision):
+        if precision == "bf16":
+            return torch.bmm(dy, weight) if weight.ndim == 3 else dy @ weight
+        from ..quantization.sm120_fp8_dx import sm120_fp8_dx_from_dense_weight, sm120_nvfp4_dx_scaled_mm
+
+        kernel = sm120_nvfp4_dx_scaled_mm if precision == "nvfp4_scaled_mm" else sm120_fp8_dx_from_dense_weight
+        if weight.ndim == 2:
+            return kernel(dy, weight, native=True)
+        return torch.stack([kernel(g, w, native=True) for g, w in zip(dy, weight, strict=True)])
+
+
+    def _backward_precision():
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        return get_active_moe_optimization_policy().frozen_weight_backward_precision
+
+
     class _FrozenNVFP4Fp8DxLinear(torch.autograd.Function):
         """Weight-only NVFP4 forward with SM120 FP8 dX backward (decode + N-axis requant)."""
 
         @staticmethod
-        def forward(ctx, x, owner):
+        def forward(ctx, x, owner, dx_backend):
+            ctx.dx_backend = dx_backend
             weight = owner._materialize_weight(dtype=x.dtype, device=x.device)
             output = F.linear(x, weight)
             ctx.owner = owner
@@ -132,9 +150,9 @@ if torch is not None:
                 owner.weight_mx_scale,
                 owner.weight_mx_global,
                 owner._microscaling_meta,
-                native=True,
+                native=True, dx_backend=ctx.dx_backend,
             )
-            return dx.to(ctx.input_dtype), None
+            return dx.to(ctx.input_dtype), None, None
 
 
     class _FrozenDequantExpertLinear(torch.autograd.Function):
@@ -145,6 +163,7 @@ if torch is not None:
             output = x @ weight.transpose(-2, -1)
             ctx.owner = owner
             ctx.key = str(key)
+            ctx.precision = _backward_precision()
             ctx.expert_idx = int(expert_idx)
             ctx.input_dtype = x.dtype
             return output
@@ -157,7 +176,7 @@ if torch is not None:
                 dtype=ctx.input_dtype,
                 device=grad_output.device,
             )
-            grad_input = grad_output.to(dtype=ctx.input_dtype) @ weight
+            grad_input = _expert_dx(grad_output.to(dtype=ctx.input_dtype), weight, ctx.precision)
             return grad_input, None, None, None, None
 
 
@@ -179,6 +198,7 @@ if torch is not None:
             )
             output = torch.bmm(x, weight.transpose(-2, -1))
             ctx.owner = owner
+            ctx.precision = _backward_precision()
             ctx.key = key
             ctx.expert_indices = expert_indices
             ctx.weight_dtype = x.dtype
@@ -197,7 +217,7 @@ if torch is not None:
                 dtype=ctx.weight_dtype,
                 device=grad_output.device,
             )
-            grad_input = torch.bmm(grad_output.to(dtype=ctx.weight_dtype), weight)
+            grad_input = _expert_dx(grad_output.to(dtype=ctx.weight_dtype), weight, ctx.precision)
             return grad_input, None, None, None
 
 
@@ -277,6 +297,7 @@ if torch is not None:
             out_a = torch.bmm(x, weight_a.transpose(-2, -1))
             out_b = torch.bmm(x, weight_b.transpose(-2, -1))
             ctx.owner = owner
+            ctx.precision = _backward_precision()
             ctx.key_a = key_a
             ctx.key_b = key_b
             ctx.expert_indices = expert_indices
@@ -297,9 +318,9 @@ if torch is not None:
                 dtype=ctx.weight_dtype,
                 device=grad_out_a.device,
             )
-            grad_input = torch.bmm(
-                grad_out_a.to(dtype=ctx.weight_dtype), weight_a
-            ) + torch.bmm(grad_out_b.to(dtype=ctx.weight_dtype), weight_b)
+            grad_input = _expert_dx(
+                grad_out_a.to(dtype=ctx.weight_dtype), weight_a, ctx.precision
+            ) + _expert_dx(grad_out_b.to(dtype=ctx.weight_dtype), weight_b, ctx.precision)
             return grad_input, None, None, None, None
 
     class _FrozenCachedFP8BatchedLinear(torch.autograd.Function):
@@ -946,6 +967,8 @@ class CompressedLinear(nn.Module):
                 raise RuntimeError(
                     "memory.moe_gemm_backend_dx='w4a16_triton' requires CUDA FP16 or BF16 activations."
                 )
+        elif dx_backend == "sm120_nvfp4_dx" and self._quant_format != "nvfp4":
+            raise RuntimeError("NVFP4 scaled backward requires NVFP4 frozen weights.")
         elif dx_backend == "sm120_fp8_dx":
             if self._quant_format not in {"fp8", "nvfp4"}:
                 raise RuntimeError(
@@ -979,8 +1002,8 @@ class CompressedLinear(nn.Module):
                 output = _FrozenNVFP4W4A16DxLinear.apply(x, self)
                 bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
                 return output if bias is None else output + bias
-            if self._quant_format == "nvfp4" and dx_backend == "sm120_fp8_dx":
-                output = _FrozenNVFP4Fp8DxLinear.apply(x, self)
+            if self._quant_format == "nvfp4" and dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
+                output = _FrozenNVFP4Fp8DxLinear.apply(x, self, dx_backend)
                 bias = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
                 return output if bias is None else output + bias
         if self._quant_format in BLOCKWISE_FP8_FORMATS:

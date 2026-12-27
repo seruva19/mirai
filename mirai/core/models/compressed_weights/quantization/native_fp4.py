@@ -117,13 +117,13 @@ class _NativeFP4Linear(torch.autograd.Function):
             )
             record_dx_kernel_call("w4a16_triton")
             return dx.reshape(*grad_output.shape[:-1], columns).to(ctx.dtype), None, None, None, None, None, None
-        if ctx.dx_backend == "sm120_fp8_dx":
+        if ctx.dx_backend in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
             if ctx.meta.format != "nvfp4":
                 raise RuntimeError("memory.moe_gemm_backend_dx='sm120_fp8_dx' on FP4 requires NVFP4 weights.")
             from .sm120_fp8_dx import sm120_fp8_dx_nvfp4
 
             dx = sm120_fp8_dx_nvfp4(
-                grad_output, codes, scales, global_scale, ctx.meta, native=True
+                grad_output, codes, scales, global_scale, ctx.meta, native=True, dx_backend=ctx.dx_backend
             )
             return dx.to(ctx.dtype), None, None, None, None, None, None
         weight = dequantize_microscaling(
@@ -155,10 +155,10 @@ def native_fp4_linear(
         dx_status = probe_backend("w4a16_triton", device=x.device)
         if not dx_status.available:
             raise RuntimeError(dx_status.reason)
-    elif dx_choice == "sm120_fp8_dx":
+    elif dx_choice in {"sm120_fp8_dx", "sm120_nvfp4_dx"}:
         if meta.format != "nvfp4":
             raise RuntimeError("memory.moe_gemm_backend_dx='sm120_fp8_dx' on FP4 requires NVFP4 frozen weights.")
-        dx_status = probe_backend("sm120_fp8_dx", device=x.device)
+        dx_status = probe_backend(dx_choice, device=x.device)
         if not dx_status.available:
             raise RuntimeError(dx_status.reason)
     if meta.format == "mxfp4" and (not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] != 12) and not (

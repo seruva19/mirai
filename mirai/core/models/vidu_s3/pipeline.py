@@ -224,6 +224,8 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             "standard",
         }
         self._apply_pending_adapter()
+        if self._fused_dit_policy is not None:
+            self.configure_fused_dit_block(self._fused_dit_policy)
 
     def _apply_pending_adapter(self) -> None:
         if (

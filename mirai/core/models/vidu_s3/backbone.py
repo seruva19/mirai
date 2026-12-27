@@ -750,6 +750,12 @@ class _FinalLayer(nn.Module):
             modulation = self.table[table_index].expand(condition.shape[0], -1)
         else:
             modulation = self.adaln_modulation(condition)
+        if getattr(self, "_mirai_fused_dit", False):
+            from mirai.core.models.fused_dit_triton import fused_rmsnorm_adaln_modulate
+
+            return self.linear(fused_rmsnorm_adaln_modulate(
+                x, None, _select_condition(modulation, selector), None
+            ))
         scale = 1 + _select_condition(modulation, selector)
         return self.linear(_rms_norm(x) * scale)
 

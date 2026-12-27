@@ -203,6 +203,12 @@ class LingBotVideoRMSNorm(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, *, bf16_fastmath: bool = False
     ) -> torch.Tensor:
+        if getattr(self, "_mirai_fused_dit", False) and not bf16_fastmath:
+            from mirai.core.models.fused_dit_triton import fused_rmsnorm_adaln_modulate
+
+            return fused_rmsnorm_adaln_modulate(
+                hidden_states, self.weight, None, None, eps=self.variance_epsilon
+            )
         input_dtype = hidden_states.dtype
         if bf16_fastmath:
             # Opt-in eval fast-math: keep the whole normalization in the input
@@ -477,6 +483,14 @@ class LingBotVideoAttention(nn.Module):
             with torch.cuda.device(q.device), torch.amp.autocast("cuda", enabled=False):
                 q, k = _flashinfer_grid_qk(q, k, v, rotary_emb, qk_rope_grid,
                                            self.norm_q, self.norm_k)
+        elif getattr(self, "_mirai_fused_dit", False) and not fastmath:
+            from mirai.core.models.fused_dit_triton import fused_qk_norm_3d_mrope
+
+            q, k = fused_qk_norm_3d_mrope(
+                q, k, self.norm_q.weight, self.norm_k.weight,
+                rotary_emb.real.unsqueeze(2), rotary_emb.imag.unsqueeze(2),
+                eps=self.norm_q.variance_epsilon,
+            )
         else:
             q = apply_rotary_emb(
                 self.norm_q(q, bf16_fastmath=fastmath), rotary_emb, bf16_fastmath=fastmath
@@ -530,7 +544,19 @@ class LingBotVideoAttention(nn.Module):
                 "and no packed, parallel, training, or competing attention policy."
             )
         sparse_out = None
-        if open_vc_selected:
+        train_policy = getattr(self, "_mirai_sparse_video_train_policy", None)
+        if self.training and train_policy is not None:
+            if (qk_rope_grid is None or parallel_config is not None or vsqa_context is not None
+                    or self._mirai_capture_received_attention or sparse_cache is not None
+                    or block_sparse_policy is not None or basa_policy is not None):
+                raise ValueError("Sparse video training requires a grid and no competing attention policy")
+            sparse_out = dispatch_attention(
+                q, k, v, attn_mask=attention_mask, backend=self.backend, training=True,
+                self_attention=True, grid_thw=qk_rope_grid.patches, lazy_sparse_backward=lazy_policy,
+                sparse_video_attention_train_policy=train_policy,
+                cu_seqlens=None if packed_indices is None else packed_indices["cu_seqlens_kv"],
+            )
+        elif open_vc_selected:
             out = dispatch_attention(
                 q, k, v, attn_mask=attention_mask, backend=self.backend,
                 self_attention=True, training=self.training,
@@ -720,6 +746,10 @@ class LingBotVideoMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x):
+        if getattr(self, "_mirai_fused_dit", False):
+            from mirai.core.models.fused_dit_triton import fused_swiglu
+
+            return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x)))
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -3856,7 +3886,9 @@ class LingBotVideoTransformer3DModel(nn.Module):
         for block in self.blocks:
             block._mirai_last_depth_selection = None
         qk_rope_grid = None
-        if (_runtime_options(self).inference_flashinfer_qk_rope and not self.training
+        if self.training and getattr(self, "_mirai_sparse_video_train_policy", None) is not None:
+            qk_rope_grid = LingBotVideoQKRopeGrid((gt, gh, gw), self.rope.axes_dims, self.rope.theta)
+        elif (_runtime_options(self).inference_flashinfer_qk_rope and not self.training
                 and not torch.is_grad_enabled() and not packed_batch and parallel_config is None):
             qk_rope_grid = LingBotVideoQKRopeGrid((gt, gh, gw), self.rope.axes_dims, self.rope.theta)
         vsqa_context = None

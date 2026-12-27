@@ -7,7 +7,10 @@ import math
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from mirai.core.models.block_sparse_video_attention import SparseVideoAttentionTrainPolicy
 
 from mirai.config.schema import MemoryConfig, ModelConfig, TrainingConfig
 from mirai.core.models.base import MemoryFeatureCapabilities
@@ -1448,6 +1451,11 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         set_lingbot_video_runtime_options(self.transformer, self._runtime_options)
         if self._refiner is not None and self._refiner.loaded:
             set_lingbot_video_runtime_options(self._refiner.transformer, self._runtime_options)
+
+    def configure_sparse_video_attention_train(self, policy: SparseVideoAttentionTrainPolicy) -> None:
+        for module in self.transformer.modules():
+            if module is self.transformer or isinstance(module, LingBotVideoAttention):
+                module._mirai_sparse_video_train_policy = policy if policy.mode != "none" else None
 
     def configure_lazy_sparse_backward(self, policy) -> None:
         from mirai.core.models.lazy_sparse_backward_attention import LazySparseBackwardPolicy
@@ -5725,6 +5733,8 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 raise ValueError("counting-sort dispatch cannot be combined with routed GEMM.")
         self._moe_optimization_policy = policy
         routed_mode = str(policy.moe_routed_gemm)
+        if policy.moe_permutation_elision or policy.moe_tile_skip_null_experts:
+            routed_mode = "triton"
         routed_backend = None
         if routed_mode != "disabled":
             failures = []

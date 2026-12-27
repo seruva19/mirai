@@ -41,6 +41,8 @@ def _with_defaults(payload: Any, defaults: dict[str, Any]) -> dict[str, Any]:
 
 _RESIDENCY_TRANSPORT_MEMORY_FIELDS: frozenset[str] = frozenset(
     {
+        "moe_permutation_elision",
+        "moe_tile_skip_null_experts",
         "hardware_policy",
         "weight_residency_strategy",
         "stream_disk_keep_blocks_resident",
@@ -91,6 +93,7 @@ _RESIDENCY_TRANSPORT_MEMORY_FIELDS: frozenset[str] = frozenset(
 
 _RESIDENCY_TRANSPORT_TRAINING_FIELDS: frozenset[str] = frozenset(
     {
+        "fused_dit_block",
         "blocks_to_swap",
         "block_swap_mode",
         "block_swap_backward",

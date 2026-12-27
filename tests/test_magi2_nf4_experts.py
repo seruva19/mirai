@@ -710,6 +710,7 @@ def test_dequantized_segment_layout_satisfies_the_grouped_precondition() -> None
 
 def test_quantized_storage_adds_exactly_four_consumed_policy_fields() -> None:
     assert _QUANTIZED_CONSUMED_POLICY_FIELDS - _CONSUMED_POLICY_FIELDS == {
+        "frozen_weight_backward_precision",
         "expert_weight_access",
         "expert_dequant_chunk_size",
         "quantize_experts_on_load",
@@ -725,6 +726,8 @@ def test_quantized_storage_adds_exactly_four_consumed_policy_fields() -> None:
 # experts are packed. The sweep is exhaustive by construction against the
 # dataclass, so a field added to the shared policy fails closed here.
 _QUANTIZED_NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
+    "moe_permutation_elision": {"moe_permutation_elision": True},
+    "moe_tile_skip_null_experts": {"moe_tile_skip_null_experts": True},
     "expert_device_cache_gib": {"expert_device_cache_gib": 1.0},
     "expert_device_cache_policy": {"expert_device_cache_policy": "routing_frequency"},
     "expert_transfer_profile_path": {"expert_transfer_profile_path": "transfer_profile.json"},
@@ -2717,9 +2720,35 @@ def test_magi2_native_fp4_sm120_matches_decoded_operands(fmt) -> None:
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.025)
 
 
+@pytest.fixture
+def packed_segment_source(monkeypatch, fmt, device):
+    """Build real double-quantized NF4 test data on hosts without a CUDA encoder."""
+    if fmt != "nf4" or device != "cpu" or torch.cuda.is_available():
+        return
+    from bitsandbytes import functional as bnb
+    from mirai.core.models.compressed_weights.quantization.quant import _Nf4Meta
+    from mirai.core.models.magi2_preview import quantized_experts
+
+    def encode(weight, *, blocksize):
+        packed, state = bnb.quantize_4bit(
+            weight.detach().bfloat16().contiguous(), blocksize=blocksize,
+            quant_type="nf4", compress_statistics=True,
+        )
+        nested = state.state2
+        fields = dict(packed=packed, absmax=state.absmax, nested_absmax=nested.absmax,
+                      offset=state.offset.reshape(()))
+        codes = dict(code=state.code, nested_code=nested.code)
+        meta = _Nf4Meta(blocksize=state.blocksize, nested_blocksize=nested.blocksize,
+                        nested_dtype=nested.dtype, weight_dtype=state.dtype)
+        return fields, codes, meta
+
+    monkeypatch.setattr(quantized_experts, "_nf4_quantize_2d", encode)
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @pytest.mark.parametrize("fmt,autograd", [("nf4", "segmented_recompute"), ("fp8", "standard")])
+@pytest.mark.usefixtures("packed_segment_source")
 def test_backward_oracle_records_first_expert_projection_once(tmp_path, device, fmt, autograd):
     from mirai.core.moe.runtime.training_prefetch import BackwardExpertOraclePrefetcher
 
@@ -2790,6 +2819,7 @@ def test_active_group_descriptor_compacts_once_without_dynamic_cuda_shapes(ids, 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("fmt,access", [("fp8", "active_group_dequant"), ("nf4", "chunked_dequant")])
+@pytest.mark.usefixtures("packed_segment_source")
 def test_ready_segments_restore_native_output_and_backward_order(tmp_path, monkeypatch, fmt, access, autograd, device):
     from types import SimpleNamespace
 
@@ -3197,6 +3227,7 @@ def _streamed_multihead(tmp_path, device, fmt, model):
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @pytest.mark.parametrize("fmt", ["fp8", "nf4"])
+@pytest.mark.usefixtures("packed_segment_source")
 def test_layerwise_segment_window(tmp_path, monkeypatch, device, fmt):
     from types import SimpleNamespace
     from mirai.core.models.magi2_preview.grouped_moe import attach_grouped_moe_backend
@@ -3277,6 +3308,7 @@ def test_layerwise_segment_window(tmp_path, monkeypatch, device, fmt):
     not torch.cuda.is_available(), reason="requires CUDA"))])
 @pytest.mark.parametrize("autograd", ["standard", "segmented_recompute"])
 @pytest.mark.parametrize("fmt,expert_lora", [("fp8", False), ("fp8", True), ("nf4", False)])
+@pytest.mark.usefixtures("packed_segment_source")
 def test_streamed_shared_experts_run_during_read_and_preserve_gradients(
     tmp_path, monkeypatch, device, autograd, fmt, expert_lora,
 ):

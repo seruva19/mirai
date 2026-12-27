@@ -82,6 +82,16 @@ class MultiModalityRMSNorm(nn.Module):
         self.num_modality, self.eps = num_modality, eps
 
     def forward(self, x, modality_dispatcher=None):
+        if getattr(self, "_mirai_fused_dit", False):
+            from mirai.core.models.fused_dit_triton import fused_rmsnorm_adaln_modulate
+
+            def norm(t, w):
+                return fused_rmsnorm_adaln_modulate(t, w + 1, None, None, eps=self.eps)
+
+            if self.num_modality == 1:
+                return norm(x, self.weight)
+            chunks = x.split(modality_dispatcher.group_size_cpu, 0)
+            return torch.cat([norm(t, w) for t, w in zip(chunks, self.weight.chunk(self.num_modality), strict=True)])
         floating = x.float()
         normalized = floating * torch.rsqrt(floating.square().mean(-1, keepdim=True) + self.eps)
         if self.num_modality == 1:

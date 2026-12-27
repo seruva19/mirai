@@ -9,6 +9,8 @@ Layout & numerical specification for ``dX [M, K] = dY [M, N] @ W [N, K]``:
 - ``dY`` is padded along ``N`` to a multiple of ``FP8_DX_BLOCK_SIZE = 128`` and
   along ``M`` to a multiple of ``FP8_DX_MM_ALIGN = 16`` (for native tensor-core
   ``torch._scaled_mm`` alignment on arbitrary/ragged group sizes).
+- Native dense BF16 operands fitting the packing budget use tensorwise E4M3
+  scales and one GEMM. Packed weights retain the tiled contract below.
 - Each ``1x128`` tile of ``dY`` is quantized online to FP8 E4M3 with per-tile
   FP32 scale ``amax.clamp(min=1e-12) / 448.0``.
 - Native execution runs tiled ``torch._scaled_mm(left_e4m3_rowmajor,
@@ -83,6 +85,52 @@ def _require_torch() -> None:
 
 def _pad_multiple(value: int, align: int) -> int:
     return ((int(value) + align - 1) // align) * align
+
+
+def probe_sm120_scaled_mm_backward_support(precision, *, device=None):
+    """Report device and dtype support independently of individual operand layouts."""
+    from mirai.core.moe.runtime.gemm import probe_backend
+
+    backends = {"fp8_scaled_mm": "sm120_fp8_dx", "nvfp4_scaled_mm": "sm120_nvfp4_dx"}
+    if precision not in backends:
+        raise RuntimeError(f"Unsupported SM120 backward precision {precision!r}.")
+    return probe_backend(backends[precision], device=device)
+
+
+def sm120_nvfp4_dx_scaled_mm(grad_output, weight_n_k, *, native=False):
+    """Reblock both operands along N, including the transposed frozen projection."""
+    from .microscaling_quant import dequantize_microscaling, quantize_microscaling
+
+    if native:
+        status = probe_sm120_scaled_mm_backward_support("nvfp4_scaled_mm", device=grad_output.device)
+        if not status.available:
+            raise RuntimeError(status.reason)
+    if weight_n_k.ndim != 2 or grad_output.shape[-1] != weight_n_k.shape[0]:
+        raise ValueError("Expected matching dY [..., N] and weight [N, K].")
+    n, k = weight_n_k.shape
+    dy = grad_output.reshape(-1, n)
+    m = dy.shape[0]
+    if not m:
+        return grad_output.new_empty((*grad_output.shape[:-1], k))
+
+    if native:
+        from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+        from .scaled_dx_triton import pack_scaled_operand
+
+        a, sa, ga = pack_scaled_operand(dy, fp4=True)
+        b, sb, gb = pack_scaled_operand(weight_n_k.to(dy.device).t(), fp4=True)
+        out = torch._scaled_mm(a, b.t(), scale_a=sa, scale_b=sb, out_dtype=torch.float32,
+                               use_fast_accum=False)
+        out.mul_(ga * gb)
+        record_dx_kernel_call("sm120_nvfp4_dx")
+    else:
+        def encode(matrix):
+            matrix = F.pad(matrix, (0, -n % 16))
+            payload = quantize_microscaling("nvfp4", matrix, validate_finite=False)
+            return dequantize_microscaling(*payload, dtype=torch.float32, device=matrix.device)
+
+        out = encode(dy) @ encode(weight_n_k.to(dy.device).t()).t()
+    return out[:m, :k].reshape(*grad_output.shape[:-1], k).to(grad_output.dtype)
 
 
 def _ensure_native_sm120_fp8_dx(device: "torch.device") -> None:
@@ -269,7 +317,7 @@ def sm120_fp8_dx_from_dense_weight(
     *,
     native: bool = False,
 ) -> "torch.Tensor":
-    """Compute FP8 dX by quantizing ``weight_n_k [N, K]`` along reduction axis ``N`` (128x1)."""
+    """Compute dense dX with tensorwise native or bounded tiled E4M3 packing."""
     _require_torch()
     if weight_n_k.ndim != 2:
         raise ValueError(f"Expected 2D weight [N, K], got {tuple(weight_n_k.shape)}.")
@@ -278,6 +326,22 @@ def sm120_fp8_dx_from_dense_weight(
     dy_2d = grad_output.reshape(-1, out_features)
     if dy_2d.shape[0] == 0:
         return grad_output.new_empty((*leading, in_features))
+
+    if native:
+        _ensure_native_sm120_fp8_dx(grad_output.device)
+        m = dy_2d.shape[0]
+        rows = _pad_multiple(m, 32) + _pad_multiple(in_features, 32)
+        if (dy_2d.dtype == torch.bfloat16 and weight_n_k.device == dy_2d.device
+                and rows * _pad_multiple(out_features, 128) <= MAX_FP8_DX_TILE_WORKSPACE_BYTES):
+            from mirai.core.moe.runtime.gemm import record_dx_kernel_call
+            from .scaled_dx_triton import pack_scaled_operand
+
+            a, sa = pack_scaled_operand(dy_2d, fp4=False)
+            b, sb = pack_scaled_operand(weight_n_k.t(), fp4=False)
+            out = torch._scaled_mm(a, b.t(), scale_a=sa, scale_b=sb,
+                                   out_dtype=dy_2d.dtype, use_fast_accum=False)
+            record_dx_kernel_call("sm120_fp8_dx")
+            return out[:m, :in_features].reshape(*leading, in_features)
 
     block = FP8_DX_BLOCK_SIZE
 
@@ -303,6 +367,7 @@ def sm120_fp8_dx_nvfp4(
     meta: MicroscalingMeta,
     *,
     native: bool = False,
+    dx_backend: str = "sm120_fp8_dx",
 ) -> "torch.Tensor":
     """FP8 dX for NVFP4 frozen weights via block-16/global decode + N-axis 128x1 requant."""
     _require_torch()
@@ -312,6 +377,13 @@ def sm120_fp8_dx_nvfp4(
     n, k = meta.shape
     if codes.ndim != 2 or grad_output.shape[-1] != n:
         raise ValueError("Expected one NVFP4 matrix and matching grad_output width.")
+
+    if dx_backend == "sm120_nvfp4_dx":
+        from .microscaling_quant import dequantize_microscaling
+
+        weight = dequantize_microscaling(codes, scales, global_scale, meta,
+                                         dtype=torch.float32, device=grad_output.device)
+        return sm120_nvfp4_dx_scaled_mm(grad_output, weight, native=native)
 
     def tile_provider(n_block, start, end, padded_k):
         return _nvfp4_tile(codes, scales, global_scale, start, end, k, padded_k, grad_output.device)
@@ -361,6 +433,7 @@ def sm120_grouped_fp8_dx_nvfp4(
     boundaries: "torch.Tensor",
     *,
     native: bool = False,
+    dx_backend: str = "sm120_fp8_dx",
 ) -> "torch.Tensor":
     """Batch ragged experts and decode only one reduction tile per workspace chunk."""
     _require_torch()
@@ -386,6 +459,16 @@ def sm120_grouped_fp8_dx_nvfp4(
     device = grad_output.device
     out = grad_output.new_empty((m, k))
     if not m:
+        return out
+    if dx_backend == "sm120_nvfp4_dx":
+        start = 0
+        for expert, stop in enumerate(ends):
+            if stop > start:
+                out[start:stop] = sm120_fp8_dx_nvfp4(
+                    grad_output[start:stop], codes[expert], scales[expert], globals_[expert],
+                    payload.meta, native=native, dx_backend=dx_backend,
+                )
+            start = stop
         return out
     block = FP8_DX_BLOCK_SIZE
     padded_k = _pad_multiple(k, FP8_DX_MM_ALIGN) if native else k
@@ -454,6 +537,7 @@ def sm120_grouped_fp8_dx_from_dense_weights(
     boundaries: "torch.Tensor",
     *,
     native: bool = False,
+    dx_backend: str = "sm120_fp8_dx",
 ) -> "torch.Tensor":
     """Grouped FP8 dX over decoded expert weights ``[G, N, K]`` with cumulative ``boundaries``."""
     _require_torch()
@@ -467,7 +551,8 @@ def sm120_grouped_fp8_dx_from_dense_weights(
     start = 0
     for expert, stop in enumerate(ends):
         if stop > start:
-            out[start:stop] = sm120_fp8_dx_from_dense_weight(
+            kernel = sm120_nvfp4_dx_scaled_mm if dx_backend == "sm120_nvfp4_dx" else sm120_fp8_dx_from_dense_weight
+            out[start:stop] = kernel(
                 grad_output[start:stop],
                 weights_g_n_k[expert],
                 native=native,

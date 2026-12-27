@@ -72,7 +72,11 @@ class LingBotRoutedTritonBackend:
             (item for item in verdicts if item.selected != "triton" or not item.supported),
             verdicts[-1],
         )
-        if verdict.selected != "triton" or not verdict.supported:
+        from mirai.core.moe.runtime.specs import get_active_moe_optimization_policy
+
+        policy = get_active_moe_optimization_policy()
+        indexed = policy.moe_permutation_elision or policy.moe_tile_skip_null_experts
+        if not indexed and (verdict.selected != "triton" or not verdict.supported):
             if self.mode == "triton":
                 raise RuntimeError(
                     "memory.moe_routed_gemm='triton' " + verdict.reason + "."

@@ -12,6 +12,8 @@ from mirai.core.moe.runtime.specs import MoEOptimizationPolicy
 from mirai.core.moe.runtime.specs import validate_expert_tensor_specs
 
 if TYPE_CHECKING:
+    from mirai.core.models.block_sparse_video_attention import SparseVideoAttentionTrainPolicy
+    from mirai.core.models.fused_dit_triton import FusedDiTBlockPolicy
     from mirai.core.training.strategies.base import TrainingInputs, VideoTrainingConditioning
     from mirai.core.training.objectives.base import TrainingObjective
     from mirai.core.training.objectives.sampling import NoiseGenerator, TimestepSampler
@@ -107,6 +109,18 @@ class SyntheticBatchSpec:
 
 class BasePipeline(ABC):
     """Model abstraction the trainer depends on."""
+
+    _fused_dit_policy: FusedDiTBlockPolicy | None = None
+
+    def configure_sparse_video_attention_train(self, policy: SparseVideoAttentionTrainPolicy) -> None:
+        raise ValueError("This pipeline does not support sparse video attention training")
+
+    def configure_fused_dit_block(self, policy: FusedDiTBlockPolicy) -> None:
+        self._fused_dit_policy = policy
+        if self.transformer is None:
+            return
+        for module in self.transformer.modules():
+            module._mirai_fused_dit = policy.enabled
 
     def prepare_training_inputs(
         self, batch: dict[str, Any], *, timestep_sampler: TimestepSampler,

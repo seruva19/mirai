@@ -1494,6 +1494,9 @@ def test_magi2_moe_policy_rejects_unsupported_fields() -> None:
 # One non-default value per policy field MAGI-2 does not consume. Fields with a
 # cross-field constraint carry the co-required keys so the policy itself builds.
 _NON_DEFAULT_POLICY_VALUES: dict[str, dict[str, object]] = {
+    "moe_permutation_elision": {"moe_permutation_elision": True},
+    "moe_tile_skip_null_experts": {"moe_tile_skip_null_experts": True},
+    "frozen_weight_backward_precision": {"frozen_weight_backward_precision": "fp8_scaled_mm"},
     "expert_device_cache_policy": {"expert_device_cache_policy": "routing_frequency"},
     "expert_transfer_profile_path": {"expert_transfer_profile_path": "transfer_profile.json"},
     "expert_weight_access": {"expert_weight_access": "full_dequant"},

@@ -119,6 +119,9 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     except ConfigError as exc:
         errors.append(str(exc))
 
+    from mirai.config.schema import validate_video_execution
+
+    validate_video_execution(config.training, config.memory)
     pool_training = getattr(config.memory, "unified_paged_vram_pool_training", False)
     _check(type(pool_training) is bool,
            "memory.unified_paged_vram_pool_training must be a boolean.")
