@@ -60,13 +60,16 @@ def _resolve_defaults_path(
 
 
 def load_config(path: str | Path, *, inference_overrides: dict[str, bool] | None = None) -> TrainingConfig:
-    return TrainingConfig.from_dict(load_config_payload(path, inference_overrides=inference_overrides))
+    raw = _load_toml(Path(path))
+    return TrainingConfig.from_dict(_resolve_payload(raw, inference_overrides), user_raw=raw)
 
 
 def load_config_payload(path: str | Path, *, inference_overrides: dict[str, bool] | None = None) -> dict[str, Any]:
     """Resolve the same default and preset tables for validation and tuning."""
-    config_path = Path(path)
-    user_data = _load_toml(config_path)
+    return _resolve_payload(_load_toml(Path(path)), inference_overrides)
+
+
+def _resolve_payload(user_data, inference_overrides):
     if inference_overrides:
         user_data = _deep_merge(user_data, {"inference": inference_overrides})
     preset_name = user_data.get("preset")

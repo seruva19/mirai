@@ -1961,6 +1961,7 @@
     {
       "name": "moe_routing",
       "paths": [
+        "tests/test_grouter_lookahead.py",
         "mirai/core/moe/",
         "mirai/core/models/testbed/",
         "mirai/core/parity/",
@@ -1978,6 +1979,7 @@
         "tests/test_router_drift_control.py"
       ],
       "commands": [
+        "python -m pytest tests/test_grouter_lookahead.py -q",
         "python -m pytest tests/test_sparse_moe_contract.py tests/test_grouped_mm_chunking.py tests/test_routing_collapse_telemetry.py mirai/core/moe/contracts/training_losses.py mirai/core/moe/contracts/dynamic_topk.py mirai/core/moe/contracts/spatiotemporal_routing.py mirai/core/moe/contracts/runtime_controls.py mirai/core/moe/contracts/autotune_warmup.py mirai/core/moe/contracts/expert_transfer_profile.py mirai/core/moe/contracts/domain_routing_testbed.py mirai/core/moe/contracts/local_routing.py mirai/core/moe/contracts/lightweight_experts.py mirai/core/moe/contracts/adjugate_experts.py mirai/core/moe/contracts/decoupled_routing.py mirai/core/moe/contracts/chain_of_experts.py mirai/core/moe/contracts/selective_sinkhorn.py mirai/core/moe/contracts/prototypical_routing.py mirai/core/moe/contracts/sharp_moe.py mirai/core/moe/contracts/mixture_of_depths.py mirai/core/moe/contracts/timestep_capacity.py mirai/core/moe/contracts/layer_router_policy.py mirai/core/moe/contracts/progressive_sparsification.py mirai/core/moe/contracts/balance_schedule.py mirai/core/moe/contracts/global_batch_balance.py mirai/core/moe/contracts/subset_routing.py mirai/core/moe/contracts/routing_health.py mirai/core/moe/contracts/parity.py -q",
         "python -m pytest mirai/core/moe/contracts/dynamic_expert_folding.py -q",
         "python -m pytest mirai/core/moe/contracts/expert_miss_surrogate.py -q",
@@ -2025,6 +2027,7 @@
     {
       "name": "compressed_weights",
       "paths": [
+        "tests/test_dual_orientation_packed_backward.py",
         "tests/test_microbatch_weight_cache.py",
         "tests/test_sm120_dx_backward_contract.py",
         "mirai/core/moe/storage/deletion.py",
@@ -2074,6 +2077,7 @@
         "tests/test_sm120_scaled_mm_backward.py"
       ],
       "commands": [
+        "python -m pytest tests/test_dual_orientation_packed_backward.py -q",
         "python -m pytest tests/test_routed_gemm_autotune_pread.py tests/test_moe_lora_optimizations.py tests/test_packed_layer_pingpong.py -q",
         "python -m pytest tests/test_magi2_packed_reuse.py -k lossless_pages -q",
         "python -m pytest mirai/core/models/compressed_weights/contracts/flashinfer_moe.py -q",
@@ -2106,6 +2110,8 @@
     {
       "name": "residency",
       "paths": [
+        "scripts/tools/capture_tape_sac_trace.py",
+        "tests/test_tape_sac_reload_aware.py",
         "mirai/core/training/residency/",
         "mirai/core/models/compressed_weights/packed/",
         "scripts/agent/probe_directstorage.cpp",
@@ -2153,6 +2159,7 @@
         "tests/test_residual_lookahead.py"
       ],
       "commands": [
+        "python -m pytest tests/test_tape_sac_reload_aware.py -q",
         "python -m pytest tests/test_magi2_packed_reuse.py tests/test_layerwise_microbatch_contract.py -k packed_traffic -q",
         "python -m pytest tests/test_block_swap_release.py tests/test_tape_sac.py mirai/core/training/residency/contracts/block_swap.py mirai/core/training/residency/contracts/tape_sac.py mirai/core/training/residency/contracts/tape_sac_gpu.py mirai/core/training/residency/contracts/h2d_ring.py mirai/core/training/residency/contracts/device_residency.py mirai/core/training/residency/contracts/pinned_host_budget.py mirai/core/models/compressed_weights/packed/contracts/residency.py tests/test_packed_gds_batch_and_lookahead.py mirai/core/moe/contracts/training_prefetch.py -q",
         "python -m pytest tests/test_vidu_s3_direct_shards.py -q",
@@ -2248,10 +2255,12 @@
     {
       "name": "training_optim",
       "paths": [
+        "tests/test_muon_lowbit.py",
         "mirai/core/training/optim/",
         "tests/test_zenflow_async_offload.py"
       ],
       "commands": [
+        "python -m pytest tests/test_muon_lowbit.py -q",
         "python -m pytest tests/test_adamw_8bit_sr.py tests/test_optimizer_contract.py tests/test_lora_muon_hybrid.py tests/test_gradient_harness.py tests/test_optimizers_schedulers.py mirai/core/training/optim/contracts/prodigy.py mirai/core/training/optim/contracts/router_fp32_master.py mirai/core/training/optim/contracts/stochastic_rounding.py mirai/core/training/optim/contracts/flash_adamw.py mirai/core/training/optim/contracts/in_backward_experts.py mirai/core/training/optim/contracts/selected_expert_mixed_roles.py mirai/core/training/optim/contracts/selected_expert_mesh.py -q",
         "python -m pytest tests/test_zenflow_async_offload.py -q"
       ],
@@ -2443,6 +2452,8 @@
     {
       "name": "model_family",
       "paths": [
+        "mirai/core/models/spatiotemporal_token_merge.py",
+        "tests/test_spatiotemporal_token_merge.py",
         "mirai/core/models/base.py",
         "mirai/core/models/nvfp4_sparse_attention.py",
         "mirai/core/models/vsqa_efq_triton.py",
@@ -2484,6 +2495,7 @@
         "mirai/core/models/fused_dit_triton.py"
       ],
       "commands": [
+        "python -m pytest tests/test_spatiotemporal_token_merge.py -q",
         "python -m pytest tests/test_mhc_fused_ops.py tests/test_magi2_inference_stages.py tests/test_packed_moe_runtime.py -q",
         "python -m pytest mirai/core/inference/contracts/block_sparse_video_attention.py -k magi2_cuda_dense_reference_with_lease -q",
         "python -m pytest mirai/core/inference/contracts/bsa_execution_planner.py -k cuda_flex -q",

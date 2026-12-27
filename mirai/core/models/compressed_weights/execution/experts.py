@@ -1813,6 +1813,9 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
         self.__dict__.pop("_flashinfer_pack_cache", None)
         self._expert_device_cache.clear()
         self.weight_generation += 1
+        orientation = getattr(self, "_dual_orientation_cache", None)
+        if orientation is not None:
+            orientation.invalidate(self)
         self._nf4_pair_codebook_cache.clear()
         self.__dict__.pop("_pact_weight_layout_cache", None)
         cache = getattr(self, "_microbatch_weight_cache", None)
@@ -2931,6 +2934,10 @@ class CompressedGroupedExperts(RoutedOutputObserverHost, nn.Module):
                 runner = self._run_direct_routed_batched_persistent
             else:
                 runner = self._run_direct_routed_batched_vectorized
+        if getattr(self, "_dual_orientation_cache", None) is not None and runner in (
+            self._run_direct_routed_batched_persistent, self._run_direct_routed_batched_torch_grouped,
+        ):
+            raise RuntimeError("Dual orientation requires a materialized expert projection backend.")
         if self.has_logical_expert_aliases():
             if resolve_moe_dispatch_preprocess() in {"device", "sonic"}:
                 raise RuntimeError(

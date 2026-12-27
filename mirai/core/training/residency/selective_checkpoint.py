@@ -39,7 +39,8 @@ def make_selective_checkpoint_context_fn():
     return partial(create_selective_checkpoint_contexts, policy_fn)
 
 
-def make_tape_sac_policy(budget_gib: float, *, recompute_moe_act: bool = False, dependency_search: bool = False):
+def make_tape_sac_policy(budget_gib: float, *, recompute_moe_act: bool = False, dependency_search: bool = False,
+                         reload_cost_ms_per_gb: float = 0.0, layer_profile_path: str = "", architecture: str | None = None):
     """Construct the eager tape policy only when it is explicitly enabled."""
     from mirai.core.training.residency.tape_sac import make_tape_sac_controller
 
@@ -47,4 +48,5 @@ def make_tape_sac_policy(budget_gib: float, *, recompute_moe_act: bool = False, 
         budget_gib,
         recompute_moe_act=recompute_moe_act,
         dependency_search=dependency_search,
+        reload_cost_ms_per_gb=reload_cost_ms_per_gb, layer_profile_path=layer_profile_path, architecture=architecture,
     )

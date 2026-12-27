@@ -260,6 +260,12 @@ configuration and compatibility rules are documented in
 - **Shared-basis MoE LoRA** projects routed tokens once through a shared input matrix and retains an output factor per expert. [HydraLoRA](https://arxiv.org/abs/2404.19245)
 - **Router drift control** penalizes changes in router logits against a frozen or moving anchor and logs entropy and effective rank. [Implementation](mirai/core/moe/monitoring/drift.py)
 - **ZenFlow optimizer offload** prioritizes high-gradient experts for synchronous AdamW and delays cold updates on a CPU worker. [DeepSpeed](https://github.com/deepspeedai/DeepSpeed)
+- **Dual-orientation packed backward** — Caches exact transposes of resident frozen NF4, INT8 or BF16 projections on the weight device within the configured cache budget. (experimental) [Source](mirai/core/models/compressed_weights/execution/dual_orientation.py)
+- **Spatiotemporal token merging** — Averages adjacent video patches within each sample, restores positions in a preallocated buffer and replays discrete expert choices during checkpoint recomputation. (experimental) [ToMe](https://arxiv.org/abs/2210.09461) · [Source](mirai/core/models/spatiotemporal_token_merge.py)
+- **Low-bit Muon optimizers** — Uses blockwise INT8 momentum in `muon_8bit` and packed four-bit momentum in `muon_q4` for matrix updates. (experimental) [Muon](https://github.com/KellerJordan/Muon) · [Source](mirai/core/training/optim/muon_lowbit.py)
+- **Reload-aware TapeSAC v2** — Prices replay using measured operator times and simulated layer reload costs for resident models. (experimental) [TapeSAC](https://arxiv.org/abs/2611.04897) · [Source](mirai/core/training/residency/tape_sac.py)
+- **TapeSAC trace capture** — Records layer timing, parameter bytes and activation sizes from one step supplied by a local factory. (experimental) [Source](scripts/tools/capture_tape_sac_trace.py)
+- **GRouter expert prefetch** — Learns cross-layer expert transitions for speculative MAGI-2 packed reads and measures held-out recall without changing executed routes. (experimental) [Source](mirai/core/moe/routing/grouter_prefetch.py)
 - **Training stack profiles** resolve execution and adaptation options before validation. Explicit settings take precedence. [Profiles](mirai/config/training_stack_profile.py)
 - **Pareto autotuner** measures individual options and compatible combinations on a synthetic routed transformer step. [CLI](scripts/tools/autotune_training_stack.py)
 

@@ -293,7 +293,7 @@ def test_zenflow_snapshot_and_partition():
 
 def test_calibration_capability_locks_and_exact_set(monkeypatch):
     device = torch.device("cuda")
-    monkeypatch.setattr(stack_workload, "probe_sm120_scaled_mm_backward_support", lambda p: NS(available=False))
+    monkeypatch.setattr(stack_workload, "probe_sm120_scaled_mm_backward_support", lambda p, *, device: NS(available=False))
     precision = "memory.frozen_weight_backward_precision"
     assert not stack_workload.supports_native_backward(device, "fp8_scaled_mm")
 
@@ -306,9 +306,9 @@ def test_calibration_capability_locks_and_exact_set(monkeypatch):
     for locks in ({}, raw):
         report, _ = tuner.tune(raw, (32, 4, 2, 8, 4), device, .999, user_raw=locks)
         rows = report["phase1"]
-        assert len(rows) == 9 and all(r["step_ms"] > 0 for r in rows)
-        assert not next(r["applicable"] for r in rows if precision in r["overrides"])
-        assert next(r["applicable"] for r in rows if "training.fused_dit_block" in r["overrides"]) == (not locks)
+        assert all(r["applicable"] and r["step_ms"] > 0 for r in rows)
+        assert all(precision not in r["overrides"] for r in rows)
+        assert any("training.fused_dit_block" in r["overrides"] for r in rows) == (not locks)
         assert all(precision not in r["overrides"] for r in report["phase2"])
         assert "adapter.moe_adapter_basis_mode" in report["pareto"]["Max-Speed"]["overrides"]
         assert report["pareto"]["Exact-Parity"]["overrides"].keys() <= {

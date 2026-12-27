@@ -194,6 +194,13 @@ class NativeVideoPipeline(BasePipeline):
     supports_sparse_cache_coupling = False
     native_block_sparse_cfg_modes: tuple[str, ...] = ()
 
+    def configure_token_merge(self, ratio: float) -> None:
+        from .spatiotemporal_token_merge import TokenMergePolicy
+
+        self._token_merge_policy = TokenMergePolicy(ratio)
+        if self.transformer is not None:
+            self.transformer._mirai_token_merge = self._token_merge_policy
+
     def prepare_inference_runtime(self) -> None:
         """Prepare family-owned inference math after loading weights/adapters."""
 

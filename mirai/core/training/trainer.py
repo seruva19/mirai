@@ -143,6 +143,12 @@ class Trainer:
             config=self.config,
             pipeline=self.pipeline,
         )
+        if config.memory.dual_orientation_packed_backward:
+            from mirai.core.models.compressed_weights.execution.dual_orientation import install_dual_orientation
+
+            self.dual_orientation_cache = install_dual_orientation(self.pipeline.transformer, config.memory)
+        if config.training.spatiotemporal_token_merge_ratio:
+            provider.configure_token_merge(self.pipeline, config.training.spatiotemporal_token_merge_ratio)
         self.runtime_policy_notes = runtime_setup.runtime_policy_notes
         self.fp8_frozen_weights_enabled = runtime_setup.fp8_frozen_weights_enabled
         self.frozen_weight_quantization = runtime_setup.frozen_weight_quantization
@@ -169,6 +175,9 @@ class Trainer:
                 config.memory.tape_sac_budget_gib,
                 recompute_moe_act=bool(config.memory.tape_sac_recompute_moe_act),
                 dependency_search=config.memory.tape_sac_dependency_search,
+                reload_cost_ms_per_gb=config.memory.tape_sac_reload_cost_ms_per_gb,
+                layer_profile_path=config.memory.tape_sac_layer_profile_path,
+                architecture=config.model.type,
             )
         self.loss_spike_detector = None
         loss_spike_mode = str(getattr(config.training, "loss_spike_detection", "off")).strip().lower()
@@ -675,6 +684,10 @@ class Trainer:
             staged_tape = type(self._tape_sac_controller)(
                 self._tape_sac_controller.budget_bytes,
                 recompute_moe_act=self._tape_sac_controller.recompute_moe_act,
+                dependency_search=self._tape_sac_controller.dependency_search,
+                reload_cost_ms_per_gb=self._tape_sac_controller.reload_cost_ms_per_gb,
+                layer_profile_path=self._tape_sac_controller.layer_profile_path,
+                architecture=self._tape_sac_controller.architecture,
             )
             staged_tape.load_state_dict(tape_state)
         elif tape_state is not None:

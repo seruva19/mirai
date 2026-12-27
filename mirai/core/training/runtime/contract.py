@@ -93,8 +93,32 @@ def normalize_checkpointing_mode(value: bool | str) -> str:
 
 
 def validate_training_runtime_config(config: TrainingConfig) -> None:
+    from mirai.config.schema import canonical_muon_quantization, dual_orientation_error, token_merge_error, validate_layout_options
+
+    validate_layout_options(config.training, config.memory)
+    memory = config.memory
+    memory.validate_prefetch_and_reload()
+    canonical_muon_quantization(config.optimizer.type, config.optimizer.muon_state_quantization)
+    if config.training.spatiotemporal_token_merge_mode != "off":
+        error = token_merge_error(config.model.params, config.training.policy_options)
+        if error:
+            raise ValueError(error)
+    if memory.dual_orientation_packed_backward:
+        error = dual_orientation_error(memory, config.training.blocks_to_swap, config.adapter.type)
+        if error:
+            raise ValueError(error)
     load_configured_model_provider_module(config)
     provider = get_model_family_provider(str(config.model.type))
+    if memory.packed_stream_online_lookahead_rank and (
+        str(memory.weight_residency_strategy).strip().lower() != "stream_disk" or memory.packed_stream_cache_gib <= 0
+        or str(memory.packed_stream_backend).strip().lower() not in ("staged", "direct_io", "io_uring")
+    ):
+        raise ValueError("packed_stream_online_lookahead_rank requires stream_disk with a positive host cache.")
+    mode = memory.expert_prefetch_predictor_mode
+    if mode != "off":
+        if provider is None or mode not in provider.expert_prefetch_predictor_modes:
+            raise ValueError(f"expert_prefetch_predictor_mode={mode} requires a supporting provider.")
+        provider.validate_expert_prefetch(config)
     if provider is not None and not provider.is_trainable_config(config):
         raise ValueError(
             f"Model family '{provider.model_type}' is inference-only and does not support training."
@@ -1697,12 +1721,27 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             and float(config.optimizer.lora_pro_damping) > 0.0,
             "optimizer.lora_pro_damping must be finite and > 0.",
         )
-    if caps.paired_lora and caps.muon:
+    if caps.muon:
         _check(
             math.isfinite(float(config.optimizer.muon_momentum))
             and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,
             "optimizer.muon_momentum must be finite and in [0, 1).",
         )
+        _check(
+            int(config.optimizer.muon_ns_steps) >= 1,
+            "optimizer.muon_ns_steps must be >= 1.",
+        )
+        _check(
+            math.isfinite(float(config.optimizer.muon_eps))
+            and float(config.optimizer.muon_eps) > 0.0,
+            "optimizer.muon_eps must be finite and > 0.",
+        )
+        _check(
+            math.isfinite(float(config.optimizer.muon_rms_target))
+            and float(config.optimizer.muon_rms_target) > 0.0,
+            "optimizer.muon_rms_target must be finite and > 0.",
+        )
+    if caps.paired_lora and caps.muon:
         _check(
             int(config.optimizer.lora_muon_gauge_rebalance_interval) >= 0,
             "optimizer.lora_muon_gauge_rebalance_interval must be >= 0.",
@@ -1743,25 +1782,6 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             "optimizer.type='lora_muon_hybrid' cannot be combined with DoRA.",
         )
         _check(
-            math.isfinite(float(config.optimizer.muon_momentum))
-            and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,
-            "optimizer.muon_momentum must be finite and in [0, 1).",
-        )
-        _check(
-            int(config.optimizer.muon_ns_steps) >= 1,
-            "optimizer.muon_ns_steps must be >= 1.",
-        )
-        _check(
-            math.isfinite(float(config.optimizer.muon_eps))
-            and float(config.optimizer.muon_eps) > 0.0,
-            "optimizer.muon_eps must be finite and > 0.",
-        )
-        _check(
-            math.isfinite(float(config.optimizer.muon_rms_target))
-            and float(config.optimizer.muon_rms_target) > 0.0,
-            "optimizer.muon_rms_target must be finite and > 0.",
-        )
-        _check(
             int(config.optimizer.lora_muon_gauge_rebalance_interval) >= 0,
             "optimizer.lora_muon_gauge_rebalance_interval must be >= 0.",
         )
@@ -1773,26 +1793,6 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
             < float(config.optimizer.lora_muon_gauge_rebalance_alpha)
             <= 1.0,
             "optimizer.lora_muon_gauge_rebalance_alpha must be in (0, 1].",
-        )
-    if caps.selected_expert and caps.muon:
-        _check(
-            math.isfinite(float(config.optimizer.muon_momentum))
-            and 0.0 <= float(config.optimizer.muon_momentum) < 1.0,
-            "optimizer.muon_momentum must be finite and in [0, 1).",
-        )
-        _check(
-            int(config.optimizer.muon_ns_steps) >= 1,
-            "optimizer.muon_ns_steps must be >= 1.",
-        )
-        _check(
-            math.isfinite(float(config.optimizer.muon_eps))
-            and float(config.optimizer.muon_eps) > 0.0,
-            "optimizer.muon_eps must be finite and > 0.",
-        )
-        _check(
-            math.isfinite(float(config.optimizer.muon_rms_target))
-            and float(config.optimizer.muon_rms_target) > 0.0,
-            "optimizer.muon_rms_target must be finite and > 0.",
         )
     if str(config.adapter.lora_init).strip().lower() == "lora_ga":
         _check(

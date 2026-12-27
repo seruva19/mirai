@@ -1378,6 +1378,37 @@
       "promotion_evidence": ""
     },
     {
+      "name": "capture_tape_sac_trace",
+      "kind": "tooling",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Records layer timing, parameter bytes and activation sizes from one step supplied by a local factory.",
+      "owner": "scripts/tools/capture_tape_sac_trace.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "main"
+      ],
+      "config_keys": [],
+      "disabled_config": {},
+      "contract_paths": [
+        "tests/test_tape_sac_reload_aware.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "scripts/tools/capture_tape_sac_trace.py",
+      "readme_claim": "TapeSAC trace capture",
+      "readme_claims": [],
+      "provenance": "scripts/tools/capture_tape_sac_trace.py",
+      "promotion_evidence": ""
+    },
+    {
       "name": "cecar_native_trace_calibration",
       "kind": "artifact_transform",
       "status": "experimental",
@@ -2260,6 +2291,46 @@
       "readme_claim": "Drop-Upcycling expert splitting",
       "readme_claims": [],
       "provenance": "https://arxiv.org/abs/2502.19261; https://github.com/Taishi-N324/Drop-Upcycling",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "dual_orientation_packed_backward",
+      "kind": "compressed_weight",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Caches exact transposes of resident frozen NF4, INT8 or BF16 projections within a host memory budget.",
+      "owner": "mirai/core/models/compressed_weights/execution/dual_orientation.py",
+      "check": "compressed_weights",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation",
+        "config",
+        "reference_parity",
+        "gradients"
+      ],
+      "symbols": [
+        "DualOrientationCache"
+      ],
+      "config_keys": [
+        "memory.dual_orientation_packed_backward",
+        "memory.dual_orientation_host_budget_gib"
+      ],
+      "disabled_config": {
+        "memory.dual_orientation_packed_backward": false,
+        "memory.dual_orientation_host_budget_gib": 0.0
+      },
+      "contract_paths": [
+        "tests/test_dual_orientation_packed_backward.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/compressed_weights/execution/dual_orientation.py",
+      "readme_claim": "Dual-orientation packed backward",
+      "readme_claims": [],
+      "provenance": "mirai/core/models/compressed_weights/execution/dual_orientation.py",
       "promotion_evidence": ""
     },
     {
@@ -4139,6 +4210,44 @@
       "readme_claim": "Grouped native AdamW",
       "readme_claims": [],
       "provenance": "https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW.html",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "grouter_prefetch",
+      "kind": "residency",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Learns cross-layer expert transitions for speculative MAGI-2 packed reads and measures held-out recall without changing executed routes.",
+      "owner": "mirai/core/moe/routing/grouter_prefetch.py",
+      "check": "moe_routing",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation",
+        "config",
+        "reference_parity"
+      ],
+      "symbols": [
+        "GRouterPrefetchPredictor",
+        "GRouterCalibrationTracker"
+      ],
+      "config_keys": [
+        "memory.expert_prefetch_predictor_mode"
+      ],
+      "disabled_config": {
+        "memory.expert_prefetch_predictor_mode": "off"
+      },
+      "contract_paths": [
+        "tests/test_grouter_lookahead.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/moe/routing/grouter_prefetch.py",
+      "readme_claim": "GRouter expert prefetch",
+      "readme_claims": [],
+      "provenance": "mirai/core/moe/routing/grouter_prefetch.py",
       "promotion_evidence": ""
     },
     {
@@ -6864,6 +6973,48 @@
       "readme_claim": "Multi-seed layer-reuse inference policy",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "muon_lowbit",
+      "kind": "training_policy",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Uses blockwise INT8 momentum in `muon_8bit` and packed four-bit momentum in `muon_q4` for matrix updates.",
+      "owner": "mirai/core/training/optim/muon_lowbit.py",
+      "check": "training_optim",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation",
+        "config",
+        "reference_parity",
+        "gradients",
+        "persistence"
+      ],
+      "symbols": [
+        "Muon8Bit",
+        "MuonQ4"
+      ],
+      "config_keys": [
+        "optimizer.type",
+        "optimizer.muon_state_quantization"
+      ],
+      "disabled_config": {
+        "optimizer.type": "adamw",
+        "optimizer.muon_state_quantization": "none"
+      },
+      "contract_paths": [
+        "tests/test_muon_lowbit.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/optim/muon_math.py",
+      "readme_claim": "Low-bit Muon optimizers",
+      "readme_claims": [],
+      "provenance": "[Muon](https://github.com/KellerJordan/Muon)",
       "promotion_evidence": ""
     },
     {
@@ -10427,6 +10578,48 @@
       "promotion_evidence": ""
     },
     {
+      "name": "spatiotemporal_token_merge",
+      "kind": "training_policy",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Averages adjacent video patches within each sample, restores positions in a preallocated buffer and replays discrete expert choices during checkpoint recomputation.",
+      "owner": "mirai/core/models/spatiotemporal_token_merge.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation",
+        "config",
+        "reference_parity",
+        "gradients"
+      ],
+      "symbols": [
+        "merge_spatiotemporal_tokens",
+        "unmerge_spatiotemporal_tokens",
+        "RoutingReplayBuffer"
+      ],
+      "config_keys": [
+        "training.spatiotemporal_token_merge_mode",
+        "training.spatiotemporal_token_merge_ratio"
+      ],
+      "disabled_config": {
+        "training.spatiotemporal_token_merge_mode": "off",
+        "training.spatiotemporal_token_merge_ratio": 0.0
+      },
+      "contract_paths": [
+        "tests/test_spatiotemporal_token_merge.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/spatiotemporal_token_merge.py",
+      "readme_claim": "Spatiotemporal token merging",
+      "readme_claims": [],
+      "provenance": "[ToMe](https://arxiv.org/abs/2210.09461)",
+      "promotion_evidence": ""
+    },
+    {
       "name": "spec_prefetch",
       "kind": "residency",
       "status": "experimental",
@@ -10875,6 +11068,47 @@
       "readme_claim": "TapeSAC MoE activation recompute",
       "readme_claims": [],
       "provenance": "",
+      "promotion_evidence": ""
+    },
+    {
+      "name": "tape_sac_reload_aware",
+      "kind": "residency",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Prices replay using measured operator times and simulated layer reload costs for resident models.",
+      "owner": "mirai/core/training/residency/tape_sac.py",
+      "check": "residency",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation",
+        "config",
+        "reference_parity",
+        "persistence"
+      ],
+      "symbols": [
+        "TapeSACController",
+        "load_tape_sac_layer_profile"
+      ],
+      "config_keys": [
+        "memory.tape_sac_reload_cost_ms_per_gb",
+        "memory.tape_sac_layer_profile_path"
+      ],
+      "disabled_config": {
+        "memory.tape_sac_reload_cost_ms_per_gb": 0.0,
+        "memory.tape_sac_layer_profile_path": ""
+      },
+      "contract_paths": [
+        "tests/test_tape_sac_reload_aware.py"
+      ],
+      "default_off": true,
+      "stateful": true,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/tape_sac.py",
+      "readme_claim": "Reload-aware TapeSAC v2",
+      "readme_claims": [],
+      "provenance": "[TapeSAC](https://arxiv.org/abs/2611.04897)",
       "promotion_evidence": ""
     },
     {

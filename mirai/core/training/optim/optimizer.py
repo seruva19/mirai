@@ -88,6 +88,7 @@ class _OptimizerBuildContext:
     prodigy_slice_p: int = 1
     lora_pairs: tuple[Any, ...] = ()
     lora_pro_damping: float = 1e-8
+    muon_state_quantization: str = "none"
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
@@ -225,7 +226,12 @@ class CPUOffloadOptimizer(torch.optim.Optimizer):
                          "with possible precision loss.")
             weights = [model.detach() for model, _ in self._model_shadow_pairs]
 
-        super().load_state_dict(state)
+        if getattr(self._inner_optimizer, "packed_momentum", False):
+            self._inner_optimizer.load_state_dict(state)
+            self.state = self._inner_optimizer.state
+            self.param_groups = self._inner_optimizer.param_groups
+        else:
+            super().load_state_dict(state)
         for weight, (model, shadow) in zip(weights, self._model_shadow_pairs):
             shadow.copy_(weight)
             model.copy_(shadow)
@@ -424,6 +430,7 @@ def build_optimizer(
     prodigy_slice_p: int = 1,
     lora_pairs: tuple[Any, ...] = (),
     lora_pro_damping: float = 1e-8,
+    muon_state_quantization: str = "none",
     muon_momentum: float = 0.95,
     muon_nesterov: bool = True,
     muon_ns_steps: int = 5,
@@ -458,6 +465,9 @@ def build_optimizer(
             moe_weight_decay=moe_weight_decay,
             paired_param_ids=paired_param_ids,
         )
+    from mirai.config.schema import canonical_muon_quantization
+
+    quantization = canonical_muon_quantization(normalized_type, muon_state_quantization)
     opt_params = param_groups if param_groups is not None else params
 
     if zenflow_async_offload:
@@ -496,6 +506,7 @@ def build_optimizer(
         prodigy_slice_p=int(prodigy_slice_p),
         lora_pairs=tuple(lora_pairs),
         lora_pro_damping=float(lora_pro_damping),
+        muon_state_quantization=quantization,
         muon_momentum=float(muon_momentum),
         muon_nesterov=bool(muon_nesterov),
         muon_ns_steps=int(muon_ns_steps),
@@ -672,6 +683,20 @@ def _build_lora_pro_adamw(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
         resolved_type="lora_pro_adamw",
         used_fallback=False,
     )
+
+
+@register_optimizer("muon_8bit", OptimizerCapabilities(muon=True))
+@register_optimizer("muon_q4", OptimizerCapabilities(muon=True))
+def _build_lowbit_muon(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from .muon_lowbit import Muon8Bit, MuonQ4
+
+    cls = Muon8Bit if ctx.muon_state_quantization == "int8" else MuonQ4
+    optimizer = cls(
+        ctx.opt_params, lr=ctx.lr, weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+        momentum=ctx.muon_momentum, nesterov=ctx.muon_nesterov, ns_steps=ctx.muon_ns_steps,
+        eps=ctx.muon_eps, rms_target=ctx.muon_rms_target,
+    )
+    return OptimizerBuildResult(optimizer=optimizer, resolved_type=cls.name, used_fallback=False)
 
 
 @register_optimizer("lora_muon", OptimizerCapabilities(

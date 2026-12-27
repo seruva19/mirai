@@ -62,6 +62,8 @@ def attach_magi2_expert_lookahead(transformer, *, depth: int, max_experts: int):
         if future:
             _warm_residual_experts(hidden, layers[index].config_mhc.num_stream, future, max_experts)
 
+    if getattr(transformer.block, "_mirai_expert_lookahead", None) is not None:
+        raise RuntimeError("Expert lookahead already attached.")
     transformer.block._mirai_expert_lookahead = prefetch
 
 
@@ -132,13 +134,17 @@ class Magi2TrainingPrefetchRuntime:
     """Family adapter for the model-agnostic packed-stream training prefetchers."""
 
     def __init__(self, transformer, *, oracle_depth: int, timestep_bins: int, online_rank: int,
-                 oracle_bytes: int = 0, contextual: bool = False) -> None:
+                 oracle_bytes: int = 0, contextual: bool = False, grouter: bool = False) -> None:
         from mirai.core.moe.runtime.training_prefetch import (
             BackwardExpertOraclePrefetcher,
             OnlineLookaheadRouterProbe,
             TimestepExpertWarmupPlanner,
         )
 
+        if getattr(transformer.block, "_mirai_training_prefetch", None) is not None:
+            raise RuntimeError("Training prefetch already attached.")
+        if grouter and (online_rank or getattr(transformer.block, "_mirai_expert_lookahead", None) is not None):
+            raise ValueError("GRouter conflicts with another lookahead predictor.")
         self.layers = tuple(transformer.block.layers)
         self.transformer = transformer
         self.oracle_depth = int(oracle_depth)
@@ -164,6 +170,17 @@ class Magi2TrainingPrefetchRuntime:
             experts_by_layer.append((block_index, len(experts_by_layer), experts, view))
         if self.reader is None:
             raise ValueError("MAGI-2 training prefetch requires packed range-backed expert stores.")
+        self.grouter = None
+        self._steps = 0
+        if grouter:
+            from mirai.core.moe.routing.grouter_prefetch import GRouterPrefetchPredictor
+
+            dimensions = {(e.num_heads, e.num_experts, e.topk) for _, _, e, _ in experts_by_layer}
+            if len(experts_by_layer) < 2 or len(dimensions) != 1:
+                raise ValueError("GRouter requires multiple routed layers with matching dimensions.")
+            heads, width, k = dimensions.pop()
+            self.grouter = GRouterPrefetchPredictor(num_heads=heads, num_experts=width, top_k=k)
+            self._routed_layers = experts_by_layer
         self.oracle = (
             BackwardExpertOraclePrefetcher(
                 self.reader, depth=oracle_depth, budget_bytes=oracle_bytes,
@@ -203,6 +220,8 @@ class Magi2TrainingPrefetchRuntime:
             def observe_logits(logits, _block=block_index, _experts=experts, _prev=prev_observer):
                 if _prev is not None:
                     _prev(logits)
+                if self._step_active and self.grouter is not None:
+                    self._target_logits[_block] = logits.detach()
                 if self._step_active and self.online_rank and torch.is_grad_enabled() and _experts.training:
                     self._target_logits[_block] = logits.detach()
 
@@ -222,6 +241,7 @@ class Magi2TrainingPrefetchRuntime:
             if self._step_active:
                 self.observe_layer_input(index, hidden)
 
+        transformer.block._mirai_training_prefetch = self
         transformer.block._mirai_expert_lookahead = observe_input
         if contextual:
             self._context_hook = transformer.block.register_forward_pre_hook(self._bind_context)
@@ -262,6 +282,9 @@ class Magi2TrainingPrefetchRuntime:
         predicted = probe.predict_top_k(sample, min(8, experts.num_experts))
         if probe.num_heads == 1:
             predicted = predicted.unsqueeze(1)
+        self._warm_prediction(experts, view, store, predicted)
+
+    def _warm_prediction(self, experts, view, store, predicted):
         # _flatten_magi2_expert_ids expects [num_heads, tokens, k], matching CoreMultiHeadMoE._route.
         async_ids = getattr(self.reader, "warm_expert_cache_async_ids", None)
         # CUDA unique would synchronize to determine the output size. The
@@ -273,7 +296,21 @@ class Magi2TrainingPrefetchRuntime:
         else:
             self.reader.warm_expert_cache(self._requests_for_ids(view, store, groups.tolist()))
 
+    @torch.no_grad()
+    def _forecast_next(self, block_index, index, indices):
+        logits = self._target_logits.pop(block_index)
+        held_out = self._steps % 5 == 0
+        stride = 1 if held_out else max(1, (logits.shape[1] + 31) // 32)
+        if index:
+            self.grouter.observe(index, indices[:, ::stride].transpose(0, 1), held_out=held_out)
+        if index + 1 < len(self._routed_layers):
+            _, _, future, view = self._routed_layers[index + 1]
+            predicted = self.grouter.predict(index, logits[:, ::stride].transpose(0, 1))
+            self._warm_prediction(future, view, magi2_expert_store(future), predicted)
+
     def _capture_route(self, block_index, moe_index, experts, view, indices) -> None:
+        if self.grouter is not None:
+            self._forecast_next(block_index, moe_index, indices)
         if self.oracle is not None or self.planner is not None:
             groups = _flatten_magi2_expert_ids(experts, indices.detach())
             ids = tuple(groups.tolist())
@@ -318,6 +355,9 @@ class Magi2TrainingPrefetchRuntime:
             raise ValueError("Contextual lookahead requires packed training metadata.")
         self._metadata = metadata
         self._context = None
+        if self.grouter is not None:
+            self.grouter.reset_pending()
+            self._steps += 1
         self._step_active = True
         if self.oracle is not None:
             self.oracle.reset()
@@ -356,10 +396,13 @@ class Magi2TrainingPrefetchRuntime:
                 experts._mirai_router_logits_observer = prev_observer
             elif hasattr(experts, "_mirai_router_logits_observer"):
                 delattr(experts, "_mirai_router_logits_observer")
+        if getattr(self.transformer.block, "_mirai_training_prefetch", None) is self:
+            del self.transformer.block._mirai_training_prefetch
         self._wrapped.clear()
 
     def snapshot(self) -> dict[str, object]:
         return {
+            **({"grouter": self.grouter.calibration.metrics()} if self.grouter is not None else {}),
             "oracle": {} if self.oracle is None else self.oracle.snapshot(),
             "timestep": {} if self.planner is None else self.planner.snapshot(),
             "online": {index: probe.snapshot() for index, probe in self.probes.items()},
@@ -368,11 +411,11 @@ class Magi2TrainingPrefetchRuntime:
 
 def attach_magi2_training_prefetch(
     transformer, *, oracle_depth: int = 0, timestep_bins: int = 0, online_rank: int = 0, oracle_bytes: int = 0,
-    contextual: bool = False,
+    contextual: bool = False, grouter: bool = False,
 ) -> Magi2TrainingPrefetchRuntime:
     return Magi2TrainingPrefetchRuntime(
         transformer, oracle_depth=oracle_depth, timestep_bins=timestep_bins, online_rank=online_rank,
-        oracle_bytes=oracle_bytes, contextual=contextual,
+        oracle_bytes=oracle_bytes, contextual=contextual, grouter=grouter,
     )
 
 

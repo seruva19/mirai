@@ -545,11 +545,18 @@ class SparseMoEMLP(nn.Module):
 
     def forward(self, x, dispatcher=None):
         x = self.pre_norm(x, dispatcher).to(torch.bfloat16)
+        plan = getattr(dispatcher, "token_merge", None)
+        if plan is not None:
+            x = plan.merge(x)
         logits = self.router(x.float())
         if self.training and self.router_noise:
             logits = logits + torch.randn_like(logits) * self.router_noise
         probs = logits.softmax(-1)
-        gates, indices = probs.topk(self.top_k, dim=-1)
+        if plan is None:
+            gates, indices = probs.topk(self.top_k, dim=-1)
+        else:
+            indices = plan.routes.select(self, probs.detach().topk(self.top_k, dim=-1).indices)
+            gates = probs.gather(-1, indices)
         gates = gates / gates.sum(-1, keepdim=True).clamp_min(1e-9)
         fractions = F.one_hot(indices[:, 0], len(self.experts)).float().mean(0)
         self._last_expert_frac = fractions.detach()
@@ -563,7 +570,7 @@ class SparseMoEMLP(nn.Module):
             if rows.numel():
                 y = expert(x.index_select(0, rows))
                 output = output.index_add(0, rows, y * token_gate[rows, None].to(y.dtype))
-        return output
+        return plan.restore(output) if plan is not None else output
 
 
 class Adapter(nn.Module):
@@ -666,6 +673,9 @@ class AgnesDiT(nn.Module):
         if ((modality < 0) | (modality > 2)).any():
             raise ValueError("invalid modality")
         dispatcher = ModalityDispatcher(modality)
+        policy = getattr(self, "_mirai_token_merge", None)
+        if policy is not None and self.training:
+            dispatcher.token_merge = policy.packed(coords, modality == 0, cu_seqlens, dispatcher.permute_mapping)
         basa_layout_factory = getattr(self, "_mirai_basa_layout_factory", None)
         if basa_layout_factory is not None:
             if self.training:

@@ -322,13 +322,9 @@ def _nf4_quantize_2d(
     blocksize: int,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], _Nf4Meta]:
     bnb = _import_bnb_functional()
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "nf4 frozen-weight quantization requires CUDA; "
-            "bitsandbytes.quantize_4bit is a CUDA operator."
-        )
     with torch.no_grad():
-        source = weight.detach().to(device="cuda", dtype=torch.bfloat16).contiguous()
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        source = weight.detach().to(device=device, dtype=torch.bfloat16).contiguous()
         packed, quant_state = bnb.quantize_4bit(
             source,
             blocksize=int(blocksize),

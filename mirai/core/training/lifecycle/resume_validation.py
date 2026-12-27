@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from mirai.config.schema import (
+    canonical_muon_quantization,
     AdapterConfig,
     DatasetConfig,
     MemoryConfig,
@@ -41,6 +42,11 @@ def _with_defaults(payload: Any, defaults: dict[str, Any]) -> dict[str, Any]:
 
 _RESIDENCY_TRANSPORT_MEMORY_FIELDS: frozenset[str] = frozenset(
     {
+        "tape_sac_reload_cost_ms_per_gb",
+        "tape_sac_layer_profile_path",
+        "expert_prefetch_predictor_mode",
+        "dual_orientation_packed_backward",
+        "dual_orientation_host_budget_gib",
         "moe_permutation_elision",
         "moe_tile_skip_null_experts",
         "hardware_policy",
@@ -179,6 +185,9 @@ def _resume_contract_from_config(config: Any) -> dict[str, Any]:
     # equal when the current config leaves that field at its default. Without this,
     # every added adapter field silently breaks resume for pre-existing checkpoints.
     adapter_payload = _with_defaults(payload.get("adapter", {}), asdict(AdapterConfig()))
+    optimizer_payload["muon_state_quantization"] = canonical_muon_quantization(
+        optimizer_payload["type"], optimizer_payload["muon_state_quantization"]
+    )
     scheduler = str(optimizer_payload.get("scheduler", "constant")).strip().lower()
     # Extending a constant-scheduler run does not alter any already-applied
     # update. Other schedulers derive their trajectory from max_steps, so their

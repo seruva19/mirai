@@ -270,6 +270,7 @@ class Magi2Nf4ExpertStore(nn.Module):
     residency moves them exactly as it moved the BF16 parameters they replace.
     """
 
+    dual_orientation_supported = True
     quant_format = "nf4"
 
     def __init__(

@@ -13,7 +13,9 @@ import math
 import time
 import weakref
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
@@ -138,6 +140,7 @@ class _Node:
     time_ns: int
     event_pair: Any = None
     rng: Any = None
+    reload_bytes: int = 0
 
 
 @dataclass
@@ -548,6 +551,39 @@ class _Tape(TorchDispatchMode):
         self._fingerprint = fingerprint
         self._complete = True
 
+    def _node_cost(self, index):
+        node = self.nodes[index]
+        cost = self.controller.reload_cost_ms_per_gb
+        if not cost:
+            return node.time_ns
+        return node.time_ns + int(round(node.reload_bytes * cost * 1e-3))
+
+    def bind_profile(self, model, stack):
+        modules = dict(tape_sac_module(model).named_modules())
+        for layer in self.controller.layers:
+            module = modules.get(layer.module_prefix)
+            if module is None:
+                raise ValueError(f"TapeSAC module_prefix mismatch: {layer.module_prefix}")
+            starts = []
+
+            def begin(module, args, starts=starts):
+                starts.append(len(self.nodes))
+
+            def end(module, args, output, starts=starts, layer=layer):
+                # Divide a layer's transfer across replayable producers in proportion
+                # to output storage, preserving the exact byte total across rounding.
+                nodes = [n for n in self.nodes[starts.pop():] if n.safe]
+                total = sum(max(1, sum(n.sizes)) for n in nodes)
+                cumulative = assigned = 0
+                for node in nodes:
+                    cumulative += max(1, sum(node.sizes))
+                    share = layer.reload_bytes * cumulative // total
+                    node.reload_bytes += share - assigned
+                    assigned = share
+
+            stack.callback(module.register_forward_pre_hook(begin).remove)
+            stack.callback(module.register_forward_hook(end).remove)
+
     def _replay_cost(self, closures, available):
         uses = Counter(n for closure in closures for n in closure)
         sizes = {n: sum(self.nodes[n].sizes) for n in uses}
@@ -562,7 +598,7 @@ class _Tape(TorchDispatchMode):
         if transient > available and shared:
             shared.clear()
             transient = peak()
-        replay = sum(self.nodes[n].time_ns * (1 if n in shared else count) for n, count in uses.items())
+        replay = sum(self._node_cost(n) * (1 if n in shared else count) for n, count in uses.items())
         return transient, replay, shared
 
     def _solve(self, fingerprint: str, eligible: list[bool], groups: list[int]) -> TapeSACPlan:
@@ -574,17 +610,21 @@ class _Tape(TorchDispatchMode):
             raise RuntimeError("TapeSAC discarded storage became unsafe for replay.")
         closures = {i: self._closure(s.edge) for i, s in enumerate(self.slots)
                     if eligible[i] and s.edge is not None}
-        benefit = {
-            g: sum(self.nodes[n].time_ns for n in {n for i in by_group[g] for n in closures[i]})
-            for g in optional
-        }
+        producers = {g: {n for i in by_group[g] for n in closures[i]} for g in optional}
+        benefit = {g: sum(self._node_cost(n) for n in nodes) for g, nodes in producers.items()}
         optional.sort(key=lambda g: (benefit[g] / max(1, self.slots[by_group[g][0]].nbytes), g))
         optional = [g for g in optional if g not in self._evicted][:_MAX_CANDIDATES]
         frontier: list[tuple[int, int, tuple[int, ...]]] = [(0, 0, ())]
         for group in optional:
             size = self.slots[by_group[group][0]].nbytes
-            expanded = frontier + [(size + b, v + benefit[group], (*selected, group))
-                                   for b, v, selected in frontier]
+            expanded = frontier.copy()
+            for b, v, selected in frontier:
+                marginal = benefit[group]
+                if self.controller.reload_cost_ms_per_gb and selected:
+                    # An ancestor shared by saved groups can only be credited once.
+                    extra = producers[group].difference(*(producers[g] for g in selected))
+                    marginal = sum(self._node_cost(n) for n in extra)
+                expanded.append((size + b, v + marginal, (*selected, group)))
             # Checkmate/Rockmate (arXiv:1910.02653, 2307.01236): a shared
             # ancestor can dominate several individually expensive descendants.
             if self.controller.dependency_search and len(optional) <= 10:
@@ -706,10 +746,130 @@ class _Tape(TorchDispatchMode):
         return result
 
 
+@dataclass(frozen=True)
+class TapeSACLayer:
+    layer_id: int
+    module_prefix: str
+    reload_bytes: int
+    compute_ms: float
+    activation_bytes: int
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate TapeSAC field {key}.")
+        result[key] = value
+    return result
+
+
+def tape_sac_module(model) -> torch.nn.Module:
+    if not isinstance(model, torch.nn.Module):
+        model = getattr(model, "transformer", None)
+    if not isinstance(model, torch.nn.Module):
+        raise ValueError("A TapeSAC layer profile requires a model with named modules.")
+    return model
+
+
+def _validate_prefixes(names):
+    prefixes = set()
+    for name in names:
+        if (type(name) is not str or any(not part or part != part.strip() for part in name.split("."))
+                or name in prefixes):
+            raise ValueError("Invalid or duplicate module_prefix.")
+        prefixes.add(name)
+    for name in prefixes:
+        parent = name.rpartition(".")[0]
+        while parent:
+            if parent in prefixes:
+                raise ValueError(f"Overlapping TapeSAC module_prefix entries: {parent} and {name}.")
+            parent = parent.rpartition(".")[0]
+
+
+def load_tape_sac_layer_profile(path, *, architecture: str | None = None,
+                                num_layers: int | None = None) -> tuple[TapeSACLayer, ...]:
+    data = json.loads(Path(path).read_text(encoding="utf8"), object_pairs_hook=_unique_fields)
+    if type(data) is not dict or set(data) != {"version", "architecture", "layers"}:
+        raise ValueError("TapeSAC profile requires version, architecture and layers.")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ValueError("Invalid TapeSAC profile version.")
+    name = data["architecture"]
+    if type(name) is not str or not name.strip() or (architecture is not None and name != architecture):
+        raise ValueError("TapeSAC architecture mismatch.")
+    rows = data["layers"]
+    if type(rows) is not list or not rows or (num_layers is not None and len(rows) != num_layers):
+        raise ValueError("Invalid TapeSAC layers count.")
+    layers = {}
+    for row in rows:
+        if type(row) is not dict or set(row) != set(TapeSACLayer.__annotations__):
+            raise ValueError("Malformed TapeSAC layer fields.")
+        layer = TapeSACLayer(**row)
+        index = layer.layer_id
+        if type(index) is not int or not 0 <= index < len(rows) or index in layers:
+            raise ValueError("Invalid or duplicate layer_id.")
+        for field in ("reload_bytes", "activation_bytes"):
+            if type(row[field]) is not int or not 0 <= row[field] <= 2**63 - 1:
+                raise ValueError(f"Invalid TapeSAC {field}.")
+        ms = layer.compute_ms
+        if type(ms) not in (int, float) or not 0 <= ms <= 2**63 / 1e6:
+            raise ValueError("Invalid TapeSAC compute_ms.")
+        layers[index] = layer
+    _validate_prefixes(layer.module_prefix for layer in layers.values())
+    return tuple(layers[i] for i in range(len(rows)))
+
+
+def capture_tape_sac_layer_profile(model, step, *, architecture: str, path, module_prefixes=None):
+    """Measure one step, using leaf modules unless explicit layer boundaries are supplied."""
+    modules = dict(tape_sac_module(model).named_modules())
+    names = list(module_prefixes) if module_prefixes is not None else [
+        name for name, module in modules.items() if name and not any(module.children())
+    ]
+    _validate_prefixes(names)
+    if not names or any(n not in modules for n in names):
+        raise ValueError("Invalid TapeSAC module_prefix selection.")
+    if type(architecture) is not str or not architecture.strip():
+        raise ValueError("Invalid TapeSAC architecture.")
+    rows = {}
+    starts = {}
+
+    def begin(module, args):
+        device = next((x.device for x in _leaves(args) if x.is_cuda), None)
+        if device is not None:
+            torch.cuda.synchronize(device)
+        starts[module] = (time.perf_counter_ns(), device)
+
+    def end(module, args, output, name):
+        start, device = starts.pop(module)
+        if device is not None:
+            torch.cuda.synchronize(device)
+        elapsed = time.perf_counter_ns() - start
+        if name not in rows:
+            rows[name] = dict(
+                layer_id=len(rows), module_prefix=name,
+                reload_bytes=sum(p.numel() * p.element_size() for p in module.parameters()),
+                compute_ms=elapsed / 1e6,
+                activation_bytes=sum(x.numel() * x.element_size() for x in _leaves(output)),
+            )
+
+    with ExitStack() as stack:
+        for name in names:
+            module = modules[name]
+            stack.callback(module.register_forward_pre_hook(begin).remove)
+            stack.callback(module.register_forward_hook(partial(end, name=name)).remove)
+        step()
+    if not rows:
+        raise ValueError("TapeSAC captured no layers.")
+    payload = dict(version=1, architecture=architecture, layers=list(rows.values()))
+    Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf8")
+    return payload
+
+
 class TapeSACController:
     """One profiled plan per tensor shape, dtype and device bucket."""
 
-    def __init__(self, budget_bytes: int, recompute_moe_act: bool = False, *, dependency_search: bool = False):
+    def __init__(self, budget_bytes: int, recompute_moe_act: bool = False, *, dependency_search: bool = False,
+                 reload_cost_ms_per_gb: float = 0.0, layer_profile_path: str = "", architecture: str | None = None):
         if type(budget_bytes) is not int or not 0 < budget_bytes <= _MAX_BUDGET_BYTES:
             raise ValueError("TapeSAC requires a positive, bounded byte budget.")
         self.budget_bytes = budget_bytes
@@ -717,12 +877,24 @@ class TapeSACController:
         if type(dependency_search) is not bool:
             raise ValueError("TapeSAC dependency_search must be boolean.")
         self.dependency_search = dependency_search
+        if (type(reload_cost_ms_per_gb) not in (int, float) or reload_cost_ms_per_gb < 0
+                or not math.isfinite(reload_cost_ms_per_gb) or type(layer_profile_path) is not str):
+            raise ValueError("Invalid TapeSAC reload cost or profile path.")
+        self.reload_cost_ms_per_gb = reload_cost_ms_per_gb
+        self.layer_profile_path = layer_profile_path
+        self.architecture = architecture
+        self.layers = load_tape_sac_layer_profile(
+            layer_profile_path, architecture=architecture
+        ) if layer_profile_path else ()
+        self.profile_digest = hashlib.sha256(repr(self.layers).encode()).hexdigest()
         self.plans: dict[str, TapeSACPlan] = {}
 
     @contextmanager
     def context(self, inputs: Any, model: Any = None):
         _validate_tree(inputs)
         bucket = _bucket(inputs)
+        if self.layers and self.reload_cost_ms_per_gb:
+            model = tape_sac_module(model)
         tape = _Tape(self, inputs, model, self.plans.get(bucket), bucket)
         autograd = torch._C._autograd
         message = "TapeSAC cannot be nested with other saved-tensor hooks."
@@ -733,7 +905,9 @@ class TapeSACController:
             autograd._saved_tensors_hooks_disable(message)
         finally:
             autograd._saved_tensors_hooks_enable()
-        with torch.autograd.graph.saved_tensors_hooks(tape.pack, tape.unpack):
+        with ExitStack() as stack, torch.autograd.graph.saved_tensors_hooks(tape.pack, tape.unpack):
+            if self.layers and self.reload_cost_ms_per_gb and tape.plan is None:
+                tape.bind_profile(model, stack)
             with tape:
                 yield tape
             tape.finish()
@@ -748,6 +922,9 @@ class TapeSACController:
             payload["recompute_moe_act"] = True
         if self.dependency_search:
             payload["dependency_search"] = True
+        if self.reload_cost_ms_per_gb:
+            payload.update(version=2, reload_cost_ms_per_gb=self.reload_cost_ms_per_gb,
+                           layer_profile_path=self.layer_profile_path, profile_digest=self.profile_digest)
         return payload
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -755,10 +932,20 @@ class TapeSACController:
             raise ValueError("TapeSAC checkpoint policy or budget mismatch.")
         allowed_keys = {"version", "budget_bytes", "plans", "recompute_moe_act", "dependency_search"}
         required_keys = {"version", "budget_bytes", "plans"}
+        if state.get("version") == 2:
+            cost = state.get("reload_cost_ms_per_gb")
+            digest = state.get("profile_digest")
+            if (type(cost) not in (int, float) or not math.isfinite(cost) or cost <= 0
+                    or type(state.get("layer_profile_path")) is not str
+                    or type(digest) is not str or len(digest) != 64):
+                raise ValueError("Invalid TapeSAC checkpoint reload settings.")
+            fields = {"reload_cost_ms_per_gb", "layer_profile_path", "profile_digest"}
+            allowed_keys.update(fields)
+            required_keys.update(fields)
         if (
             not required_keys.issubset(state)
             or not set(state).issubset(allowed_keys)
-            or state["version"] != 1
+            or type(state["version"]) is not int or state["version"] not in (1, 2)
             or state["budget_bytes"] != self.budget_bytes
             or state.get("dependency_search", False) is not self.dependency_search
             or not isinstance(state["plans"], dict)
@@ -775,15 +962,23 @@ class TapeSACController:
             if plan.mandatory_bytes + plan.retained_bytes + plan.transient_bytes > self.budget_bytes:
                 raise ValueError("TapeSAC checkpoint plan exceeds its budget.")
             plans[bucket] = plan
+        if (state.get("reload_cost_ms_per_gb", 0) != self.reload_cost_ms_per_gb
+                or (self.reload_cost_ms_per_gb and (
+                    state.get("layer_profile_path") != self.layer_profile_path
+                    or state.get("profile_digest") != self.profile_digest
+                ))):
+            plans.clear()
         self.plans = plans
 
 
 def make_tape_sac_controller(
     budget_gib: float, recompute_moe_act: bool = False, *, dependency_search: bool = False,
+    reload_cost_ms_per_gb: float = 0.0, layer_profile_path: str = "", architecture: str | None = None,
 ) -> TapeSACController:
     budget = float(budget_gib)
     if not math.isfinite(budget) or not 0 < budget <= _MAX_BUDGET_BYTES / 1024**3:
         raise ValueError("memory.tape_sac_budget_gib must be finite, positive, and within the supported byte range.")
     return TapeSACController(
-        int(budget * 1024**3), recompute_moe_act=recompute_moe_act, dependency_search=dependency_search
+        int(budget * 1024**3), recompute_moe_act=recompute_moe_act, dependency_search=dependency_search,
+        reload_cost_ms_per_gb=reload_cost_ms_per_gb, layer_profile_path=layer_profile_path, architecture=architecture,
     )

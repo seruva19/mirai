@@ -596,8 +596,8 @@ class _MoEMLP(nn.Module):
         else:
             self.experts = _FloatExperts(config, device=device, dtype=dtype)
 
-    def forward(self, x):
-        indices, weights, _ = self.router(x)
+    def forward(self, x, *, routes=None):
+        indices, weights, _ = self.router(x) if routes is None else self.router(x, routes=routes)
         return self.experts(x, indices, weights)
 
 
@@ -640,12 +640,19 @@ class _ViduBlock(nn.Module):
         )
         return _attention_norm(q_norm, q), _attention_norm(k_norm, k), v, modulation
 
-    def _finish(self, x, attention, modulation, *, caption=False):
+    def _finish(self, x, attention, modulation, *, caption=False, token_merge=None):
         attn = self.self_attention
         proj, mlp = (attn.c_proj, self.c_mlp) if caption else (attn.x_proj, self.x_mlp)
         _, attn_gate, mlp_scale, mlp_gate = modulation
         x = x + _rms_norm(proj(attention.flatten(-2))) * attn_gate
-        return x + _rms_norm(mlp(_rms_norm(x) * mlp_scale)) * mlp_gate
+        inputs = _rms_norm(x) * mlp_scale
+        if token_merge is None:
+            output = mlp(inputs)
+        else:
+            merged = token_merge.merge(inputs)
+            output = mlp(merged, routes=token_merge.routes) if isinstance(mlp, _MoEMLP) else mlp(merged)
+            output = token_merge.restore(output)
+        return x + _rms_norm(output) * mlp_gate
 
     def _attention(self, q, context, *, self_attention=False):
         if len(context) == 1:
@@ -697,6 +704,7 @@ class _ViduBlock(nn.Module):
         clean_condition=None,
         clean_table_index=None,
         cache_rotated=False,
+        token_merge=None,
     ):
         if caption is not None:
             return self._prefill(
@@ -729,7 +737,7 @@ class _ViduBlock(nn.Module):
         context.extend(static_context)
         attention = self._attention(q, context, self_attention=len(context) == 1)
         return (
-            self._finish(x, attention, modulation),
+            self._finish(x, attention, modulation, token_merge=token_merge),
             (k if cache_rotated else normalized_k, v),
             source,
             source_kv,
@@ -892,13 +900,15 @@ class ViduS3MoEBackbone(nn.Module):
         condition = self._condition(timestep, x.shape[0])
         caption = self.c_embed(caption_embeds)
         clean = self._condition(0.0, x.shape[0])
+        policy = getattr(self, "_mirai_token_merge", None)
+        plan = policy.grid(grid, [0] * x.shape[0], x.device, keep) if policy and self.training else None
         checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
         for i, block in enumerate(self.vidu_blocks):
             update_context = i + 1 < self.config.num_layers
             if checkpoint_blocks:
                 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-                step = partial(self._block_step, block, rope, target_rope, segment, update_context)
+                step = partial(self._block_step, block, rope, target_rope, segment, update_context, token_merge=plan)
                 args = (x, caption, condition, clean)
                 if source is not None:
                     args += (source,)
@@ -907,7 +917,7 @@ class ViduS3MoEBackbone(nn.Module):
                     outputs = checkpoint(step, *args, use_reentrant=False)
             else:
                 outputs = self._block_step(
-                    block, rope, target_rope, segment, update_context, x, caption, condition, clean, source
+                    block, rope, target_rope, segment, update_context, x, caption, condition, clean, source, token_merge=plan
                 )
             x, caption = outputs[:2]
             source = outputs[2] if len(outputs) == 3 else None
@@ -922,7 +932,7 @@ class ViduS3MoEBackbone(nn.Module):
         return self._unpatch(x, grid, condition, hidden_states.dtype)
 
     @staticmethod
-    def _block_step(block, rope, target_rope, segment, update_context, x, caption, condition, clean, source=None):
+    def _block_step(block, rope, target_rope, segment, update_context, x, caption, condition, clean, source=None, *, token_merge=None):
         _, caption, _, caption_kv = block(
             None, clean, None, caption=caption, update_context=update_context
         )
@@ -932,6 +942,7 @@ class ViduS3MoEBackbone(nn.Module):
             rope,
             static_context=(caption_kv,),
             target_rope=target_rope,
+            token_merge=token_merge,
             source=source,
             source_segment=segment,
             clean_condition=clean,
@@ -962,6 +973,7 @@ class ViduS3MoEBackbone(nn.Module):
         x,
         condition,
         *extra,
+        token_merge=None,
     ):
         pos = 0
         clean_condition = None
@@ -992,6 +1004,7 @@ class ViduS3MoEBackbone(nn.Module):
             source_kv=reused_source_kv,
             clean_condition=clean_condition,
             cache_rotated=cache_rotated,
+            token_merge=token_merge,
         )
         outputs = [x_out, current[0], current[1]]
         if has_source:
@@ -1038,6 +1051,8 @@ class ViduS3MoEBackbone(nn.Module):
         cache_rotated = frame_index < cache.sink_frames
         side = getattr(self, "_mirai_ladder_side", None)
         state = None
+        policy = getattr(self, "_mirai_token_merge", None)
+        plan = policy.grid(grid, [0] * x.shape[0], x.device) if policy and self.training else None
         pending, source_kvs = [], []
         if checkpoint_blocks:
             from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
@@ -1070,6 +1085,7 @@ class ViduS3MoEBackbone(nn.Module):
                 len(static),
                 has_source,
                 has_reuse_source,
+                token_merge=plan,
             )
             if checkpoint_blocks:
                 with set_checkpoint_early_stop(False):

@@ -3444,9 +3444,17 @@ class MultiHeadMoELayer(nn.Module):
         # Mirai edit: the optional packed backend can submit the independent
         # shared branch while its first routed weight transfer is pending.
         overlap = getattr(self.moe_mlp, "_mirai_shared_overlap", None)
-        if overlap is not None:
+        plan = getattr(modality_dispatcher, "token_merge", None)
+        if plan is not None:
+            token = _CHECKPOINT_ROUTES.set(plan.routes.checkpoint_route)
+            try:
+                moe_out = plan.restore(self.moe_mlp(plan.merge(moe_input)))
+            finally:
+                _CHECKPOINT_ROUTES.reset(token)
+        elif overlap is not None:
             return overlap(self, moe_input, norm_output, modality_dispatcher)
-        moe_out = self.moe_mlp(moe_input)
+        else:
+            moe_out = self.moe_mlp(moe_input)
         moe_out = self.merge_linear(moe_out)
         return moe_out + self._shared_expert_forward(norm_output, modality_dispatcher)
 
@@ -4049,6 +4057,12 @@ class Transformer(nn.Module):
         modality_mapping = modality_mapping.clone()
         modality_mapping[time_mask] = Modality.TEXT
         modality_dispatcher = ModalityDispatcher(modality_mapping, 3)
+        policy = getattr(self, "_mirai_token_merge", None)
+        if policy is not None and self.training:
+            modality_dispatcher.token_merge = policy.packed(
+                coords_mapping, modality_mapping == Modality.VIDEO, varlen_handler.cu_seqlens_q,
+                modality_dispatcher.permute_mapping,
+            )
         training_factory = getattr(self, "_mirai_training_layout_factory", None)
         if training_factory is not None and self.training:
             if (cp_split_sizes.numel() != 1 or psm.get_world_size("ep") > 1

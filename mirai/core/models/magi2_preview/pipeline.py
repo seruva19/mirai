@@ -635,7 +635,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             or self._packed_stream_backend not in {"staged", "direct_io", "io_uring"}
         ):
             raise ValueError("MAGI-2 expert_read_gap_bytes requires a cached host-backed packed stream.")
-        self._expert_prefetch_lookahead = family.get("expert_prefetch_lookahead", 0)
+        predictor_mode = getattr(memory_config, "expert_prefetch_predictor_mode", "off")
+        self._grouter_prefetch = predictor_mode == "grouter"
+        if predictor_mode == "online":
+            self._packed_stream_online_lookahead_rank = 16
+        self._expert_prefetch_lookahead = 1 if predictor_mode == "residual" else family.get("expert_prefetch_lookahead", 0)
         if type(self._expert_prefetch_lookahead) is not int or self._expert_prefetch_lookahead not in (0, 1, 2):
             raise ValueError("MAGI-2 expert_prefetch_lookahead must be 0, 1, or 2.")
         if self._expert_prefetch_lookahead:
@@ -663,6 +667,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         training_prefetch_enabled = any((
             self._packed_stream_backward_oracle_depth,
             self._packed_stream_timestep_warmup_bins,
+            self._grouter_prefetch,
             self._packed_stream_online_lookahead_rank,
         ))
         if training_prefetch_enabled and (
@@ -1231,6 +1236,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         if any((
             backward_oracle_depth,
             timestep_warmup_bins,
+            getattr(self, "_grouter_prefetch", False),
             online_lookahead_rank,
         )):
             from mirai.core.models.magi2_preview.expert_lookahead import attach_magi2_training_prefetch
@@ -1240,6 +1246,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
                 oracle_depth=backward_oracle_depth,
                 oracle_bytes=getattr(self, "_packed_backward_bytes", 0),
                 timestep_bins=timestep_warmup_bins,
+                grouter=getattr(self, "_grouter_prefetch", False),
                 online_rank=online_lookahead_rank,
                 contextual=getattr(self, "_expert_contextual_lookahead", False),
             )
@@ -4606,6 +4613,23 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             str(cfg.adapter.type).strip().lower() == "lora"
             and str(cfg.adapter.target_preset).strip().lower() == "attn_router_routed_experts"
         )
+
+    expert_prefetch_predictor_modes = ("residual", "online", "grouter")
+
+    def validate_expert_prefetch(self, cfg: Any) -> None:
+        if cfg.training.grad_accum_schedule == "layerwise":
+            raise ValueError("expert_prefetch_predictor_mode requires a full forward pass, incompatible with layerwise.")
+        family = cfg.model.params.family_params or {}
+        for key in ("expert_prefetch_lookahead", "expert_contextual_lookahead"):
+            if family.get(key):
+                raise ValueError(f"expert_prefetch_predictor_mode conflicts with {key}.")
+        memory = cfg.memory
+        host = memory.packed_stream_backend in ("staged", "direct_io", "io_uring") and memory.packed_stream_cache_gib > 0
+        gds = (memory.expert_prefetch_predictor_mode == "residual" and memory.packed_stream_backend == "gds"
+               and memory.packed_stream_gds_vram_lookahead_slots > 0)
+        if (memory.weight_residency_strategy != "stream_disk" or not memory.frozen_weight_packed_state_path
+                or not (host or gds)):
+            raise ValueError("expert_prefetch_predictor_mode requires packed streaming with a supported cache.")
 
     def supports_token_masking(self, cfg: Any = None) -> bool:
         _ = cfg

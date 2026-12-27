@@ -767,6 +767,8 @@ class TrainingSection:
     expert_major_grad_accum: bool = False
     router_drift_control_weight: float = 0.0
     router_drift_control_ema_decay: float = 0.0
+    spatiotemporal_token_merge_mode: str = "off"
+    spatiotemporal_token_merge_ratio: float = 0.0
     training_stack_profile: str = "off"
     training_stack_profile_cache: str = ""
     fused_dit_block: bool = False
@@ -849,6 +851,7 @@ class OptimizerConfig:
     prodigy_growth_rate: float = math.inf
     prodigy_slice_p: int = 1
     lora_pro_damping: float = 1e-8
+    muon_state_quantization: str = field(default="none", kw_only=True)
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
@@ -869,6 +872,18 @@ class OptimizerConfig:
     zenflow_hot_expert_fraction: float = 0.2
     zenflow_cold_update_interval: int = 2
     in_backward_expert_step: bool = False
+
+    def __post_init__(self) -> None:
+        canonical_muon_quantization(self.type, self.muon_state_quantization)
+
+
+def canonical_muon_quantization(kind: str, value: str) -> str:
+    expected = {"muon_8bit": "int8", "muon_q4": "int4"}.get(str(kind).strip().lower(), "none")
+    if type(value) is not str or value not in ("none", expected):
+        allowed = "none" if expected == "none" else f"none or {expected}"
+        raise ConfigError(f"optimizer.muon_state_quantization must be a string ({allowed}) for {kind}.")
+    return expected
+
 
 @dataclass
 class AdapterConfig:
@@ -1050,6 +1065,9 @@ class MemoryConfig:
     activation_checkpointing_policy: str = "none"
     tape_sac_budget_gib: float = 0.0
     tape_sac_recompute_moe_act: bool = False
+    tape_sac_reload_cost_ms_per_gb: float = field(default=0.0, kw_only=True)
+    tape_sac_layer_profile_path: str = field(default="", kw_only=True)
+    expert_prefetch_predictor_mode: str = field(default="off", kw_only=True)
     tape_sac_dependency_search: bool = False
     frozen_weight_quantization: str = "none"
     non_expert_quantization: str = "none"
@@ -1098,6 +1116,8 @@ class MemoryConfig:
     moe_kernel_backend: str = "auto"
     flashinfer_graph_max_tokens: int = 0
     cuda_memory_fraction: float = 1.0
+    dual_orientation_packed_backward: bool = False
+    dual_orientation_host_budget_gib: float = 0.0
     minimum_system_memory_gib: float = 0.0
     block_swap_memory_check_interval_seconds: float = 0.0
     # Independent page-locked host-memory ceiling for block residency and packed
@@ -1201,9 +1221,26 @@ class MemoryConfig:
     residency_exclusive_vram_ram: bool = False
     residency_unified_boundary_budget: bool = False
 
+    def validate_prefetch_and_reload(self) -> None:
+        cost = self.tape_sac_reload_cost_ms_per_gb
+        if type(cost) not in (int, float) or cost < 0 or not math.isfinite(cost):
+            raise ConfigError("memory.tape_sac_reload_cost_ms_per_gb must be a finite nonnegative number.")
+        if type(self.tape_sac_layer_profile_path) is not str:
+            raise ConfigError("memory.tape_sac_layer_profile_path must be a string.")
+        if self.activation_checkpointing_policy != "tape_sac":
+            for key in ("tape_sac_reload_cost_ms_per_gb", "tape_sac_layer_profile_path"):
+                if getattr(self, key):
+                    raise ConfigError(f"memory.{key} requires activation_checkpointing_policy='tape_sac'.")
+        mode = self.expert_prefetch_predictor_mode
+        if type(mode) is not str or mode not in ("off", "residual", "online", "grouter"):
+            raise ConfigError("memory.expert_prefetch_predictor_mode must be off, residual, online or grouter.")
+        if mode != "off" and self.packed_stream_online_lookahead_rank:
+            raise ConfigError("memory.expert_prefetch_predictor_mode conflicts with packed_stream_online_lookahead_rank.")
+
     def __post_init__(self) -> None:
         if self.non_expert_quantization not in ("none", "fp8", "nf4"):
             raise ConfigError("memory.non_expert_quantization must be none, fp8 or nf4.")
+        self.validate_prefetch_and_reload()
         if type(self.tape_sac_recompute_moe_act) is not bool:
             raise ConfigError("memory.tape_sac_recompute_moe_act must be a boolean.")
         if type(self.tape_sac_dependency_search) is not bool:
@@ -1459,11 +1496,11 @@ class TrainingConfig:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> TrainingConfig:
+    def from_dict(cls, payload: dict[str, Any], *, user_raw: dict[str, Any] | None = None) -> TrainingConfig:
         model_table = _validate_root(payload)
         from .training_stack_profile import expand_profile
 
-        payload = expand_profile(payload)
+        payload = expand_profile(payload, user_raw=user_raw)
         inference = _parse_inference(payload)
         model = _parse_model(model_table)
         strategy = _parse_strategy(payload)
@@ -1476,6 +1513,7 @@ class TrainingConfig:
         logging_cfg, compliance_cfg = _parse_logging_and_compliance(payload)
         memory_table = _expect_table("memory", payload.get("memory", {}))
         memory_cfg = _parse_memory(memory_table, model)
+        validate_layout_options(training, memory_cfg)
         validate_video_execution(training, memory_cfg)
         _validate_expert_cache(memory_cfg, inference, model, training, adapter)
         _validate_training_memory(memory_cfg, model, training, adapter, optimizer)
@@ -1493,6 +1531,64 @@ class TrainingConfig:
             compliance=compliance_cfg,
             memory=memory_cfg,
         )
+
+
+def dual_orientation_error(memory: MemoryConfig, blocks_to_swap: int, adapter_type: str) -> str | None:
+    if memory.non_expert_quantization not in ("none", "nf4"):
+        return "dual_orientation_packed_backward requires non_expert_quantization=none or nf4."
+    if str(memory.expert_precision_plan_path).strip():
+        return "dual_orientation_packed_backward cannot use an expert_precision_plan_path."
+    fmt = memory.frozen_weight_quantization
+    if fmt not in ("nf4", "int8", "none"):
+        return f"dual_orientation_packed_backward cannot exactly reorient {fmt}."
+    if (memory.weight_residency_strategy != "disabled" or blocks_to_swap
+            or memory.expert_weight_access not in (
+                "auto", "full_dequant", "active_dequant", "chunked_dequant", "active_group_dequant"
+            )):
+        return "dual_orientation_packed_backward requires resident weights."
+    if (memory.moe_expert_autograd != "standard" or memory.moe_gemm_backend not in ("auto", "bmm")
+            or memory.moe_kernel_backend not in ("auto", "torch", "grouped")
+            or memory.moe_routed_gemm != "disabled" or memory.moe_dispatch == "triton_persistent"
+            or memory.moe_gemm_backend_forward not in ("", "auto", "bmm")
+            or memory.moe_gemm_backend_dx not in ("", "auto", "bmm")
+            or memory.moe_packed_backward != "reference"):
+        return "dual_orientation_packed_backward requires standard unfused expert projections."
+    if adapter_type == "selected_expert":
+        return "dual_orientation_packed_backward requires frozen weights."
+    return None
+
+
+def token_merge_error(params: ModelParams, policies: dict[str, dict[str, Any]]) -> str | None:
+    if str(params.moe_routing_mode).strip().lower() != "token_choice":
+        return "spatiotemporal_token_merge requires moe_routing_mode='token_choice'."
+    if policies.get("mixture_of_depths", {}).get("enabled", False):
+        return "spatiotemporal_token_merge cannot combine with mixture_of_depths."
+    if params.moe_chain_of_experts:
+        return "spatiotemporal_token_merge cannot combine with moe_chain_of_experts."
+    if (params.moe_lightweight_top_k or params.moe_zero_experts
+            or params.moe_copy_experts or params.moe_constant_experts):
+        return "spatiotemporal_token_merge cannot combine with lightweight experts."
+    return None
+
+
+def validate_layout_options(training: TrainingSection, memory: MemoryConfig) -> None:
+    mode = training.spatiotemporal_token_merge_mode
+    ratio = training.spatiotemporal_token_merge_ratio
+    if type(mode) is not str or mode not in ("off", "static_patches"):
+        raise ConfigError("training.spatiotemporal_token_merge_mode must be off or static_patches.")
+    if type(ratio) not in (int, float) or not 0 <= ratio <= 0.5:
+        raise ConfigError("training.spatiotemporal_token_merge_ratio must be a finite number in [0, 0.5].")
+    if ratio and mode != "static_patches":
+        raise ConfigError("training.spatiotemporal_token_merge_ratio > 0 requires static_patches.")
+    if mode == "static_patches" and not ratio:
+        raise ConfigError("static_patches requires a positive spatiotemporal_token_merge_ratio.")
+    budget = memory.dual_orientation_host_budget_gib
+    if type(memory.dual_orientation_packed_backward) is not bool:
+        raise ConfigError("memory.dual_orientation_packed_backward must be a bool.")
+    if type(budget) not in (int, float) or not 0 <= budget < math.inf:
+        raise ConfigError("memory.dual_orientation_host_budget_gib must be a finite number >= 0.")
+    if budget and not memory.dual_orientation_packed_backward:
+        raise ConfigError("dual_orientation_host_budget_gib requires dual_orientation_packed_backward.")
 
 
 def _validate_root(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3769,6 +3865,8 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
         "expert_major_grad_accum",
         "router_drift_control_weight",
         "router_drift_control_ema_decay",
+        "spatiotemporal_token_merge_mode",
+        "spatiotemporal_token_merge_ratio",
         "training_stack_profile",
         "training_stack_profile_cache",
         "fused_dit_block",
@@ -4283,6 +4381,8 @@ def _parse_training(payload: dict[str, Any]) -> TrainingSection:
         expert_major_grad_accum=training_table.get("expert_major_grad_accum", False),
         router_drift_control_weight=training_table.get("router_drift_control_weight", 0.0),
         router_drift_control_ema_decay=training_table.get("router_drift_control_ema_decay", 0.0),
+        spatiotemporal_token_merge_mode=training_table.get("spatiotemporal_token_merge_mode", "off"),
+        spatiotemporal_token_merge_ratio=training_table.get("spatiotemporal_token_merge_ratio", 0.0),
         training_stack_profile=training_table.get("training_stack_profile", "off"),
         training_stack_profile_cache=training_table.get("training_stack_profile_cache", ""),
         fused_dit_block=training_table.get("fused_dit_block", False),
@@ -4395,6 +4495,7 @@ def _parse_optimizer(payload: dict[str, Any]) -> OptimizerConfig:
         "prodigy_growth_rate",
         "prodigy_slice_p",
         "lora_pro_damping",
+        "muon_state_quantization",
         "muon_momentum",
         "muon_nesterov",
         "muon_ns_steps",
@@ -4445,6 +4546,7 @@ def _parse_optimizer(payload: dict[str, Any]) -> OptimizerConfig:
         lora_pro_damping=float(
             optimizer_table.get("lora_pro_damping", 1e-8)
         ),
+        muon_state_quantization=optimizer_table.get("muon_state_quantization", "none"),
         muon_momentum=float(optimizer_table.get("muon_momentum", 0.95)),
         muon_nesterov=bool(optimizer_table.get("muon_nesterov", True)),
         muon_ns_steps=int(optimizer_table.get("muon_ns_steps", 5)),
@@ -5394,6 +5496,9 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         "activation_checkpointing_policy",
         "tape_sac_budget_gib",
         "tape_sac_recompute_moe_act",
+        "tape_sac_reload_cost_ms_per_gb",
+        "tape_sac_layer_profile_path",
+        "expert_prefetch_predictor_mode",
         "tape_sac_dependency_search",
         "frozen_weight_quantization",
         "non_expert_quantization",
@@ -5440,6 +5545,8 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         "moe_kernel_backend",
         "flashinfer_graph_max_tokens",
         "cuda_memory_fraction",
+        "dual_orientation_packed_backward",
+        "dual_orientation_host_budget_gib",
         "minimum_system_memory_gib",
         "block_swap_memory_check_interval_seconds",
         "max_pinned_host_gib",
@@ -5592,6 +5699,9 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         activation_checkpointing_policy=str(memory_table.get("activation_checkpointing_policy", "none")).strip().lower(),
         tape_sac_budget_gib=float(memory_table.get("tape_sac_budget_gib", 0.0)),
         tape_sac_recompute_moe_act=tape_sac_recompute_moe_act,
+        tape_sac_reload_cost_ms_per_gb=memory_table.get("tape_sac_reload_cost_ms_per_gb", 0.0),
+        tape_sac_layer_profile_path=memory_table.get("tape_sac_layer_profile_path", ""),
+        expert_prefetch_predictor_mode=memory_table.get("expert_prefetch_predictor_mode", "off"),
         tape_sac_dependency_search=memory_table.get("tape_sac_dependency_search", False),
         frozen_weight_quantization=_fwq_raw,
         non_expert_quantization=non_expert,
@@ -5673,6 +5783,8 @@ def _parse_memory(memory_table: dict[str, Any], model: ModelConfig) -> MemoryCon
         moe_kernel_backend=str(memory_table.get("moe_kernel_backend", "auto")),
         flashinfer_graph_max_tokens=graph_tokens,
         cuda_memory_fraction=float(memory_table.get("cuda_memory_fraction", 1.0)),
+        dual_orientation_packed_backward=memory_table.get("dual_orientation_packed_backward", False),
+        dual_orientation_host_budget_gib=memory_table.get("dual_orientation_host_budget_gib", 0.0),
         minimum_system_memory_gib=float(
             memory_table.get("minimum_system_memory_gib", 0.0)
         ),

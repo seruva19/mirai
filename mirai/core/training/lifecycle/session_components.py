@@ -135,6 +135,7 @@ def build_training_runtime_components(
         prodigy_slice_p=config.optimizer.prodigy_slice_p,
         lora_pairs=lora_pairs,
         lora_pro_damping=config.optimizer.lora_pro_damping,
+        muon_state_quantization=config.optimizer.muon_state_quantization,
         muon_momentum=config.optimizer.muon_momentum,
         muon_nesterov=config.optimizer.muon_nesterov,
         muon_ns_steps=config.optimizer.muon_ns_steps,

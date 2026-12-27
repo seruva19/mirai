@@ -1272,6 +1272,7 @@ class LingBotVideoRouter(nn.Module):
         logit_delta: Optional[torch.Tensor] = None,
         valid_token_mask: Optional[torch.Tensor] = None,
         route_scope_mask: Optional[torch.Tensor] = None,
+        routes=None,
     ):
         self._validate_expert_deletion_runtime()
         if not self.training:
@@ -1343,6 +1344,8 @@ class LingBotVideoRouter(nn.Module):
             top_indices = self._group_limited_topk(scores_for_choice)
         else:
             top_indices = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
+        if routes is not None:
+            top_indices = routes.select(self, top_indices)
         top_scores = scores.gather(1, top_indices)
         if self.top_k > 1 and self.norm_topk_prob:
             top_scores = top_scores / (top_scores.sum(dim=-1, keepdim=True) + 1e-20)
@@ -1453,6 +1456,8 @@ class LingBotVideoRouter(nn.Module):
 class LingBotVideoGroupedExperts(nn.Module):
     """Weight layout matches GroupedExperts: w1 [E,I,H], w2 [E,H,I], w3 [E,I,H]. Eager per-expert compute."""
 
+    dual_orientation_supported = True
+    dual_orientation_bf16 = True
     mirai_expert_tensor_host = True
     manages_logical_expert_routes = False
 
@@ -1938,7 +1943,8 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         *,
         route_token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self._mirai_importance_calibration_observer is not None:
+        if (self._mirai_importance_calibration_observer is not None
+                or getattr(self.experts, "_dual_orientation_cache", None) is not None):
             return self._run_experts_for_loop(
                 tokens,
                 counts,
@@ -2073,12 +2079,18 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             observer = self._mirai_importance_calibration_observer
             if observer is not None:
                 observer.record(expert_idx, ("w1", "w3"), expert_tokens)
-            h = F.silu(expert_tokens @ self.experts.w1[expert_idx].transpose(-2, -1))
-            h = h * (expert_tokens @ self.experts.w3[expert_idx].transpose(-2, -1))
+            cache = getattr(self.experts, "_dual_orientation_cache", None)
+            if cache is None:
+                h = F.silu(expert_tokens @ self.experts.w1[expert_idx].transpose(-2, -1))
+                h = h * (expert_tokens @ self.experts.w3[expert_idx].transpose(-2, -1))
+            else:
+                h = F.silu(cache.project(expert_tokens, self.experts, "w1", expert_idx))
+                h = h * cache.project(expert_tokens, self.experts, "w3", expert_idx)
             self._capture_expert_intermediate(h)
             if observer is not None:
                 observer.record(expert_idx, "w2", h)
-            h = h @ self.experts.w2[expert_idx].transpose(-2, -1)
+            h = (h @ self.experts.w2[expert_idx].transpose(-2, -1) if cache is None
+                 else cache.project(h, self.experts, "w2", expert_idx))
             outputs.append(h)
         if not outputs:
             if self.router._compact_routes is None:
@@ -2720,6 +2732,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         router_logit_delta: Optional[torch.Tensor] = None,
         route_scope_mask: Optional[torch.Tensor] = None,
         saliency_router_input: Optional[torch.Tensor] = None,
+        routes=None,
     ):
         # hidden_states: (B, S, H); padding_mask: (B*S,) with 1=valid (only needed when B>1)
         B = hidden_states.shape[0]
@@ -2759,6 +2772,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 logit_delta=router_logit_delta,
                 valid_token_mask=padding_mask,
                 route_scope_mask=route_scope_mask,
+                **({"routes": routes} if routes is not None else {}),
             )
             if self.training and getattr(self.router, "cache_aware_joint_aux", None) is not None:
                 self.router.training_joint_aux_tokens = tokens
@@ -2893,8 +2907,13 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         timestep_router_input: Optional[torch.Tensor] = None,
         route_scope_mask: Optional[torch.Tensor] = None,
         saliency_router_input: Optional[torch.Tensor] = None,
+        routes=None,
     ):
         extension = self.chain_of_experts
+        if routes is not None and (extension is not None or self.router._expert_choice_extension is not None
+                                   or self.router._lightweight_expert_extension is not None
+                                   or self.router._route_selection_extension is not None):
+            raise ValueError("Token merge replay requires native token-choice routing.")
         if extension is not None and self.router._expert_deletion_plan is not None:
             raise RuntimeError("DIET expert deletion does not support chain-of-experts routing.")
         if extension is None:
@@ -2905,6 +2924,7 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                 timestep_router_input,
                 route_scope_mask=route_scope_mask,
                 saliency_router_input=saliency_router_input,
+                routes=routes,
             )
         if self.router._expert_choice_extension is not None:
             raise RuntimeError(
@@ -3010,7 +3030,10 @@ class LingBotVideoBlock(nn.Module):
         mixture_of_depths_valid_mask=None,
         qk_rope_grid: Optional[LingBotVideoQKRopeGrid] = None,
         vsqa_context=None,
+        token_merge=None,
     ):
+        if token_merge is not None and mixture_of_depths_scores is not None:
+            raise ValueError("Token merging requires the original video grid.")
         if mixture_of_depths_scores is not None:
             if parallel_config is not None:
                 raise ValueError(
@@ -3120,7 +3143,21 @@ class LingBotVideoBlock(nn.Module):
 
         ffn_router_input = self.norm2(x)
         ffn_in = (ffn_router_input * scale_mlp + shift_mlp).to(bulk_dtype)
+        if token_merge is not None:
+            ffn_in = token_merge.merge(ffn_in)
+            ffn_router_input = token_merge.merge(ffn_router_input)
+            kept = token_merge.context.kept
+            if moe_padding_mask is not None:
+                moe_padding_mask = moe_padding_mask.index_select(0, kept)
+            if moe_route_scope_mask is not None:
+                moe_route_scope_mask = moe_route_scope_mask.index_select(1, kept)
+            if moe_saliency_states is not None:
+                moe_saliency_states = token_merge.merge(moe_saliency_states)
+            if router_timestep_input is not None and router_timestep_input.shape[1] > 1:
+                router_timestep_input = router_timestep_input.index_select(1, kept)
         if isinstance(self.ffn, LingBotVideoSparseMoeBlock):
+            if token_merge is not None and self.ffn.get_diet_capture_observer() is not None:
+                raise ValueError("Token merging cannot change the layout during expert capture.")
             if self.ffn.get_diet_capture_observer() is None:
                 ffn_out = self.ffn(
                     ffn_in,
@@ -3129,6 +3166,7 @@ class LingBotVideoBlock(nn.Module):
                     timestep_router_input=router_timestep_input,
                     route_scope_mask=moe_route_scope_mask,
                     saliency_router_input=moe_saliency_states,
+                    **({"routes": token_merge.routes} if token_merge is not None else {}),
                 )
             else:
                 previous_postprocess = getattr(self.ffn, "_diet_parent_postprocess", None)
@@ -3150,6 +3188,8 @@ class LingBotVideoBlock(nn.Module):
                     self.ffn._diet_parent_postprocess = previous_postprocess
         else:
             ffn_out = self.ffn(ffn_in)
+        if token_merge is not None:
+            ffn_out = token_merge.restore(ffn_out)
         ffn_normed = self.norm_post_ffn(ffn_out)
         x = x + (gate_mlp * ffn_normed).to(x.dtype)
         return x
@@ -3525,6 +3565,15 @@ class LingBotVideoTransformer3DModel(nn.Module):
             text_lens, encoder_attention_mask, L, B
         )
         packed_batch = B > 1
+        policy = getattr(self, "_mirai_token_merge", None)
+        merge_args = {}
+        if policy is not None and self.training:
+            if getattr(self, "_parallel_config", None) is not None:
+                raise ValueError("Token merging requires a local video grid.")
+            merge_args["token_merge"] = policy.grid(
+                (gt, gh, gw), text_lens_list if packed_batch else [L], device,
+                token_mask_plan.keep_indices if mask_active else None,
+            )
         dispersive_runtime = (
             self._mirai_dispersive_loss_runtime if self.training else None
         )
@@ -4004,6 +4053,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                         packed_indices=packed_indices,
                         parallel_config=parallel_config,
                         router_timestep_input=input_router_timestep,
+                        **merge_args,
                         moe_route_scope_mask=current_route_scope_mask,
                         moe_saliency_states=moe_saliency_states,
                         mixture_of_depths_scores=current_depth_scores,
@@ -4210,6 +4260,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
                         packed_indices=packed_indices,
                         parallel_config=parallel_config,
                         router_timestep_input=temb_input,
+                        **merge_args,
                         moe_route_scope_mask=moe_route_scope_mask,
                         moe_saliency_states=moe_saliency_states,
                         mixture_of_depths_scores=mixture_of_depths_scores,

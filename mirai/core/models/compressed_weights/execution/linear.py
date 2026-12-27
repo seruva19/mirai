@@ -54,6 +54,9 @@ if torch is not None:
         @staticmethod
         def forward(ctx, x, owner):
             weight = owner._materialize_weight(dtype=x.dtype, device=x.device)
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_ticket = cache.prime(owner, "weight", weight)
             output = F.linear(x, weight)
             ctx.owner = owner
             ctx.input_dtype = x.dtype
@@ -61,10 +64,13 @@ if torch is not None:
 
         @staticmethod
         def backward(ctx, grad_output):
-            weight = ctx.owner._materialize_weight(
-                dtype=ctx.input_dtype,
-                device=grad_output.device,
-            )
+            if hasattr(ctx, "weight_ticket"):
+                weight = ctx.weight_ticket.fetch(grad_output.device).mT
+            else:
+                weight = ctx.owner._materialize_weight(
+                    dtype=ctx.input_dtype,
+                    device=grad_output.device,
+                )
             grad_input = grad_output.to(dtype=ctx.input_dtype) @ weight
             return grad_input, None
 
@@ -160,6 +166,9 @@ if torch is not None:
 
         @staticmethod
         def forward(ctx, x, weight, owner, key, expert_idx):
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_ticket = cache.prime(owner, (key, int(expert_idx)), weight)
             output = x @ weight.transpose(-2, -1)
             ctx.owner = owner
             ctx.key = str(key)
@@ -170,12 +179,15 @@ if torch is not None:
 
         @staticmethod
         def backward(ctx, grad_output):
-            weight = ctx.owner._dequantize_expert(
-                ctx.key,
-                ctx.expert_idx,
-                dtype=ctx.input_dtype,
-                device=grad_output.device,
-            )
+            if hasattr(ctx, "weight_ticket"):
+                weight = ctx.weight_ticket.fetch(grad_output.device).mT
+            else:
+                weight = ctx.owner._dequantize_expert(
+                    ctx.key,
+                    ctx.expert_idx,
+                    dtype=ctx.input_dtype,
+                    device=grad_output.device,
+                )
             grad_input = _expert_dx(grad_output.to(dtype=ctx.input_dtype), weight, ctx.precision)
             return grad_input, None, None, None, None
 
@@ -196,6 +208,9 @@ if torch is not None:
             weight = owner._cached_expert_stack(
                 key, expert_indices, dtype=x.dtype, device=x.device
             )
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_ticket = cache.prime(owner, key, weight, expert_indices)
             output = torch.bmm(x, weight.transpose(-2, -1))
             ctx.owner = owner
             ctx.precision = _backward_precision()
@@ -211,12 +226,15 @@ if torch is not None:
                 if cache is None:
                     raise RuntimeError("Microbatch cache scope ended before backward.")
                 cache.validate_guard(ctx.owner, (ctx.key,), ctx.weight_guard)
-            weight = ctx.owner._cached_expert_stack(
-                ctx.key,
-                ctx.expert_indices,
-                dtype=ctx.weight_dtype,
-                device=grad_output.device,
-            )
+            if hasattr(ctx, "weight_ticket"):
+                weight = ctx.weight_ticket.fetch(grad_output.device).mT
+            else:
+                weight = ctx.owner._cached_expert_stack(
+                    ctx.key,
+                    ctx.expert_indices,
+                    dtype=ctx.weight_dtype,
+                    device=grad_output.device,
+                )
             grad_input = _expert_dx(grad_output.to(dtype=ctx.weight_dtype), weight, ctx.precision)
             return grad_input, None, None, None
 
@@ -229,6 +247,9 @@ if torch is not None:
             if owner._packed_source is not None or owner._physical_weight_provider is not None:
                 raise RuntimeError("MegaBlocks requires resident packed expert tensors.")
             weight = owner._dequantize(str(key), dtype=x.dtype, device=x.device)
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_ticket = cache.prime(owner, key, weight)
             output = grouped_gemm_ops.gmm(x, weight, batch_sizes, trans_b=True)
             # Module residency may replace buffers before backward. Retain the
             # packed fields for this projection, never the materialized weight.
@@ -263,11 +284,14 @@ if torch is not None:
 
         @staticmethod
         def backward(ctx, grad_output):
-            weight = ctx.owner._dequantize(
-                ctx.key,
-                dtype=ctx.input_dtype,
-                device=grad_output.device,
-            )
+            if hasattr(ctx, "weight_ticket"):
+                weight = ctx.weight_ticket.fetch(grad_output.device).mT
+            else:
+                weight = ctx.owner._dequantize(
+                    ctx.key,
+                    dtype=ctx.input_dtype,
+                    device=grad_output.device,
+                )
             grad_input = ctx.grouped_gemm_ops.gmm(
                 grad_output.to(dtype=ctx.input_dtype).contiguous(),
                 weight,
@@ -294,6 +318,10 @@ if torch is not None:
             weight_a, weight_b = owner._cached_expert_pair(
                 key_a, key_b, expert_indices, dtype=x.dtype, device=x.device
             )
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_a_ticket = cache.prime(owner, key_a, weight_a, expert_indices)
+                ctx.weight_b_ticket = cache.prime(owner, key_b, weight_b, expert_indices)
             out_a = torch.bmm(x, weight_a.transpose(-2, -1))
             out_b = torch.bmm(x, weight_b.transpose(-2, -1))
             ctx.owner = owner
@@ -311,13 +339,17 @@ if torch is not None:
                 if cache is None:
                     raise RuntimeError("Microbatch cache scope ended before backward.")
                 cache.validate_guard(ctx.owner, (ctx.key_a, ctx.key_b), ctx.weight_guard)
-            weight_a, weight_b = ctx.owner._cached_expert_pair(
-                ctx.key_a,
-                ctx.key_b,
-                ctx.expert_indices,
-                dtype=ctx.weight_dtype,
-                device=grad_out_a.device,
-            )
+            if hasattr(ctx, "weight_a_ticket"):
+                weight_a = ctx.weight_a_ticket.fetch(grad_out_a.device).mT
+                weight_b = ctx.weight_b_ticket.fetch(grad_out_a.device).mT
+            else:
+                weight_a, weight_b = ctx.owner._cached_expert_pair(
+                    ctx.key_a,
+                    ctx.key_b,
+                    ctx.expert_indices,
+                    dtype=ctx.weight_dtype,
+                    device=grad_out_a.device,
+                )
             grad_input = _expert_dx(
                 grad_out_a.to(dtype=ctx.weight_dtype), weight_a, ctx.precision
             ) + _expert_dx(grad_out_b.to(dtype=ctx.weight_dtype), weight_b, ctx.precision)
@@ -380,6 +412,9 @@ if torch is not None:
             weight = owner._dequant_expert_stack(
                 key, expert_indices, dtype=x.dtype, device=x.device
             )
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_ticket = cache.prime(owner, key, weight, expert_indices)
             output = _tmg.grouped_linear_nt(x, weight, counts)
             ctx.owner = owner
             ctx.key = key
@@ -393,12 +428,15 @@ if torch is not None:
             from . import triton_moe_gemm as _tmg
 
             (counts,) = ctx.saved_tensors
-            weight = ctx.owner._dequant_expert_stack(
-                ctx.key,
-                ctx.expert_indices,
-                dtype=ctx.weight_dtype,
-                device=grad_output.device,
-            )
+            if hasattr(ctx, "weight_ticket"):
+                weight = ctx.weight_ticket.fetch(grad_output.device).mT
+            else:
+                weight = ctx.owner._dequant_expert_stack(
+                    ctx.key,
+                    ctx.expert_indices,
+                    dtype=ctx.weight_dtype,
+                    device=grad_output.device,
+                )
             grad_input = _tmg.grouped_linear_grad(
                 grad_output.to(dtype=ctx.weight_dtype), weight, counts
             )
@@ -419,6 +457,10 @@ if torch is not None:
             weight_a, weight_b = owner._dequant_expert_pair(
                 key_a, key_b, expert_indices, dtype=x.dtype, device=x.device
             )
+            cache = getattr(owner, "_dual_orientation_cache", None)
+            if cache is not None:
+                ctx.weight_a_ticket = cache.prime(owner, key_a, weight_a, expert_indices)
+                ctx.weight_b_ticket = cache.prime(owner, key_b, weight_b, expert_indices)
             out_a = _tmg.grouped_linear_nt(x, weight_a, counts)
             out_b = _tmg.grouped_linear_nt(x, weight_b, counts)
             ctx.owner = owner
@@ -434,13 +476,17 @@ if torch is not None:
             from . import triton_moe_gemm as _tmg
 
             (counts,) = ctx.saved_tensors
-            weight_a, weight_b = ctx.owner._dequant_expert_pair(
-                ctx.key_a,
-                ctx.key_b,
-                ctx.expert_indices,
-                dtype=ctx.weight_dtype,
-                device=grad_out_a.device,
-            )
+            if hasattr(ctx, "weight_a_ticket"):
+                weight_a = ctx.weight_a_ticket.fetch(grad_out_a.device).mT
+                weight_b = ctx.weight_b_ticket.fetch(grad_out_a.device).mT
+            else:
+                weight_a, weight_b = ctx.owner._dequant_expert_pair(
+                    ctx.key_a,
+                    ctx.key_b,
+                    ctx.expert_indices,
+                    dtype=ctx.weight_dtype,
+                    device=grad_out_a.device,
+                )
             grad_input = _tmg.grouped_linear_grad(
                 grad_out_a.to(dtype=ctx.weight_dtype), weight_a, counts
             ) + _tmg.grouped_linear_grad(
@@ -646,6 +692,9 @@ class CompressedLinear(nn.Module):
         return module
 
     def _set_buffer(self, name: str, value: torch.Tensor) -> None:
+        cache = getattr(self, "_dual_orientation_cache", None)
+        if cache is not None:
+            cache.invalidate(self)
         if name in self._buffers:
             self._buffers[name] = value
         else:

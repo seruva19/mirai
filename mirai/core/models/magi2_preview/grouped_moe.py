@@ -1967,6 +1967,19 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
             from mirai.core.models.compressed_weights.quantization.grouped_fp4_triton import persistent_segment_tasks
 
             tasks = persistent_segment_tasks(offsets, span)
+        physical = store.store if isinstance(store, _ActiveExpertGroups) else store
+        orientation = getattr(physical, "_dual_orientation_cache", None)
+        if orientation is not None:
+            if fused_packed or forward_backend == "scaled_mm_fp4":
+                raise ValueError("Dual orientation requires materialized expert segments.")
+            ctx.oriented_segments = {}
+
+            def prepare(start, stop):
+                weight = store.materialize_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device)
+                ids = store.group_ids[start:stop].tolist() if isinstance(store, _ActiveExpertGroups) else range(start, stop)
+                ctx.oriented_segments[start, stop] = orientation.prime(physical, key, weight, ids)
+                return weight
+
         if forward_backend == "scaled_mm_fp4":
             output = _native_fp4_grouped_projection(
                 x_sorted, offsets, store, key, cols, offset_table=offset_table, local_rows=local_rows,
@@ -1983,10 +1996,10 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
                 schedule_store=store, projection=key,
                 segments=segments,
                 boundaries=boundaries[1:] if boundaries is not None else None,
-                materialize=lambda start, stop: store.materialize_segment(
+                materialize=prepare if orientation is not None else lambda start, stop: store.materialize_segment(
                     key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device
                 ),
-                borrow=(
+                borrow=None if orientation is not None else (
                     (lambda start, stop: store.borrow_segment(key, start, stop, dtype=x_sorted.dtype, device=x_sorted.device))
                     if hasattr(store, "borrow_segment") else None
                 ),
@@ -2045,6 +2058,13 @@ class _QuantizedGroupedExpertLinear(torch.autograd.Function):
             store = ctx.store
             key = ctx.key
             physical_store = store.store if isinstance(store, _ActiveExpertGroups) else store
+            if hasattr(ctx, "oriented_segments"):
+                grad_x = run_segmented_grouped_linear(
+                    grad_output, offsets, segments=ctx.segments, boundaries=ctx.ends,
+                    materialize=lambda start, stop: ctx.oriented_segments[start, stop].fetch(grad_output.device),
+                    backend=ctx.dx_backend, max_groups=ctx.segment_span, columns=ctx.weight_rows,
+                )
+                return grad_x, *extra
             if ctx.dx_backend == "w4a16_triton":
                 if getattr(physical_store, "quant_format", None) != "nvfp4" or not _supports_grouped_projection(physical_store):
                     raise Magi2GroupedMoEPolicyError(

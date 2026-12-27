@@ -223,6 +223,8 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             "true",
             "standard",
         }
+        if getattr(self, "_token_merge_policy", None) is not None:
+            self.transformer._mirai_token_merge = self._token_merge_policy
         self._apply_pending_adapter()
         if self._fused_dit_policy is not None:
             self.configure_fused_dit_block(self._fused_dit_policy)

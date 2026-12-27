@@ -216,6 +216,13 @@ class ModelFamilyProvider:
             )
         return self.pipeline_type
 
+    def configure_token_merge(self, pipeline: Any, ratio: float) -> None:
+        from .native_video import NativeVideoPipeline
+
+        if not isinstance(pipeline, NativeVideoPipeline):
+            raise ValueError("Token merging requires a native video pipeline.")
+        pipeline.configure_token_merge(ratio)
+
     def build_theseus_qad_teacher(self, pipeline: Any, *, max_bytes: int) -> Any:
         """Capture the provider's deliberately selected immutable base teacher."""
         _ = (pipeline, max_bytes)
@@ -557,6 +564,11 @@ class ModelFamilyProvider:
     ) -> bool:
         _ = cfg
         return bool(self.perft_e_adapter)
+
+    expert_prefetch_predictor_modes = ()
+
+    def validate_expert_prefetch(self, cfg: "TrainingConfig") -> None:
+        """Check family-specific conflicts for an advertised predictor."""
 
     def supports_token_masking(
         self, cfg: "TrainingConfig | None" = None

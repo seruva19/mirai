@@ -4540,19 +4540,33 @@ Nonnegative logit MSE coefficient. Positive values require router training and e
 
 Anchor decay in [0, 1). Zero freezes the first observation. Positive values update the detached anchor after each observation.
 
+### `spatiotemporal_token_merge_mode`
+
+- **Type:** str
+- **Default:** `"off"`
+
+Experimental. Use `static_patches` with a positive ratio to average adjacent video tokens within each sample before feed-forward computation. The output expands back to the original positions. Requires token-choice routing without Mixture of Depths, lightweight experts or Chain-of-Experts. Checkpoint replay preserves discrete expert choices and recomputes gate weights. This setting must match on resume.
+
+### `spatiotemporal_token_merge_ratio`
+
+- **Type:** float
+- **Default:** `0.0`
+
+Fraction of video tokens removed by pairing, from zero through 0.5. Zero requires `off`. Positive values require `static_patches`. The available adjacent pairs limit the actual reduction. This setting must match on resume.
+
 ### `training_stack_profile`
 
 - **Type:** str
 - **Default:** `"off"`
 
-Choose `off`, `exact_fast`, `balanced`, `max_throughput` or `auto`. Explicit fields override profile defaults. Exact enables fusion, route elision, null skipping and eligible accumulation. Balanced adds eligible shared factors, FP8 backward, drift control and delayed CPU updates. Max throughput also selects compatible SLA and NVFP4 backward. Resume checks the resolved mathematical fields.
+Choose `off`, `exact_fast`, `balanced`, `max_throughput` or `auto`. Explicit fields override profile defaults. `exact_fast` enables fusion, route elision, null skipping, eligible accumulation and compatible resident NF4 or INT8 transposes. It ignores the cache and leaves token merging and optimizer math unchanged. `balanced` adds eligible shared factors, FP8 backward, drift control, delayed CPU updates and static patch merging at 0.125. `max_throughput` uses 0.25 and also selects compatible SLA and NVFP4 backward. Set the merge mode to `off` to opt out. Both accept an explicit cache. Low-bit Muon requires a selected optimizer type or a cache override. Resume checks the resolved mathematical fields.
 
 ### `training_stack_profile_cache`
 
 - **Type:** str
 - **Default:** `""`
 
-The Pareto autotuner writes a JSON cache for `auto`. Use `python scripts/tools/autotune_training_stack.py --config PATH --device cpu --save-profile profile.json --json-out measurements.json`. The CPU traffic column measures staged payload bytes. CUDA measures explicit transfers and allocator peak memory on the synthetic workload. The tuner compares input gradients and adapter gradients in a common tied basis, then tries up to ten combinations of compatible individual improvements. Use `--grad-cos-min` to set the cosine floor. An absent default cache warns and selects exact_fast. Explicit missing or invalid files fail.
+The Pareto autotuner writes a JSON cache for `auto`. Use `python scripts/tools/autotune_training_stack.py --config PATH --device cpu --save-profile profile.json --json-out measurements.json`. The CPU traffic column measures staged payload bytes. CUDA measures explicit transfers and allocator peak memory on the synthetic workload. The tuner compares input gradients and adapter gradients in a common tied basis, then tries up to ten combinations of compatible individual improvements. Use `--grad-cos-min` to set the cosine floor. The synthetic workload reuses weight slabs and up to 4,194,304 elements per adapter factor bank. The report lists the number of adapter slots. The tuner tests static merge ratios of 0.125 and 0.25, both low-bit Muon types, resident transposes, eligible GRouter prefetch and a 40 ms/GB reload cost with the first layer of a supplied TapeSAC trace. Gradient cosine compares the same initial weights before the optimizer update. Exact-Parity excludes lossy overrides and requires at least 0.9999. In `auto`, an absent default cache warns and selects exact_fast. Explicit missing or invalid files fail.
 
 ### `fused_dit_block`
 
@@ -5319,7 +5333,7 @@ zero decay while this policy is enabled.
 
 - **Type:** str
 - **Default:** `"adamw"`
-- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`, `lora_muon_hybrid`
+- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`, `lora_muon_hybrid`, `muon_8bit`, `muon_q4`
 
 `async_cpu_adamw` and `async_cpu_flash_adamw` are experimental adapter
 optimizers with one update of lag. Gradient copies to CPU finish before
@@ -5500,6 +5514,14 @@ Compute distance statistics from every Nth flattened parameter element; `1` is e
 - **Allowed / range:** finite and >0; used only by `lora_pro_adamw`
 
 Positive FP32 stabilization added to LoRA-Pro Gram inverses and used as the Sylvester denominator floor ([`lora_pro.py`](mirai/core/training/optim/lora_pro.py)). It does not enable LoRA-Pro by itself.
+
+### `muon_state_quantization`
+
+- **Type:** string
+- **Default:** `"none"`
+- **Allowed / range:** `"none"`, `"int8"`, `"int4"`
+
+Momentum storage for `muon_8bit` and `muon_q4`. The default selects the optimizer’s native precision, int8 and packed int4 respectively. Explicit precision must match. Other optimizers require `"none"`. Each 128-element block has one FP32 scale. Scalars and vectors use FP32 momentum.
 
 ### `muon_momentum`
 
@@ -6943,6 +6965,22 @@ checkpoints fail. GPU peak and gradient behavior can be checked with the
 Enabling or disabling TapeSAC when resuming an existing training checkpoint is
 a policy mismatch and is rejected before loading model state.
 
+### `tape_sac_reload_cost_ms_per_gb`
+
+- **Type:** float
+- **Default:** `0.0`
+- **Allowed / range:** finite, nonnegative
+
+Simulated transfer time in milliseconds per decimal GB for resident TapeSAC planning. Positive values require `activation_checkpointing_policy="tape_sac"`. With no profile the planner has no reload bytes to charge. Changing the cost invalidates cached plans.
+
+### `tape_sac_layer_profile_path`
+
+- **Type:** string
+- **Default:** `""`
+- **Allowed / range:** local JSON path or empty
+
+Version 1 layer profile for resident TapeSAC. Capture one step with `python scripts/tools/capture_tape_sac_trace.py --factory module:factory --architecture MODEL_TYPE --output layers.json`. The callable returns the pipeline and a zero-argument step. Layer parameter bytes are distributed across replayable producers by output size. The tape measures actual operator times. A nonempty path requires TapeSAC.
+
 ### `tape_sac_dependency_search`
 
 - **Type:** bool
@@ -6986,6 +7024,20 @@ projections before LoRA injection. Router gates, embeddings, norms, output heads
 and adapters retain their own precision. NF4 requires bitsandbytes. This setting
 works with `stream_disk` and `layer_pingpong`. If the family option
 `companion_weight_quantization` is enabled, both enabled formats must agree.
+
+### `dual_orientation_packed_backward`
+
+- **Type:** bool
+- **Default:** `false`
+
+Experimental. Cache contiguous transposes of frozen forward compute values on the weight device for input gradients. Requires resident weights and standard materialized projections without FP8 non-expert quantization or an expert precision plan. Supports NF4, INT8 and frozen BF16 expert slabs. The cache uses the compute dtype without requantization and can exceed packed weight size. Changes are allowed on resume.
+
+### `dual_orientation_host_budget_gib`
+
+- **Type:** float
+- **Default:** `0.0`
+
+Nonnegative host allocation limit in GiB. Zero uses available RAM above `minimum_system_memory_gib`. A positive limit requires `dual_orientation_packed_backward` and cannot override that floor. The CUDA cache independently uses the same initial byte ceiling and consumes VRAM. The pinned host limit applies independently. Changes are allowed on resume.
 
 ### `frozen_weight_quantization`
 
@@ -8592,6 +8644,14 @@ dispatch samples. Feedback is local to the reader and resets on invalidation.
 - **Allowed / range:** `0..64`; positive values require `weight_residency_strategy = "stream_disk"`, `packed_stream_cache_gib > 0`, and a host-backed `packed_stream_backend` (`staged`, `direct_io`, or `io_uring`)
 
 Experimental rolling timestep-bucket warmup derived from MiniMax-AI/MFlashKV §6.3. `0` is fully disabled. Positive values partition normalized timesteps into that many buckets, retain a short rolling window of observed routed expert IDs per bucket, and offer the rolling top-frequency union for the current bucket to the packed host cache before the MAGI-2 training forward pass. This is advisory host warm-up only and does not alter routing or precision.
+
+### `expert_prefetch_predictor_mode`
+
+- **Type:** string
+- **Default:** `"off"`
+- **Allowed / range:** `"off"`, `"residual"`, `"online"`, `"grouter"`
+
+Predictive cache warming for MAGI-2 packed streams. Off preserves independent controls. Residual looks ahead one layer, online uses a rank-16 probe, and GRouter learns per-head transitions with every fifth step held out for calibration. Explicit modes require full forward passes and conflict with the legacy online rank and family lookahead controls. Online and GRouter require a host cache. Residual also supports GDS lookahead slots.
 
 ### `packed_stream_online_lookahead_rank`
 

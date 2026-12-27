@@ -1569,7 +1569,7 @@ class TP4EmulatedRouter(_FP32ScaleModule):
             "expert_bias", torch.zeros(num_experts, device=device, dtype=torch.float32)
         )
 
-    def forward(self, x):
+    def forward(self, x, *, routes=None):
         with torch.autocast(device_type=x.device.type, enabled=False):
             logits = sum(
                 F.linear(F.gelu(proj(x)).float(), gate.float())
@@ -1577,6 +1577,8 @@ class TP4EmulatedRouter(_FP32ScaleModule):
             )
         scores = logits.sigmoid()
         indices = torch.topk(scores + self.expert_bias, self.top_k, dim=-1).indices
+        if routes is not None:
+            indices = routes.select(self, indices)
         weights = scores.gather(-1, indices)
         return indices, weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6), logits
 
