@@ -697,3 +697,33 @@ def test_cuda_grouped_nvfp4_mlp_native_parity(cuda_device):
     )
     assert empty.shape == (0, 128)
 
+
+@pytest.mark.parametrize("low", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_rotary_training_triton(dtype, low):
+    from mirai.core.models.vidu_s3.rotary import apply_rotary_emb_3d
+
+    x = torch.randn(2, 7, 3, 32, dtype=dtype, device="cuda", requires_grad=True)
+    if not ops._triton_enabled(x, True):
+        pytest.skip("requires Triton SM80+")
+    phase = torch.randn(1 if low else 7, 16, device=x.device)
+    args = (x, phase.cos(), phase.sin())
+    y = apply_rotary_emb_3d(*args, low_precision=low, use_triton=True)
+    assert "TritonRotary" in type(y.grad_fn).__name__
+    ref = apply_rotary_emb_3d(*args, low_precision=low, use_triton=False)
+    dy = torch.randn_like(y).transpose(0, 1).contiguous().transpose(0, 1)
+    torch.testing.assert_close(y, ref)
+    torch.testing.assert_close(torch.autograd.grad(y, x, dy)[0], torch.autograd.grad(ref, x, dy)[0])
+    c = phase.cos().requires_grad_()
+    z = apply_rotary_emb_3d(x, c, phase.sin(), use_triton=True)
+    assert torch.autograd.grad(z.sum(), c)[0].isfinite().all()
+
+
+def test_rotary_training_cpu_fallback():
+    from mirai.core.models.vidu_s3.rotary import apply_rotary_emb_3d
+
+    x = torch.randn(2, 7, 3, 32, requires_grad=True)
+    phase = torch.randn(2, 7, 16, requires_grad=True)
+    y = apply_rotary_emb_3d(x, phase.cos(), phase.sin(), use_triton=True)
+    assert all(g.isfinite().all() for g in torch.autograd.grad(y.sum(), (x, phase)))

@@ -881,15 +881,17 @@ class ViduS3MoEBackbone(nn.Module):
         )
         return target_tokens, grid, rope, source_tokens, segment
 
-    def forward(self, hidden_states, timestep, caption_embeds, source_latents=None, mask_plan=None):
+    def forward(self, hidden_states, timestep, caption_embeds, source_latents=None, mask_plan=None, reference_latents=()):
+        if reference_latents is None:
+            reference_latents = ()
         if mask_plan is None:
-            return self._forward_grid(hidden_states, timestep, caption_embeds, source_latents)
+            return self._forward_grid(hidden_states, timestep, caption_embeds, source_latents, reference_latents=reference_latents)
         # Rotary phases are shared across a batch, but each example keeps a different grid.
         return torch.cat([self._forward_grid(hidden_states[i:i+1], timestep[i:i+1],
             caption_embeds[i:i+1], None if source_latents is None else source_latents[i:i+1],
-            keep) for i, keep in enumerate(mask_plan.keep_indices)])
+            keep, tuple(ref[i:i+1] for ref in reference_latents)) for i, keep in enumerate(mask_plan.keep_indices)])
 
-    def _forward_grid(self, hidden_states, timestep, caption_embeds, source_latents, keep=None):
+    def _forward_grid(self, hidden_states, timestep, caption_embeds, source_latents, keep=None, reference_latents=()):
         x, grid, rope, source, segment = self._video_tokens(hidden_states, source_latents, 0)
         target_rope = None
         if keep is not None:
@@ -898,17 +900,19 @@ class ViduS3MoEBackbone(nn.Module):
         side = getattr(self, "_mirai_ladder_side", None)
         state = None
         condition = self._condition(timestep, x.shape[0])
-        caption = self.c_embed(caption_embeds)
+        static = self._prefill_static(reference_latents, caption_embeds, training=True) if reference_latents else None
+        caption = None if static else self.c_embed(caption_embeds)
         clean = self._condition(0.0, x.shape[0])
         policy = getattr(self, "_mirai_token_merge", None)
         plan = policy.grid(grid, [0] * x.shape[0], x.device, keep) if policy and self.training else None
         checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
         for i, block in enumerate(self.vidu_blocks):
             update_context = i + 1 < self.config.num_layers
+            context = static.get_static_kv(i) if static else None
             if checkpoint_blocks:
                 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-                step = partial(self._block_step, block, rope, target_rope, segment, update_context, token_merge=plan)
+                step = partial(self._block_step, block, rope, target_rope, segment, update_context, token_merge=plan, context=context)
                 args = (x, caption, condition, clean)
                 if source is not None:
                     args += (source,)
@@ -917,7 +921,7 @@ class ViduS3MoEBackbone(nn.Module):
                     outputs = checkpoint(step, *args, use_reentrant=False)
             else:
                 outputs = self._block_step(
-                    block, rope, target_rope, segment, update_context, x, caption, condition, clean, source, token_merge=plan
+                    block, rope, target_rope, segment, update_context, x, caption, condition, clean, source, token_merge=plan, context=context
                 )
             x, caption = outputs[:2]
             source = outputs[2] if len(outputs) == 3 else None
@@ -932,15 +936,17 @@ class ViduS3MoEBackbone(nn.Module):
         return self._unpatch(x, grid, condition, hidden_states.dtype)
 
     @staticmethod
-    def _block_step(block, rope, target_rope, segment, update_context, x, caption, condition, clean, source=None, *, token_merge=None):
-        _, caption, _, caption_kv = block(
-            None, clean, None, caption=caption, update_context=update_context
-        )
+    def _block_step(block, rope, target_rope, segment, update_context, x, caption, condition, clean, source=None, *, token_merge=None, context=None):
+        if context is None:
+            _, caption, _, caption_kv = block(
+                None, clean, None, caption=caption, update_context=update_context
+            )
+            context = (caption_kv,)
         x, _, source, _ = block(
             x,
             condition,
             rope,
-            static_context=(caption_kv,),
+            static_context=context,
             target_rope=target_rope,
             token_merge=token_merge,
             source=source,
@@ -948,17 +954,6 @@ class ViduS3MoEBackbone(nn.Module):
             clean_condition=clean,
         )
         return (x, caption) if source is None else (x, caption, source)
-
-    @staticmethod
-    def _prefill_caption_block(block, update_context, caption, condition):
-        _, caption_out, _, caption_kv = block(
-            None,
-            condition,
-            None,
-            caption=caption,
-            update_context=update_context,
-        )
-        return caption_out, caption_kv[0], caption_kv[1]
 
     @staticmethod
     def _chunk_block_step(
@@ -1021,6 +1016,7 @@ class ViduS3MoEBackbone(nn.Module):
         frame_index: int,
         commit_kv: bool,
         checkpoint_blocks: bool,
+        reuse_next_step: bool = True,
     ):
         if not cache._prefilled or len(cache.history) != self.config.num_layers:
             raise ValueError("Chunk execution requires a cache prefilled for this layer count")
@@ -1096,7 +1092,8 @@ class ViduS3MoEBackbone(nn.Module):
             current = (outputs[1], outputs[2])
             if has_source:
                 source = outputs[3]
-                source_kvs.append((outputs[4], outputs[5]))
+                if reuse_next_step and not commit_kv:
+                    source_kvs.append((outputs[4], outputs[5]))
             if commit_kv:
                 pending.append(current)
             if side is not None:
@@ -1110,9 +1107,35 @@ class ViduS3MoEBackbone(nn.Module):
             cache.commit_frame(i, k, v, frame_index=frame_index, detach=False)
         if commit_kv:
             cache._source_frame, cache._source_kv = None, []
-        elif source_latent is not None:
+        elif reuse_next_step and source_latent is not None:
             cache._source_frame, cache._source_kv = frame_index, source_kvs
         return output
+
+    def forward_causal_single_chunk(
+        self, target, timestep, caption, source, *, history, reference_latents=(),
+    ):
+        """Teacher-force the prefix at the editing commit time (DiffSynth-Studio #1909)."""
+        if self.config.kv_cache_quantization != "disabled":
+            raise ValueError("Quantized KV cache is inference-only")
+        cache = self._prefill_static(reference_latents, caption, training=True)
+        index = 0
+        if history is not None:
+            clean, sources, seed = history
+            index = clean.shape[2]
+            rng = torch.Generator(device=clean.device).manual_seed(seed)
+            with torch.no_grad():
+                for j in range(index):
+                    frame = clean[:, :, j:j+1]
+                    noise = torch.randn(frame.shape, generator=rng, dtype=frame.dtype, device=frame.device)
+                    noisy = (0.25 * frame.float() + 0.75 * noise.float()).to(frame.dtype)
+                    self.forward_chunk(
+                        noisy, sources[:, :, j:j+1], 0.75, cache=cache, frame_index=j, commit_kv=True,
+                    )
+        return self._forward_chunk_differentiable(
+            target, source, timestep, cache=cache, frame_index=index, commit_kv=False,
+            checkpoint_blocks=self.gradient_checkpointing and torch.is_grad_enabled(),
+            reuse_next_step=False,
+        )
 
     def forward_causal_euler(
         self,
@@ -1120,6 +1143,7 @@ class ViduS3MoEBackbone(nn.Module):
         caption_embeds: torch.Tensor,
         source_latents: torch.Tensor | None = None,
         *,
+        reference_latents=(),
         timesteps: Sequence[float] | None = None,
     ) -> torch.Tensor:
         """Differentiable causal Euler rollout matching inference KV-history semantics."""
@@ -1141,30 +1165,8 @@ class ViduS3MoEBackbone(nn.Module):
             raise ValueError(
                 "Quantized KV cache is inference-only and cannot be used in differentiable causal Euler training"
             )
-        cache = ViduS3KVCache(cfg.num_layers, cfg.sink_frames, cfg.cache_frames)
+        cache = self._prefill_static(reference_latents, caption_embeds, training=True)
         checkpoint_blocks = self.gradient_checkpointing and torch.is_grad_enabled()
-        caption = self.c_embed(caption_embeds)
-        clean = self._condition(0.0, caption.shape[0])
-        if checkpoint_blocks:
-            from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
-        captions = []
-        for i, block in enumerate(self.vidu_blocks):
-            update_context = i + 1 < cfg.num_layers
-            if checkpoint_blocks:
-                with set_checkpoint_early_stop(False):
-                    caption, cap_k, cap_v = checkpoint(
-                        partial(self._prefill_caption_block, block, update_context),
-                        caption,
-                        clean,
-                        use_reentrant=False,
-                    )
-            else:
-                caption, cap_k, cap_v = self._prefill_caption_block(
-                    block, update_context, caption, clean
-                )
-            captions.append((cap_k, cap_v))
-        cache.caption_kv[:] = captions
-        cache._prefilled = True
         frames = []
         num_frames = int(noisy_latents.shape[2])
         for index in range(num_frames):
@@ -1204,6 +1206,13 @@ class ViduS3MoEBackbone(nn.Module):
         caption_embeds: torch.Tensor,
         cache: ViduS3KVCache | None = None,
     ) -> ViduS3KVCache:
+        return self._prefill_static(ref_latents, caption_embeds, cache, training=False)
+
+    def _prefill_static(self, ref_latents, caption_embeds, cache=None, *, training):
+        checkpoint_blocks = training and self.gradient_checkpointing and torch.is_grad_enabled()
+        if checkpoint_blocks:
+            from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+
         cfg = self.config
         if cache is None:
             cache = ViduS3KVCache(
@@ -1219,8 +1228,10 @@ class ViduS3MoEBackbone(nn.Module):
         ):
             raise ValueError("Prefill requires a fresh cache with one slot per layer")
         caption = self.c_embed(caption_embeds)
-        condition = self._condition(0.0, caption.shape[0], lookup=True)
+        condition = self._condition(0.0, caption.shape[0], lookup=not training)
         tokens, grids = [], []
+        if ref_latents is None:
+            ref_latents = ()
         for ref in ref_latents:
             embedded, grid = self._embed(ref)
             tokens.append(embedded)
@@ -1231,16 +1242,21 @@ class ViduS3MoEBackbone(nn.Module):
             2, 1, cfg.head_dim, caption.device, dtype=caption.dtype
         )
         for i, block in enumerate(self.vidu_blocks):
-            refs, caption, reference_kv, caption_kv = block(
-                refs,
-                condition,
-                rope,
-                caption=caption,
-                source_segment=segment,
-                update_context=i + 1 < cfg.num_layers,
-                table_index=self.timestep_embed.table_index(0.0),
+            step = partial(
+                block, source_segment=segment, update_context=i + 1 < cfg.num_layers,
+                table_index=None if training else self.timestep_embed.table_index(0.0),
             )
-            cache.set_static_kv(i, reference_kv, caption_kv)
+            if checkpoint_blocks:
+                with set_checkpoint_early_stop(False):
+                    outputs = checkpoint(step, refs, condition, rope, caption=caption, use_reentrant=False)
+            else:
+                outputs = step(refs, condition, rope, caption=caption)
+            refs, caption, reference_kv, caption_kv = outputs
+            if training:
+                cache.reference_kv[i] = reference_kv if ref_latents else None
+                cache.caption_kv[i] = caption_kv
+            else:
+                cache.set_static_kv(i, reference_kv, caption_kv)
         cache._prefilled = True
         return cache
 

@@ -155,6 +155,43 @@ if triton is not None:
         tl.store(Y + first + span, rc + ls, valid)
 
 
+def _launch_rotary(x, cos, sin, widths, low_precision):
+    result = torch.empty_like(x, memory_format=torch.contiguous_format)
+    _rope_kernel[(triton.cdiv(x.numel() // 2, 256),)](
+        x.contiguous(),
+        cos.float().contiguous(),
+        sin.float().contiguous(),
+        result,
+        x.numel() // 2,
+        x.shape[2],
+        x.shape[1],
+        cos.shape[0],
+        x.shape[-1] // 2,
+        widths,
+        low_precision,
+        256,
+        enable_fp_fusion=False,
+    )
+    return result
+
+
+class _TritonRotaryFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, cos, sin, widths, low_precision):
+        ctx.save_for_backward(cos, sin)
+        ctx.widths = widths
+        return _launch_rotary(x, cos, sin, widths, low_precision)
+
+    @staticmethod
+    def backward(ctx, grad):
+        cos, sin = ctx.saved_tensors
+        # Forward rounds products in low_precision mode. In PyTorch backward
+        # the casts round the incoming gradient (already in x.dtype), then
+        # the transposed products accumulate in FP32 before the final cast.
+        dx = apply_rotary_emb_3d(grad, cos, -sin, widths=ctx.widths, low_precision=False)
+        return dx, None, None, None, None
+
+
 def apply_rotary_emb_3d(x, cos, sin=None, *, widths=None, low_precision=False, use_triton=None):
     """Rotate BSHD activations with shared or batched phases and optional one-row broadcast."""
     if sin is None:
@@ -185,27 +222,12 @@ def apply_rotary_emb_3d(x, cos, sin=None, *, widths=None, low_precision=False, u
         and cos.ndim == 2
         and x.dtype in {torch.float32, torch.float16, torch.bfloat16}
         and _triton_enabled(x, use_triton)
-        and not (
-            torch.is_grad_enabled() and (x.requires_grad or cos.requires_grad or sin.requires_grad)
-        )
+        and not cos.requires_grad
+        and not sin.requires_grad
     ):
-        result = torch.empty_like(x, memory_format=torch.contiguous_format)
-        _rope_kernel[(triton.cdiv(x.numel() // 2, 256),)](
-            x.contiguous(),
-            cos.float().contiguous(),
-            sin.float().contiguous(),
-            result,
-            x.numel() // 2,
-            x.shape[2],
-            x.shape[1],
-            cos.shape[0],
-            dim // 2,
-            widths,
-            low_precision,
-            256,
-            enable_fp_fusion=False,
-        )
-        return result
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _TritonRotaryFunction.apply(x, cos, sin, widths, low_precision)
+        return _launch_rotary(x, cos, sin, widths, low_precision)
     half_widths = [w // 2 for w in widths]
     cos = cos.float().unsqueeze(-2).split(half_widths, dim=-1)
     sin = sin.float().unsqueeze(-2).split(half_widths, dim=-1)

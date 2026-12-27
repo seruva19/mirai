@@ -75,7 +75,7 @@ Video-to-Video `V2V`, Audio-to-Video `A2V`):
 | [LingBot Video](model_support/lingbot_video.md) | `30B / 3B` sparse-MoE | T2V, TI2V, T2I, V2V; optional 1080p Refiner, distilled 4-step LoRA & DMD 8-step student | LoRA / QLoRA (NF4, INT8, experimental W4A8) | [Profiles](model_support/lingbot_video.md#configurations) · [`configs/lingbot_video/`](configs/lingbot_video/) |
 | [MAGI-2 Preview](model_support/magi2_preview.md) | `114B / 6B` sparse-MoE | T2V, first-frame I2V; optional `1920×1088` Refiner | LoRA (`attn_only`, `attn_router`, `attn_router_routed_experts`); PERFT-E & ESFT | [Profiles](model_support/magi2_preview.md#configurations) · [`configs/magi2_preview/`](configs/magi2_preview/) |
 | [Agnes Video 2.0](model_support/agnes_video.md) | `28.7B / 15.3B` sparse-MoE | T2V, I2V, V2V, A2V (joint audio/video) | LoRA (`BF16`/`FP16`/`FP32`) | [Profiles](model_support/agnes_video.md#configurations) · [`configs/agnes_video/`](configs/agnes_video/) |
-| [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | Experimental opt-in QLoRA-W4A8 | [Profiles](model_support/vidu_s3.md#configurations) · [`configs/vidu_s3/`](configs/vidu_s3/) |
+| [Vidu-S3](model_support/vidu_s3.md) | `125B / 16B` sparse-MoE + `6B` Refiner | V2V (+ ordered refs, audio remux); optional Refiner | Experimental opt-in QLoRA-W4A8, single-chunk training and paired raw-media caching | [Profiles](model_support/vidu_s3.md#configurations) · [`configs/vidu_s3/`](configs/vidu_s3/) |
 
 ## Inference
 

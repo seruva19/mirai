@@ -168,10 +168,44 @@ experts, `top-8`): zero-sync grouped Triton MoE fast path runs in `70.4 ms` vs
 
 ### Prepare the dataset and cache
 
-> [!NOTE]
-> Point `dataset.path` at precomputed video latents and text embeddings.
-> This provider has no raw-media encoder for `scripts/cache.py`. Use paired
-> source and target latents for editing or a single-video cache for identity pairs.
+Set `model.params.allow_distilled_training = true`. Put target videos at the
+top level of `dataset.path`. A target alone is an identity pair. Use a matching
+`.txt` caption or a same-stem JSON sidecar such as `edit.json` for `edit.mp4`.
+
+```json
+{
+  "captions": ["Replace the vase with <Image1> and the painting with <Image2>."],
+  "source_video": "inputs/original.mp4",
+  "reference_images": ["inputs/vase.png", "inputs/painting.png"]
+}
+```
+
+Both media fields are optional. Paths resolve relative to the sidecar. Keep
+auxiliary files in a subdirectory so the scanner only sees targets. Supply
+0–2 images in prompt order and synchronized videos with matching frame counts
+in the selected prefix. Use `dataset.clips_per_video = 1`. Without buckets,
+the encoder reads up to 33 frames and rounds spatial dimensions down to
+multiples of 16 (minimum 16). With buckets it selects the configured grid.
+The last frame repeats as needed to reach a length of `4k+1`. All images
+use the target resolution. Batch records with matching latent grids together.
+
+```bash
+python scripts/cache.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32gb_96gb_ram.toml
+```
+
+Caching uses local Wan2.2 and T5Gemma assets in separate GPU stages and
+honors `inference.text_encoder_weight_quantization` or its family override.
+A per-sample `.pt` can contain a floating `[48,T,H,W]` latent or a mapping
+with `latent` (also `latents` or `target_latents`), optional `source_latents`,
+`reference_latents` shaped `[R,48,1,H,W]`, and `text_embed` shaped `[S,3584]`.
+Include embeddings to bypass text encoding. Training reads the resulting
+`dataset.cache_path` directly without loading the VAE or text encoder.
+
+For an experimental comparison, train all three objectives on the same
+registered split with fixed adapter settings and seeds. Compare held-out
+two-step editing results, step latency and peak device and host memory across
+clip lengths. Use `tests/test_vidu_s3_qlora.py` for the CPU contracts and
+`tests/test_vidu_s3_ops_fastpath.py` for CUDA rotary gradient parity.
 
 ### Validate, launch and resume
 
@@ -199,6 +233,17 @@ python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32
     (`1.0 -> 0.75 -> 0.0`) in latent space.
   - `grid_velocity_1step`: single-step velocity loss on the distilled timestep
     grid `t in {1.0, 0.75}`.
+  - `causal_single_chunk` samples a shared latent frame index uniformly per
+    training batch and cycles indices during evaluation. Each preceding frame
+    uses the clean target mixed with Gaussian noise at 0.75 and the aligned
+    source. The inference KV commit and eviction rules apply. This is teacher
+    forcing, so the prefix can differ from a generated trajectory. Only the
+    selected frame contributes velocity loss at 1.0 or 0.75. Its loss mask
+    follows the slice. The differentiable frame count and KV window are bounded.
+    Full input tensors still scale with clip length and prefill time with the
+    sampled index. MaskDiT is available only for the grid objective.
+  - All objectives retain gradients through ordered reference and caption
+    projections. Mixed reference counts run per sample within the batch.
   - Supports paired `source_latents -> target_latents` batches as well as
     single-video caches (`source_latents = target_latents`).
 - **Adapters & routing:** Attaches LoRA over frozen W4A8 projections with
@@ -223,7 +268,7 @@ python scripts/train.py --config configs/vidu_s3/train_qlora_w4a8_disk_stream_32
 
 | Symptom | What to check |
 |---|---|
-| Training rejected | Use a training profile with explicit distilled training consent and precomputed inputs. |
+| Training rejected | Use a training profile with explicit distilled training consent and a matching cache. |
 | High disk traffic | Use local NVMe for direct shards. Check host RSS and test nine frames before adding the Refiner. |
 | Missing audio | Supply an input with an audio track and enable `--preserve-input-audio` with FFmpeg on PATH. |
 

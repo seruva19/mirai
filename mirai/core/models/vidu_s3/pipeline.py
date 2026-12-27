@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Any
@@ -84,6 +84,69 @@ class ViduS3RefinerContext:
     seed: int
 
 
+def _reference_batches(value, counts, like):
+    """Yield a batch slice and ordered BCTHW references, splitting only ragged inputs."""
+    batch, channels = like.shape[:2]
+    if value is None or isinstance(value, (tuple, list)) and not value:
+        if counts is None:
+            yield slice(None), ()
+            return
+        rows = [()] * batch
+    elif isinstance(value, torch.Tensor):
+        if value.ndim == 5:
+            value = value.unsqueeze(0)
+        if value.ndim != 6 or value.shape[0] != batch or value.shape[1] > 2:
+            raise ValueError("Expected reference_latents [B, R<=2, C, 1, H, W]")
+        rows = [row.unbind() for row in value]
+    elif isinstance(value, (list, tuple)):
+        if all(isinstance(item, torch.Tensor) and item.ndim == 5 for item in value):
+            if any(len(item) != batch for item in value):
+                raise ValueError("Batched reference_latents must match batch size")
+            rows = list(zip(*value))
+        else:
+            rows = [value] if batch == 1 and isinstance(value[0], torch.Tensor) else value
+    else:
+        raise ValueError("Invalid reference_latents")
+    if len(rows) != batch:
+        raise ValueError("Expected one reference_latents sequence per sample")
+    if counts is not None:
+        lengths = torch.as_tensor(counts).reshape(-1).tolist()
+        if len(lengths) != batch or any(
+            not isinstance(n, int) or not 0 <= n <= len(row) for n, row in zip(lengths, rows)
+        ):
+            raise ValueError("Invalid reference_counts")
+        rows = [row[:n] for n, row in zip(lengths, rows)]
+    shapes = []
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) > 2 or any(
+            not isinstance(ref, torch.Tensor) or ref.ndim != 4
+            or ref.shape[:2] != (channels, 1) or min(ref.shape[2:]) < 1 for ref in row
+        ):
+            raise ValueError("Expected 0..2 reference_latents of shape [C, 1, H, W]")
+        shapes.append(tuple(ref.shape for ref in row))
+    if len(set(shapes)) == 1:
+        yield slice(None), tuple(torch.stack(items).to(like) for items in zip(*rows))
+    else:
+        for i, row in enumerate(rows):
+            yield slice(i, i + 1), tuple(ref.unsqueeze(0).to(like) for ref in row)
+
+
+def _chunk_mask(mask, target, active):
+    if mask is None:
+        return None
+    if mask.ndim == 1:
+        mask = mask[:, None, None, None, None]
+    if mask.ndim == 2 and mask.shape[1] == target[0].numel():
+        mask = mask.reshape_as(target)
+    if mask.ndim == 2:
+        mask = mask[:, None, :, None, None]
+    elif mask.ndim == 4:
+        mask = mask[:, None]
+    if mask.ndim != 5 or mask.shape[2] not in {1, target.shape[2]}:
+        raise ValueError("Vidu-S3 loss_mask must match the latent time axis")
+    return mask.expand_as(target)[:, :, active]
+
+
 class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
     """Native single-GPU pipeline for Vidu-S3 Editing-Pro (125B/16B MoE) + Refiner (6B)."""
 
@@ -115,9 +178,9 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
         self.strict_native_assets = bool(strict_native_assets)
         self.allow_distilled_training = bool(allow_distilled_training)
         objective = str(vidu_s3_training_objective or "euler_2step")
-        if objective not in {"euler_2step", "grid_velocity_1step"}:
+        if objective not in {"euler_2step", "grid_velocity_1step", "causal_single_chunk"}:
             raise ValueError(
-                "Vidu-S3 training objective must be 'euler_2step' or 'grid_velocity_1step'."
+                "Vidu-S3 training objective must be 'euler_2step', 'grid_velocity_1step' or 'causal_single_chunk'."
             )
         self.vidu_s3_training_objective = objective
         self._adapter_spec = None
@@ -127,6 +190,7 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
         self._rank_dropout = 0.0
         self._lora_parameter_dropout = 0.0
         self._eval_grid_step = 0
+        self._eval_chunk_step = 0
         self._gradient_checkpointing = "off"
         self.options: dict[str, Any] = dict(family_params or {})
         self.options.setdefault("model_path", str(model_path or ""))
@@ -271,10 +335,10 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
         if config is not None:
             params = getattr(getattr(config, "model", None), "params", None)
             objective = str(getattr(params, "vidu_s3_training_objective", objective))
-        if objective not in {"euler_2step", "grid_velocity_1step"}:
+        if objective not in {"euler_2step", "grid_velocity_1step", "causal_single_chunk"}:
             errors.append(
                 "Vidu-S3 model.params.vidu_s3_training_objective must be "
-                "'euler_2step' or 'grid_velocity_1step'."
+                "'euler_2step', 'grid_velocity_1step' or 'causal_single_chunk'."
             )
         if (
             self.transformer is None
@@ -475,13 +539,16 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             source_latents = remaining.pop(0)
         else:
             source_latents = kwargs.pop("source_latents", None)
+        references = kwargs.pop("reference_latents", None)
+        counts = kwargs.pop("reference_counts", None)
+        history = kwargs.pop("chunk_history", None)
         objective_mode = kwargs.pop("vidu_s3_objective", None)
         loss_mask = kwargs.pop("loss_mask", None)
         if kwargs:
             raise TypeError(f"Unexpected Vidu-S3 forward arguments: {sorted(kwargs)}")
-        if objective_mode is not None and objective_mode not in {"euler_2step", "grid_velocity_1step"}:
+        if objective_mode is not None and objective_mode not in {"euler_2step", "grid_velocity_1step", "causal_single_chunk"}:
             raise ValueError(
-                "Vidu-S3 training objective must be 'euler_2step' or 'grid_velocity_1step'."
+                "Vidu-S3 training objective must be 'euler_2step', 'grid_velocity_1step' or 'causal_single_chunk'."
             )
         caption = text_embeds
         if isinstance(caption, Mapping):
@@ -508,18 +575,34 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
                 "'disabled' during training."
             )
         plan = self.video_mask(noisy_latents, self.transformer.config.patch_size, loss_mask)
-        if plan is not None:
+        if plan is not None and objective_mode in {"euler_2step", "causal_single_chunk"}:
+            raise ValueError("Vidu-S3 masking requires grid_velocity_1step")
+        outputs = []
+        for sel, refs in _reference_batches(references, counts, noisy_latents):
+            source = None if source_latents is None else source_latents[sel]
+            x = noisy_latents[sel]
+            t = timesteps[sel] if isinstance(timesteps, torch.Tensor) and timesteps.ndim else timesteps
             if objective_mode == "euler_2step":
-                raise ValueError("Vidu-S3 masking requires grid_velocity_1step")
-            return self.transformer(noisy_latents, timesteps, caption, source_latents=source_latents,
-                                    mask_plan=plan)
-        if objective_mode == "euler_2step":
-            return self.transformer.forward_causal_euler(
-                noisy_latents,
-                caption,
-                source_latents=source_latents,
-            )
-        return self.transformer(noisy_latents, timesteps, caption, source_latents=source_latents)
+                result = self.transformer.forward_causal_euler(
+                    x, caption[sel], source, reference_latents=refs,
+                )
+            elif objective_mode == "causal_single_chunk":
+                prefix = None
+                if history is not None:
+                    clean, sources, seed = history
+                    prefix = (clean[sel], sources[sel], seed + (sel.start or 0))
+                result = self.transformer.forward_causal_single_chunk(
+                    x, t, caption[sel], source, history=prefix, reference_latents=refs,
+                )
+            else:
+                subplan = plan
+                if plan is not None and sel.start is not None:
+                    subplan = replace(plan, keep_indices=plan.keep_indices[sel])
+                result = self.transformer(
+                    x, t, caption[sel], source_latents=source, mask_plan=subplan, reference_latents=refs,
+                )
+            outputs.append(result)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
     def apply_noise(
         self,
@@ -571,6 +654,25 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             caption = caption.unsqueeze(1) if caption.shape[0] == target_latents.shape[0] else caption.unsqueeze(0)
         if caption.ndim != 3:
             raise ValueError("Vidu-S3 text_embeds must resolve to shape [B, S, C].")
+        extra = {key: batch[key] for key in ("reference_latents", "reference_counts") if key in batch}
+        loss_mask = batch.get("loss_mask")
+        if self.vidu_s3_training_objective == "causal_single_chunk":
+            if target_latents.ndim != 5 or not target_latents.shape[2] or source_latents.shape != target_latents.shape:
+                raise ValueError("Expected matching nonempty [B, C, T, H, W] editing latents")
+            frames = target_latents.shape[2]
+            if training:
+                index = int(torch.randint(frames, ()))
+                seed = int(torch.randint(2**31, ()))
+            else:
+                index = self._eval_chunk_step % frames
+                self._eval_chunk_step += 1
+                seed = index
+            active = slice(index, index + 1)
+            loss_mask = _chunk_mask(loss_mask, target_latents, active)
+            if index:
+                extra["chunk_history"] = (target_latents[:, :, :index], source_latents[:, :, :index], seed)
+            target_latents = target_latents[:, :, active]
+            source_latents = source_latents[:, :, active]
         noise = noise_generator.sample(target_latents)
         batch_size = int(target_latents.shape[0])
         if self.vidu_s3_training_objective == "euler_2step":
@@ -595,8 +697,9 @@ class ViduS3Pipeline(VideoMasking, NativeVideoPipeline):
             clean_latents=target_latents,
             noise=noise,
             text_embeds={"caption": caption},
-            loss_mask=batch.get("loss_mask"),
+            loss_mask=loss_mask,
             extra_forward_kwargs={
+                **extra,
                 "source_latents": source_latents,
                 "vidu_s3_objective": self.vidu_s3_training_objective,
             },
@@ -1369,7 +1472,7 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
             native=True,
             sparse_moe=True,
             strict_native_assets_by_default=True,
-            native_cache_encoding=False,
+            native_cache_encoding=True,
             config_defaults_name="vidu_s3",
             pipeline_type=ViduS3Pipeline, ladder_side_tuning=True,
             batched_cfg_inference=False,
@@ -1386,6 +1489,14 @@ class ViduS3ModelFamilyProvider(ModelFamilyProvider):
                 False,
             )
         )
+
+    def supports_native_cache_encoding(self, cfg=None) -> bool:
+        return cfg is None or self.is_trainable_config(cfg)
+
+    def build_native_cache_encoder(self, config):
+        from .cache import ViduS3NativeCacheEncoder
+
+        return ViduS3NativeCacheEncoder(config)
 
     def generation_defaults(self) -> FamilyGenerationDefaults:
         return FamilyGenerationDefaults(

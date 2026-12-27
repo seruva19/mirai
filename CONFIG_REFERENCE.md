@@ -465,12 +465,19 @@ training.
 
 - **Type:** str
 - **Default:** `"euler_2step"`
-- **Allowed / range:** `euler_2step`, `grid_velocity_1step`
+- **Allowed / range:** `euler_2step`, `grid_velocity_1step`, `causal_single_chunk`
 
 Training objective used by the experimental Vidu-S3 Editing-Pro adapter path.
 `euler_2step` trains the two-step distilled Euler prediction;
 `grid_velocity_1step` trains the one-step velocity prediction on the distilled
-timestep grid. The key is inert unless `allow_distilled_training` is true.
+timestep grid. `causal_single_chunk` samples one latent frame index per batch
+(uniform during training, round-robin during evaluation). Earlier frames
+populate the bounded inference KV cache at 0.75 without gradients. The selected
+frame uses velocity loss at 1.0 or 0.75 with the corresponding loss mask.
+Static caption and optional ordered reference projections retain gradients.
+MaskDiT requires `grid_velocity_1step`. The key is inert unless
+`allow_distilled_training` is true. This opt-in also gates raw-media caching
+for [Editing-Pro](model_support/vidu_s3.md#prepare-the-dataset-and-cache).
 
 ### `family_params`
 

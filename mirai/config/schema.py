@@ -381,10 +381,10 @@ class ModelParams:
             raise ConfigError("model.params.allow_distilled_training must be a boolean.")
         if (
             not isinstance(self.vidu_s3_training_objective, str)
-            or self.vidu_s3_training_objective not in {"euler_2step", "grid_velocity_1step"}
+            or self.vidu_s3_training_objective not in {"euler_2step", "grid_velocity_1step", "causal_single_chunk"}
         ):
             raise ConfigError(
-                "model.params.vidu_s3_training_objective must be 'euler_2step' or 'grid_velocity_1step'."
+                "model.params.vidu_s3_training_objective must be 'euler_2step', 'grid_velocity_1step' or 'causal_single_chunk'."
             )
         if type(self.moe_routing_canaries) is not bool:
             raise ConfigError("model.params.moe_routing_canaries must be a boolean.")

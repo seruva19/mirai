@@ -1106,3 +1106,207 @@ def test_nvfp4_lora_device_schedule_matches_host(monkeypatch):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for got, ref in zip(torch.autograd.grad(actual.sum(), params), grads, strict=True):
         torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+def _prepare_editing(pipe, batch, seed=13):
+    return pipe.prepare_training_inputs(
+        batch, timestep_sampler=None, noise_generator=NoiseGenerator(seed),
+        objective=None, training=False,
+    )
+
+
+@pytest.mark.parametrize("objective", ["causal_single_chunk", "grid_velocity_1step", "euler_2step"])
+@pytest.mark.parametrize("swapped", [True, False])
+def test_editing_reference_training(published_tp4, objective, swapped):
+    pipe = _pipeline(published_tp4, objective, "all_with_experts", swapped=swapped)
+    batch = _batch(paired=True)
+    inputs = _prepare_editing(pipe, batch)
+    args = inputs.noisy_latents, inputs.timestep, inputs.text_embeds
+    with torch.no_grad():
+        plain = pipe.forward(*args, **inputs.extra_forward_kwargs)
+        for empty in (None, [], ()):
+            assert torch.equal(plain, pipe.forward(*args, reference_latents=empty, **inputs.extra_forward_kwargs))
+    for count in (1, 2):
+        refs = torch.randn(1, count, 4, 1, 4, 4, requires_grad=True)
+        batch["reference_latents"] = refs
+        _, inputs, pred = _train_one_step(pipe, batch)
+        assert pred.shape == inputs.clean_latents.shape
+        assert refs.grad.isfinite().all() and refs.grad.flatten(2).abs().sum(-1).gt(0).all()
+        grads = [name for name, p in pipe.get_named_trainable_parameters()
+                 if p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum()]
+        for part in ("x_qkv", "x_proj", "c_qkv", "c_proj", "expert", "router", "mlp"):
+            assert any(part in name for name in grads), (part, grads)
+
+
+def test_single_chunk_history(published_tp4, monkeypatch):
+    pipe = _pipeline(published_tp4, "causal_single_chunk", "all_with_experts")
+    batch = _batch(paired=True)
+    batch["reference_latents"] = torch.randn(2, 4, 1, 4, 4)
+    batch["loss_mask"] = torch.arange(2).view(1, 1, 2, 1, 1)
+    model = pipe.transformer
+    first = _prepare_editing(pipe, batch)
+    assert "chunk_history" not in first.extra_forward_kwargs
+    inputs = _prepare_editing(pipe, batch)
+    assert inputs.loss_mask.eq(1).all() and inputs.timestep.item() == 0.75
+    assert inputs.clean_latents.shape[2] == 1
+    assert torch.equal(inputs.clean_latents, batch["target_latents"][:, :, 1:])
+    assert torch.equal(_prepare_editing(pipe, batch).noisy_latents, first.noisy_latents)
+    clean, source, seed = inputs.extra_forward_kwargs["chunk_history"]
+    noise = torch.randn(clean.shape, generator=torch.Generator().manual_seed(seed))
+    cache = model.prefill_editing(tuple(batch["reference_latents"].unsqueeze(0).unbind(1)),
+                                  inputs.text_embeds["caption"])
+    model.forward_chunk(pipe.apply_noise(clean, noise, inputs.timestep), source, 0.75,
+                        cache=cache, frame_index=0, commit_kv=True)
+    expected = model.forward_chunk(inputs.noisy_latents, inputs.extra_forward_kwargs["source_latents"],
+                                   0.75, cache=cache, frame_index=1)
+    calls = []
+    forward = model.forward_chunk
+
+    def trace(*args, **kwargs):
+        assert not torch.is_grad_enabled() and args[2] == 0.75 and kwargs["commit_kv"]
+        calls.append(kwargs["cache"])
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(model, "forward_chunk", trace)
+    y = pipe.forward(inputs.noisy_latents, inputs.timestep, inputs.text_embeds, **inputs.extra_forward_kwargs)
+    torch.testing.assert_close(y, expected)
+    actual, = calls
+    assert actual.committed_frame_ids == [0] and actual._source_frame is None
+    for i in range(model.config.num_layers):
+        torch.testing.assert_close(actual.history[i], cache.history[i])
+        assert all(not part.requires_grad for part in actual.history[i][0])
+        assert actual.caption_kv[i][0].requires_grad and actual.reference_kv[i][0].requires_grad
+    y.square().mean().backward()
+    assert len(calls) == 1
+
+
+def test_editing_cache_roundtrip(tmp_path, published_tp4, monkeypatch):
+    from PIL import Image
+
+    from mirai.core.dataset.cache import build_cache_from_config, load_cache, load_indexed_cache_records
+    from mirai.core.models.vidu_s3 import cache
+    from mirai.core.models.vidu_s3.assets import ViduS3Assets
+    from mirai.core.models.vidu_s3.vae import Wan22VideoEncoder
+    from mirai.core.training.data.batches import build_batch_from_records
+
+    register_builtin_components()
+    cfg = _gate_config(allow=False)
+    root = tmp_path / "targets"
+    aux = root / "inputs"
+    aux.mkdir(parents=True)
+    cfg.dataset.path = str(root)
+    cfg.dataset.cache_path = str(tmp_path / "cache.pt")
+    cfg.model.params.family_params = {"text_encoder_weight_quantization": "nf4"}
+    for i in range(3):
+        (root / f"{i}.mp4").write_bytes(bytes([i]))
+        info = {"captions": [f"edit {i}"], "reference_images": [f"inputs/{j}.png" for j in range(i)]}
+        if i:
+            info["source_video"] = "inputs/source.mp4"
+        (root / f"{i}.json").write_text(json.dumps(info))
+    (aux / "source.mp4").write_bytes(b"source")
+    for j in range(2):
+        Image.new("RGB", (15, 20), (j * 255, 0, 0)).save(aux / f"{j}.png")
+    with pytest.raises(ValueError, match="allow_distilled_training"):
+        build_cache_from_config(cfg)
+    cfg.model.params.allow_distilled_training = True
+    cfg.model.params.vidu_s3_training_objective = "causal_single_chunk"
+    validate_runtime_compatibility(cfg, entrypoint="cache")
+    encoder = Wan22VideoEncoder(latent_channels=4)
+    events = []
+
+    def prompt(self, caption, device):
+        assert self.text_quantization == "nf4"
+        assert events[-1] == "offload video"
+        events.append(caption)
+        return torch.randn(1, 3, 64)
+
+    def pixels(path, *, max_frames):
+        return torch.full((3, 6, 65, 68), 220.0 if path.stem == "source" else 10.0)
+
+    monkeypatch.setattr(cache, "_load_video_media", pixels)
+    monkeypatch.setattr(cache.ViduS3NativeCacheEncoder, "latent_channels", 4)
+    monkeypatch.setattr(ViduS3Assets, "load_video_encoder", lambda self, device: encoder)
+    monkeypatch.setattr(ViduS3Assets, "offload_video_encoder", lambda self: events.append("offload video"))
+    monkeypatch.setattr(ViduS3Assets, "encode_prompt", prompt)
+    monkeypatch.setattr(ViduS3Assets, "offload_text_encoder", lambda self: events.append("offload text"))
+    build_cache_from_config(cfg)
+    assert events == [item for i in range(3) for item in ("offload video", f"edit {i}", "offload text")]
+    records = load_cache(cfg.dataset.cache_path)["records"]
+    batch = build_batch_from_records(records)
+    assert batch["reference_counts"].tolist() == [0, 1, 2]
+    assert batch["latents"].shape == (3, 4, 3, 4, 4)
+    assert torch.equal(batch["latents"][0], batch["source_latents"][0])
+    assert not torch.equal(batch["latents"][1], batch["source_latents"][1])
+    assert not torch.equal(*batch["reference_latents"][2].unbind())
+    from mirai.core.training.data.loader import load_prepared_training_data
+    from mirai.core.training.lifecycle.training_session import _native_cache_config_for_training
+
+    prepared = load_prepared_training_data(
+        cache_path=cfg.dataset.cache_path, model_type=cfg.model.type, strategy_type=cfg.strategy.type,
+        val_every_n_steps=0, native_cache_config=_native_cache_config_for_training(cfg),
+    )
+    batch = build_batch_from_records(prepared.train_records)
+    indexed = load_indexed_cache_records(cfg.dataset.cache_path)
+    torch.testing.assert_close(build_batch_from_records(indexed)["reference_latents"], batch["reference_latents"])
+    pipe = _pipeline(published_tp4, "causal_single_chunk", "all_with_experts", swapped=False)
+    events.clear()
+    _train_one_step(pipe, batch)
+    assert not events
+    precomputed = tmp_path / "precomputed"
+    precomputed.mkdir()
+    torch.save(records[2], precomputed / "pair.pt")
+    cfg.dataset.path = str(precomputed)
+    cfg.dataset.cache_path = str(tmp_path / "copy.pt")
+    copied = build_cache_from_config(cfg)["records"][0]
+    assert not events
+    for name in ("latent", "text_embed", "extra_tensors"):
+        torch.testing.assert_close(copied[name], records[2][name])
+
+
+def test_single_frame_batch_and_invalid_references(published_tp4):
+    cfg = _schema_config({"allow_distilled_training": True, "vidu_s3_training_objective": "causal_single_chunk"})
+    assert cfg.model.params.vidu_s3_training_objective == "causal_single_chunk"
+    pipe = _pipeline(published_tp4, "causal_single_chunk", "all_with_experts", swapped=False)
+    batch = {"latents": torch.randn(2, 4, 1, 4, 4), "text_embeds": torch.randn(2, 3, 64),
+             "reference_latents": [[], [torch.randn(4, 1, 2, 2)]], "loss_mask": torch.ones(2)}
+    _, inputs, pred = _train_one_step(pipe, batch)
+    assert "chunk_history" not in inputs.extra_forward_kwargs
+    assert pred.shape == batch["latents"].shape
+    assert inputs.loss_mask.shape == pred.shape and inputs.loss_mask.eq(1).all()
+    for bad in (torch.randn(2, 3, 4, 1, 4, 4), torch.randn(2, 1, 4, 2, 4, 4), [[], [torch.randn(4)]]):
+        with pytest.raises(ValueError, match="reference_latents"):
+            pipe.forward(inputs.noisy_latents, inputs.timestep, inputs.text_embeds, reference_latents=bad)
+
+
+def test_single_chunk_block_swap_eviction(published_tp4, monkeypatch):
+    from dataclasses import replace
+
+    pipe = _pipeline(published_tp4, "causal_single_chunk", "all_with_experts", swapped=False)
+    pipe.set_weight_residency_strategy(strategy="block_swap", blocks_to_swap=2, mode="sync")
+    pipe.set_gradient_checkpointing("standard")
+    pipe.place_offloaded_modules(device="cpu", strategy="block_swap")
+    model = pipe.transformer
+    model.config = replace(model.config, sink_frames=1, cache_frames=2)
+    batch = _batch(paired=True)
+    for key in ("target_latents", "source_latents"):
+        batch[key] = torch.randn(1, 4, 6, 4, 4, requires_grad=True)
+    for _ in range(6):
+        inputs = _prepare_editing(pipe, batch)
+    assert inputs.timestep.item() == 0.75
+    active = model._forward_chunk_differentiable
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs["cache"])
+        assert kwargs["frame_index"] == 5 and not kwargs["commit_kv"]
+        return active(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_forward_chunk_differentiable", observe)
+    pred = pipe.forward(inputs.noisy_latents, inputs.timestep, inputs.text_embeds, **inputs.extra_forward_kwargs)
+    pred.square().mean().backward()
+    cache, = calls
+    assert cache.committed_frame_ids == [0, 4]
+    for key in ("target_latents", "source_latents"):
+        grad = batch[key].grad
+        assert grad.isfinite().all() and grad[:, :, -1].abs().sum() > 0
+        assert not grad[:, :, :-1].count_nonzero()
