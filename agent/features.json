@@ -11940,6 +11940,38 @@
       "promotion_evidence": ""
     },
     {
+      "name": "verify_matrix",
+      "kind": "tooling",
+      "status": "experimental",
+      "maturity": "experimental",
+      "description": "Runs native CLI probes and separates offline smoke results from resumable real evidence.",
+      "owner": "scripts/tools/verify_matrix.py",
+      "check": "publication",
+      "invariants": [
+        "owner",
+        "default_path",
+        "resource_bound",
+        "documentation"
+      ],
+      "symbols": [
+        "main",
+        "resolve_stage8_profile"
+      ],
+      "config_keys": [],
+      "disabled_config": {},
+      "contract_paths": [
+        "tests/test_verify_matrix.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": false,
+      "reference_path": "scripts/tools/verify_matrix.py",
+      "readme_claim": "Verification matrix",
+      "readme_claims": [],
+      "provenance": "scripts/tools/verify_matrix.py",
+      "promotion_evidence": ""
+    },
+    {
       "name": "videorepa_alignment",
       "kind": "generic",
       "status": "experimental",

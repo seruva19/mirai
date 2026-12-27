@@ -20,7 +20,6 @@ from scripts.download import _resolve_hf_token
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_TEXT_SUFFIXES = {".md", ".py", ".toml", ".json", ".yaml", ".yml"}
 IGNORED_PUBLICATION_ROOTS = {
-    ".dev-private",
     ".git",
     ".agents",
     ".runtime",
@@ -200,7 +199,7 @@ class PublicationContractTests(unittest.TestCase):
             self.assertIn("mirai/vendors/agnes_video/NOTICE", wheel_names)
             self.assertFalse(
                 any(
-                    ".dev-private" in name
+                    any(part.startswith(".") or "-private" in part for part in Path(name).parts)
                     or "/contracts/" in name
                     or name.startswith("tests/")
                     for name in wheel_names
@@ -296,6 +295,7 @@ class PublicationContractTests(unittest.TestCase):
                 "calibrate_streaming_precision.py",
                 "calibrate_west.py",
                 "capture_spec_prefetch.py",
+                "capture_tape_sac_trace.py",
                 "check_comfyui_lora_load.py",
                 "check_lora_host_compat.py",
                 "compress_adapter_para.py",
@@ -327,6 +327,7 @@ class PublicationContractTests(unittest.TestCase):
                 "router_quantization_agreement.py",
                 "simulate_cache_policy.py",
                 "upcycle_experts.py",
+                "verify_matrix.py",
             },
         )
 

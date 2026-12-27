@@ -265,9 +265,10 @@ configuration and compatibility rules are documented in
 - **Low-bit Muon optimizers** — Uses blockwise INT8 momentum in `muon_8bit` and packed four-bit momentum in `muon_q4` for matrix updates. (experimental) [Muon](https://github.com/KellerJordan/Muon) · [Source](mirai/core/training/optim/muon_lowbit.py)
 - **Reload-aware TapeSAC v2** — Prices replay using measured operator times and simulated layer reload costs for resident models. (experimental) [TapeSAC](https://arxiv.org/abs/2611.04897) · [Source](mirai/core/training/residency/tape_sac.py)
 - **TapeSAC trace capture** — Records layer timing, parameter bytes and activation sizes from one step supplied by a local factory. (experimental) [Source](scripts/tools/capture_tape_sac_trace.py)
-- **GRouter expert prefetch** — Learns cross-layer expert transitions for speculative MAGI-2 packed reads and measures held-out recall without changing executed routes. (experimental) [Source](mirai/core/moe/routing/grouter_prefetch.py)
+- **GRouter expert prefetch** — Learns cross-layer expert transitions for speculative packed reads on supported models and measures held-out recall without changing executed routes. (experimental) [Source](mirai/core/moe/routing/grouter_prefetch.py)
 - **Training stack profiles** resolve execution and adaptation options before validation. Explicit settings take precedence. [Profiles](mirai/config/training_stack_profile.py)
 - **Pareto autotuner** measures individual options and compatible combinations on a synthetic routed transformer step. [CLI](scripts/tools/autotune_training_stack.py)
+- **Verification matrix** (experimental) runs native CLI probes and writes atomic case receipts and a Markdown summary. Try `python scripts/tools/verify_matrix.py --suite all --synthetic-smoke --out-dir outputs/smoke` for offline config and tensor checks. Only successful real runs with matching inputs and verified artifact hashes qualify for `--resume`. [CLI](scripts/tools/verify_matrix.py)
 
 #### Quantization & Packed Formats
 

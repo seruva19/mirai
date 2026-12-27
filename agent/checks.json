@@ -1887,15 +1887,20 @@
         "mirai/core/moe/artifacts/",
         "scripts/download.py",
         "scripts/verify_model_snapshot.py",
-        "scripts/tools/benchmark.py"
+        "scripts/tools/benchmark.py",
+        "scripts/tools/verify_matrix.py",
+        "tests/test_publication_contract.py",
+        "tests/test_verify_matrix.py"
       ],
       "commands": [
+        "python -m pytest tests/test_verify_matrix.py -q",
         "python -m pytest tests/test_publication_contract.py tests/test_32gb_configs.py -q",
         "python -m pytest tests/test_config_reference_coverage.py -q",
         "python -m pytest tests/test_snapshot_verification.py tests/test_sparse_moe_contract.py -q",
         "python -m pytest tests/test_agnes_snapshot.py -q"
       ],
       "invariants": [
+        "verification resumes only matching real successes with intact artifacts",
         "public tree contains no private or development coordinates",
         "README local links resolve",
         "all public configs load",
