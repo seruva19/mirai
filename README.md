@@ -194,6 +194,7 @@ configuration and compatibility rules are documented in
 - **Post-hoc adaptive LoRA rank compression** — PARA applies a global spectral rank or retained-energy budget to emit a lineage-bound ragged adapter artifact. [(paper)](https://arxiv.org/abs/2604.27796)
 - **Post-hoc power-function EMA** — Reconstructs arbitrary EMA lengths post-training from two or more CPU-FP32 adapter profiles and snapshots. [(paper)](https://arxiv.org/abs/2312.02696) [(repo)](https://github.com/NVlabs/edm2)
 - **LoRA interchange** — Kohya, Diffusers, LyCORIS, and ComfyUI layouts.
+- **Optional factored one-sided Adam moments** — Experimental `foam` for dense adapter gradients.
 - **Optional Philox BF16 and FlashAdamW optimizers** — Alternative low-precision optimizer modes (experimental). [(FlashOptim)](https://github.com/databricks/flashoptim)
 
 #### Inference & Caching

@@ -525,6 +525,15 @@ def build_optimizer(
     return builder(ctx)
 
 
+@register_optimizer("foam", OptimizerCapabilities(supports_stochastic_rounding=True))
+def _build_foam(ctx: _OptimizerBuildContext) -> OptimizerBuildResult:
+    from .foam import FOAM
+
+    opt = FOAM(ctx.opt_params, lr=ctx.lr, weight_decay=0.0 if ctx.has_param_groups else ctx.weight_decay,
+               stochastic_rounding=ctx.stochastic_rounding)
+    return OptimizerBuildResult(optimizer=opt, resolved_type="foam", used_fallback=False)
+
+
 @register_optimizer("adamw", OptimizerCapabilities(
     supports_stochastic_rounding=True,
 ))

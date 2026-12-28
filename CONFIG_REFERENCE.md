@@ -5340,7 +5340,9 @@ zero decay while this policy is enabled.
 
 - **Type:** str
 - **Default:** `"adamw"`
-- **Allowed / range:** registry-driven: `adamw`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`, `lora_muon_hybrid`, `muon_8bit`, `muon_q4`
+- **Allowed / range:** registry-driven: `adamw`, `foam`, `async_cpu_adamw`, `async_cpu_flash_adamw`, `adamw_foreach`, `adamw_fused`, `adamw_bf16_sr`, `flash_adamw`, `flash_adamw_fused`, `adamw_8bit`, `paged_adamw_8bit`, `prodigy`, `adafactor`, `lion`, `came`, `selected_expert_adamw`, `selected_expert_adamw_4_2bit`, `selected_expert_adam_mini`, `selected_expert_muon`, `selected_expert_adamuon`, `selected_expert_skew_adam`, `selected_expert_mesh_full`, `selected_expert_mesh`, `lora_pro_adamw`, `lora_muon`, `lora_muon_hybrid`, `muon_8bit`, `muon_q4`
+
+Experimental `foam` stores the first moment in parameter dtype and an FP32 mean square per last-axis row (elementwise below rank two). `optimizer.stochastic_rounding` enables stochastic BF16 weight writes. Resume with matching optimizer and shapes. Compare against AdamW on the same adapter run using validation loss, step time and peak memory.
 
 `async_cpu_adamw` and `async_cpu_flash_adamw` are experimental adapter
 optimizers with one update of lag. Gradient copies to CPU finish before
@@ -5598,7 +5600,7 @@ Learning-rate multiplier applied to MoE router parameters (including `PerftEAdap
 
 - **Type:** bool
 - **Default:** `False`
-- **Allowed / range:** `adamw`, paired-LoRA optimizers, or any `selected_expert_*` optimizer; incompatible with `training.optimizer_cpu_offload=true`
+- **Allowed / range:** `adamw`, `foam`, paired-LoRA optimizers, or any `selected_expert_*` optimizer; incompatible with `training.optimizer_cpu_offload=true`
 
 Stochastically round BF16 parameter updates without persistent FP32 master weights. Standard AdamW, native-state selected-expert AdamW, and selected-expert Adam-mini retain BF16 moments and stochastically round their bounded FP32 EMA updates back to BF16 so sub-ULP moment changes do not deterministically stall. The SOLO 4/2-bit variant retains packed low-bit moments and uses this switch only for the final BF16 parameter write. LoRA-Pro, LoRA-Muon, selected-expert Muon, and selected-expert AdaMuon retain geometric moments in FP32 and apply stochastic rounding only when writing updated parameters. The global torch RNG is required checkpoint state so stochastic writes continue deterministically after restore.
 

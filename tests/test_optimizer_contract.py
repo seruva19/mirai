@@ -2420,3 +2420,51 @@ def test_optimizer_capability_coverage():
     assert not get_optimizer_capabilities("lora_muon_hybrid").paired_lora
     assert get_optimizer_capabilities("selected_expert_mesh").hidden_momentum
     assert not get_optimizer_capabilities("selected_expert_mesh_full").hidden_momentum
+
+def test_foam_state_and_resume(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('preset="sparse_moe_test"\n[model]\ntype="sparse_moe_test"\n[optimizer]\ntype="foam"')
+    validate_training_runtime_config(load_config(path))
+    for shape in [(8, 64), (4, 8, 64), (8,), ()]:
+        p = torch.nn.Parameter(torch.ones(shape, dtype=torch.bfloat16))
+        opt = build_optimizer(params=[p], optimizer_type="foam", lr=.01, weight_decay=.1,
+                              allow_fallback=False).optimizer
+        p.grad = torch.full_like(p, .123)
+        opt.step()
+        state = opt.state[p]
+        assert state["v_row"].dtype == torch.float32
+        if len(shape) >= 2:
+            # Baseline is two full FP32 Adam moments.
+            assert 8 * p.numel() >= 3.5 * (state["m"].nbytes + state["v_row"].nbytes)
+        q = torch.nn.Parameter(p.detach().clone())
+        restored = type(opt)([q])
+        restored.load_state_dict(copy.deepcopy(opt.state_dict()))
+        q.grad = p.grad.clone()
+        opt.step()
+        restored.step()
+        assert torch.equal(p, q)
+        assert torch.equal(state["v_row"], restored.state[q]["v_row"])
+
+
+def test_foam_noisy_flow():
+    from mirai.core.training.optim.foam import FOAM
+
+    gen = torch.Generator().manual_seed(7)
+    noise = torch.randn(96, 16, generator=gen)
+    data = noise + noise[:, :3] @ torch.randn(3, 16, generator=gen) * .2
+    x = noise.lerp(data, torch.rand(96, 1, generator=gen))
+    target = data - noise
+    a = torch.randn(16, 3, generator=gen) * .1
+    errors = []
+    for cls in (torch.optim.AdamW, FOAM):
+        factors = [torch.nn.Parameter(a.clone()), torch.nn.Parameter(torch.zeros(3, 16))]
+        opt = cls(factors, lr=.03, weight_decay=.01)
+        rng = torch.Generator().manual_seed(42)
+        for _ in range(120):
+            opt.zero_grad()
+            residual = x @ factors[0] @ factors[1] - target
+            (residual + .05 * torch.randn(target.shape, generator=rng)).square().mean().backward()
+            opt.step()
+        errors.append(residual.detach().square().mean())
+    assert errors[1] < .05 * target.square().mean()
+    assert errors[1] <= 1.15 * errors[0] + 1e-5
