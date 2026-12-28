@@ -221,3 +221,34 @@ def test_readme_feature():
     assert re.search(r"radial[^\n]*sla|sla[^\n]*radial", section, re.I), (
         "Missing feature description in README"
     )
+
+
+@pytest.mark.parametrize("suffix", [0, 3])
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_vsa_flex(suffix, device):
+    assert _config({MODE: "vsa_flex"}).sparse_video_attention_train_mode == "vsa_flex"
+    torch.manual_seed(41)
+    grid = (8, 8, 16)
+    size = 1024 + suffix
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+    xs = [torch.randn(1, size, 2, 32, device=device, dtype=dtype, requires_grad=True) for _ in range(3)]
+    policy = _policy("vsa_flex", 128)
+    out = sparse.sparse_video_attention_train(*xs, policy=policy, grid_thw=grid)
+    order, inv = sparse._vsa_order(grid, size, 128, xs[0].device)
+    q, k, v = [x.transpose(1, 2) for x in xs]
+    allowed = sparse._vsa_blocks(q[:, :, order], k[:, :, order], 1024, 128, .25)
+    assert allowed.diagonal(dim1=-2, dim2=-1).all()
+    assert (allowed[..., :8, :8].sum(-1) == 2).all()
+    if suffix:
+        assert allowed[..., -1, :].all() and allowed[..., -1].all()
+    if sparse._vsa_mask_supported():
+        layout = sparse._vsa_mask(allowed, 128, size)
+        assert layout.shape[-2:] == (size, size)
+        assert torch.equal(layout.to_dense().bool(), allowed)
+    dense = allowed.index_select(2, inv // 128).index_select(3, inv // 128)
+    ref = F.scaled_dot_product_attention(q, k, v, dense).transpose(1, 2)
+    dy = torch.randn_like(ref)
+    for result, target in zip((out, *torch.autograd.grad(out, xs, dy)),
+                              (ref, *torch.autograd.grad(ref, xs, dy))):
+        assert result.isfinite().all()
+        torch.testing.assert_close(result, target, atol=2e-5 if device == "cpu" else .04, rtol=.01)

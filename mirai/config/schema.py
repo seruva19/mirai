@@ -5421,8 +5421,8 @@ def validate_video_execution(training, memory) -> None:
         if type(value) is not bool:
             raise ConfigError(f"{section}.{key} must be a boolean.")
     mode = training.sparse_video_attention_train_mode
-    if mode not in ("none", "radial", "sla"):
-        raise ConfigError("training.sparse_video_attention_train_mode must be none, radial or sla.")
+    if mode not in ("none", "radial", "sla", "vsa_flex"):
+        raise ConfigError("training.sparse_video_attention_train_mode must be none, radial, sla or vsa_flex.")
     for key, lower in (("sparse_video_attention_density", 0), ("sla_linear_weight", 0)):
         value = getattr(training, key)
         if type(value) not in (int, float) or not lower <= value <= 1 or (

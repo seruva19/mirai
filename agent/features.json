@@ -10619,7 +10619,8 @@
         "documentation"
       ],
       "symbols": [
-        "sparse_video_attention_train"
+        "sparse_video_attention_train",
+        "_vsa_blocks"
       ],
       "config_keys": [
         "training.sparse_video_attention_train_mode",
@@ -10639,7 +10640,9 @@
       "optimized": true,
       "reference_path": "mirai/core/models/block_sparse_video_attention.py",
       "readme_claim": "Radial and SLA video attention",
-      "readme_claims": [],
+      "readme_claims": [
+        "VSA FlexAttention"
+      ],
       "provenance": "https://github.com/thu-ml/SLA",
       "promotion_evidence": ""
     },

@@ -1045,7 +1045,7 @@ class SparseVideoAttentionTrainPolicy:
     block_size: int = 128
 
     def __post_init__(self):
-        if self.mode not in ("none", "sla", "radial") or not 0 < self.density <= 1:
+        if self.mode not in ("none", "sla", "radial", "vsa_flex") or not 0 < self.density <= 1:
             raise ValueError("Invalid sparse video training mode or density")
         if not 0 <= self.sla_linear_weight <= 1 or self.block_size < 1:
             raise ValueError("Invalid SLA weight or attention block size")
@@ -1146,6 +1146,8 @@ def sparse_video_attention_train(
     if grid_thw is None or q.shape != k.shape or k.shape != v.shape:
         raise ValueError("Sparse video self-attention requires grid_thw and equal Q/K/V shapes")
     block = policy.block_size
+    if policy.mode == "vsa_flex":
+        return _vsa_attention(q, k, v, tuple(grid_thw), policy, attn_mask, use_triton).transpose(1, 2)
     cols, lengths, allowed = _radial_neighbors(
         tuple(grid_thw), size, block, policy.density, q.device
     )
@@ -1182,3 +1184,102 @@ def sparse_video_attention_train(
     if policy.mode == "sla":
         out = torch.lerp(out, _sla_linear(q, k, v, attn_mask), policy.sla_linear_weight)
     return out.transpose(1, 2)
+
+
+@lru_cache(maxsize=16)
+def _vsa_order(grid, size, block, device):
+    t, h, w = grid
+    video = t * h * w
+    if min(grid) < 1 or video > size:
+        raise ValueError("grid_thw must describe the video prefix of each sample")
+    # Prefer compact THW tiles. Boundary tiles share physical blocks without padding.
+    dt = min(t, max(1, round(block ** (1 / 3))))
+    dh = min(h, max(1, round(math.sqrt(block / dt))))
+    dw = min(w, max(1, block // (dt * dh)))
+    ids = torch.arange(video, device=device)
+    tile = ((ids // (h * w) // dt) * math.ceil(h / dh) + ids // w % h // dh)
+    tile = tile * math.ceil(w / dw) + ids % w // dw
+    order = torch.cat((tile.argsort(stable=True), torch.arange(video, size, device=device)))
+    return order, order.argsort()
+
+
+@torch.no_grad()
+def _vsa_blocks(q, k, video, block, density):
+    size = q.size(2)
+    n = math.ceil(size / block)
+    m = math.ceil(video / block)
+
+    def pool(x):
+        x = F.pad(x[:, :, :video].float(), (0, 0, 0, m * block - video))
+        sums = x.unflatten(2, (m, block)).sum(3)
+        lengths = (video - torch.arange(m, device=x.device) * block).clamp_max(block)
+        return sums / lengths[:, None]
+
+    scores = pool(q) @ pool(k).transpose(-1, -2)
+    scores.diagonal(dim1=-2, dim2=-1).fill_(float("inf"))
+    ids = scores.topk(math.ceil(m * density), dim=-1).indices
+    allowed = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, ids, True)
+    if video < size:
+        # Keep the entire mixed boundary block global so text is never pruned.
+        count = video // block
+        allowed = F.pad(allowed[..., :count, :count], (0, n - count, 0, n - count), value=True)
+    return allowed
+
+
+def _vsa_mask(allowed, block, size):
+    from torch.nn.attention.flex_attention import BlockMask
+
+    lengths = allowed.sum(-1, dtype=torch.int32)
+    indices = allowed.int().argsort(dim=-1, descending=True, stable=True).int()
+    return BlockMask.from_kv_blocks(lengths, indices, BLOCK_SIZE=block, seq_lengths=(size, size))
+
+
+@lru_cache(maxsize=1)
+def _vsa_mask_supported():
+    import inspect
+
+    try:
+        from torch.nn.attention.flex_attention import BlockMask
+    except ImportError:
+        return False
+    return (hasattr(BlockMask, "from_kv_blocks")
+            and "seq_lengths" in inspect.signature(BlockMask.from_kv_blocks).parameters)
+
+
+@lru_cache(maxsize=16)
+def _compiled_vsa(device, dtype, shape, block):
+    if not _vsa_mask_supported():
+        return None
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return None
+    from torch.nn.attention.flex_attention import flex_attention
+
+    return torch.compile(flex_attention, dynamic=False)
+
+
+def _vsa_attention(q, k, v, grid, policy, mask, use_triton):
+    size, block = q.size(2), policy.block_size
+    order, inverse = _vsa_order(grid, size, block, q.device)
+    q, k, v = (x.index_select(2, order) for x in (q, k, v))
+    allowed = _vsa_blocks(q, k, math.prod(grid), block, policy.density)
+    if (q.is_cuda and mask is None and use_triton is not False and block == 128
+            and q.dtype in (torch.float16, torch.bfloat16) and q.size(-1) in (32, 64, 128)):
+        attention = _compiled_vsa(q.device, q.dtype, tuple(q.shape), block)
+        if attention is not None:
+            layout = _vsa_mask(allowed, block, size)
+            return attention(q, k, v, block_mask=layout).index_select(2, inverse)
+    # Bound reference mask storage to one query tile, including on masked CUDA inputs.
+    if mask is not None:
+        mask = mask.index_select(-1, order)
+        if mask.size(-2) > 1:
+            mask = mask.index_select(-2, order)
+    chunks = []
+    for i in range(0, size, block):
+        keep = allowed[:, :, i // block, None].repeat_interleave(block, -1)[..., :size]
+        if mask is not None:
+            extra = mask if mask.size(-2) == 1 else mask[..., i:i + block, :]
+            keep = keep & extra if extra.dtype == torch.bool else torch.where(keep, extra, -torch.inf)
+        chunks.append(F.scaled_dot_product_attention(q[:, :, i:i + block], k, v, keep))
+    return torch.cat(chunks, 2).index_select(2, inverse)

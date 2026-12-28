@@ -4596,7 +4596,7 @@ Experimental Triton normalization, modulation, rotary and gated activation fusio
 - **Type:** str
 - **Default:** `"none"`
 
-Choose `none`, `radial` or `sla` for LingBot-Video self-attention with automatic backend and explicit geometry. Unmasked FP16/BF16 CUDA layouts with head widths 32, 64 or 128 support partial final tiles. Masked inputs and other widths use the differentiable reference. Video blocks attend to nearby blocks and the joint text suffix. Sparse modes exclude lazy sparse backward and positive MaskDiT ratios. Strict on resume.
+Choose `none`, `radial`, `vsa_flex` or `sla` for LingBot-Video self-attention with automatic backend and explicit geometry. Unmasked FP16/BF16 CUDA layouts with head widths 32, 64 or 128 support partial final tiles. Masked inputs and other widths use the differentiable reference. Experimental `vsa_flex` ranks pooled 3D tiles by per-head Q/K score, keeps the diagonal and global text blocks, and uses compiled FlexAttention with 128-token blocks on supported unmasked CUDA inputs. Other inputs use tiled masked SDPA. Compare validation loss, step time and memory against dense attention. Radial video blocks attend to nearby blocks and the joint text suffix. Sparse modes exclude lazy sparse backward and positive MaskDiT ratios. Strict on resume.
 
 ### `sparse_video_attention_density`
 
