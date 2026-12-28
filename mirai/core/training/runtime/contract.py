@@ -49,7 +49,7 @@ ALLOWED_LOSS_WEIGHTING = frozenset(
 ALLOWED_LOSS_BUCKET_NORMALIZATION = frozenset({"none", "per_bucket_mean"})
 ALLOWED_NON_FINITE_POLICIES = frozenset({"abort", "skip_step"})
 ALLOWED_CHECKPOINTING_MODES = frozenset(
-    {"off", "standard", "selective", "aggressive"}
+    {"off", "standard", "selective", "moe_only", "aggressive"}
 )
 ALLOWED_BLOCK_SWAP_MODES = frozenset({"sync", "async"})
 # Allowed optimizer/scheduler names are registry-driven: builtins register at
@@ -534,8 +534,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
     _check(
         normalize_checkpointing_mode(config.training.gradient_checkpointing)
         in ALLOWED_CHECKPOINTING_MODES,
-        "training.gradient_checkpointing must be one of: off, standard, selective, aggressive.",
+        "training.gradient_checkpointing must be one of: off, standard, selective, moe_only, aggressive.",
     )
+    if normalize_checkpointing_mode(config.training.gradient_checkpointing) == "moe_only":
+        _check(not config.training.blocks_to_swap and config.memory.weight_residency_strategy == "disabled",
+               "moe_only requires resident blocks.")
     tape_policy = str(config.memory.activation_checkpointing_policy).strip().lower()
     tape_budget = float(config.memory.tape_sac_budget_gib)
     tape_recompute_moe_act = getattr(config.memory, "tape_sac_recompute_moe_act", False)

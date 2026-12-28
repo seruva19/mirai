@@ -74,7 +74,9 @@ class SparseMoETransformerBlock(nn.Module):
         )
 
     def forward(self, hidden_states: Any) -> tuple[Any, Any, RoutingStats]:
-        out = self.moe(self.norm(hidden_states))
+        replay = getattr(self, "_checkpoint_moe", None)
+        x = self.norm(hidden_states)
+        out = replay(self.moe, x) if replay else self.moe(x)
         return hidden_states + out.hidden_states, out.auxiliary_loss, out.stats
 
 
@@ -313,7 +315,7 @@ class SparseMoETestPipeline(nn.Module, NativeVideoPipeline):
             noisy_latents, timesteps, text_embeds
         )
 
-        use_checkpoint = self._gradient_checkpointing not in {"off", "false", "none", "0"}
+        use_checkpoint = self._gradient_checkpointing not in {"moe_only", "off", "false", "none", "0"}
         aggressive = self._gradient_checkpointing == "aggressive"
         aux_loss = None
         stats: list[RoutingStats] = []
@@ -420,6 +422,11 @@ class SparseMoETestPipeline(nn.Module, NativeVideoPipeline):
         return dict(self._last_diagnostics)
 
     def set_gradient_checkpointing(self, enabled: bool | str) -> None:
+        if str(enabled).lower().strip() == "moe_only" or self._gradient_checkpointing == "moe_only":
+            from mirai.core.training.residency.selective_checkpoint import checkpoint_moe
+
+            for block in self.model.blocks:
+                block._checkpoint_moe = checkpoint_moe if str(enabled).lower().strip() == "moe_only" else None
         if enabled is True:
             self._gradient_checkpointing = "standard"
         elif enabled is False:

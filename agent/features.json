@@ -3074,6 +3074,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "moe_only_checkpointing",
+      "kind": "generic",
+      "status": "experimental",
+      "owner": "mirai/core/training/residency/selective_checkpoint.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "reference_parity",
+        "documentation"
+      ],
+      "symbols": [
+        "checkpoint_moe"
+      ],
+      "config_keys": [
+        "training.gradient_checkpointing"
+      ],
+      "disabled_config": {
+        "training.gradient_checkpointing": "standard"
+      },
+      "contract_paths": [
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/training/residency/selective_checkpoint.py",
+      "readme_claim": "MoE-only activation checkpointing",
+      "readme_claims": [],
+      "provenance": "Mirai",
+      "promotion_evidence": ""
+    },
+    {
       "name": "flash_adamw_and_philox_sr",
       "kind": "generic",
       "status": "experimental",

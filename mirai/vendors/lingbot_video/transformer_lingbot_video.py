@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from mirai.core.moe.adaptation.router_training import record_router_logits
+from functools import partial
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -3166,7 +3168,9 @@ class LingBotVideoBlock(nn.Module):
             if token_merge is not None and self.ffn.get_diet_capture_observer() is not None:
                 raise ValueError("Token merging cannot change the layout during expert capture.")
             if self.ffn.get_diet_capture_observer() is None:
-                ffn_out = self.ffn(
+                replay = getattr(self, "_checkpoint_moe", None)
+                run_ffn = partial(replay, self.ffn) if replay else self.ffn
+                ffn_out = run_ffn(
                     ffn_in,
                     padding_mask=moe_padding_mask,
                     router_input=ffn_router_input.to(bulk_dtype),
@@ -3901,7 +3905,7 @@ class LingBotVideoTransformer3DModel(nn.Module):
         temb6 = self.cp_temb6(temb6)
 
         checkpoint_mode = str(getattr(self, "_mirai_gradient_checkpointing", "off")).lower()
-        use_checkpoint = bool(self.training) and checkpoint_mode not in {"off", "false", "none", "0", ""}
+        use_checkpoint = bool(self.training) and checkpoint_mode not in {"moe_only", "off", "false", "none", "0", ""}
         aggressive_checkpoint = checkpoint_mode == "aggressive"
         selective_checkpoint = checkpoint_mode == "selective"
         block_swap_manager = getattr(self, "_mirai_block_swap_manager", None)

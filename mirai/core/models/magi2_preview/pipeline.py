@@ -2818,17 +2818,21 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
 
     def set_gradient_checkpointing(self, enabled: bool | str) -> None:
         mode = str(enabled).strip().lower()
-        if mode in MAGI2_GRADIENT_CHECKPOINTING_OFF:
+        if mode in MAGI2_GRADIENT_CHECKPOINTING_OFF or mode == "moe_only":
             active = False
         elif mode in MAGI2_GRADIENT_CHECKPOINTING_ON:
             active = True
         else:
             raise ValueError(
                 f"MAGI-2 Preview does not implement gradient_checkpointing='{mode}'. "
-                "The vendored transformer block exposes one whole-block recompute "
-                "switch, so only 'off' and 'standard' are accepted; 'selective' and "
-                "'aggressive' would silently resolve to 'standard'."
+                "Use off, standard or moe_only."
             )
+        if mode == "moe_only" or getattr(self, "_gradient_checkpointing", None) == "moe_only":
+            from mirai.core.training.residency.selective_checkpoint import checkpoint_moe
+
+            for layer in self.transformer.block.layers:
+                if hasattr(layer.mlp, "moe_mlp"):
+                    layer._checkpoint_moe = checkpoint_moe if mode == "moe_only" else None
         self._gradient_checkpointing = mode
         self.transformer.block.gradient_checkpointing = active
 
@@ -3166,7 +3170,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             and not inference_phase
             and manager.block_swap_backward
             and str(self._gradient_checkpointing).strip().lower()
-            in MAGI2_GRADIENT_CHECKPOINTING_OFF
+            not in MAGI2_GRADIENT_CHECKPOINTING_ON
         ):
             # A swapped block is released when its forward returns, so backward
             # reaches device weights only where the forward is recomputed.

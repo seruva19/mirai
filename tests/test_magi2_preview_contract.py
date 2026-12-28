@@ -4864,3 +4864,61 @@ def test_refiner_scoped_projection_cache(monkeypatch):
         raise RuntimeError("interrupted projection")
     linear(rows)
     assert len(calls) == 4
+
+
+def test_moe_only_replay():
+    from torch.utils.checkpoint import checkpoint
+
+    from mirai.config.schema import TrainingConfig
+    from mirai.core.training.runtime.contract import validate_training_runtime_config
+
+    config = TrainingConfig.from_dict({"training": {"gradient_checkpointing": "moe_only"}})
+    validate_training_runtime_config(config)
+    torch.manual_seed(47)
+
+    pipe = _bare_pipeline()
+    pipe.transformer = torch.nn.Module()
+    block = pipe.transformer.block = torch.nn.Module()
+    block.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
+    from mirai.core.models.testbed.sparse_moe import SparseMoETransformerBlock
+
+    class Routed(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe_mlp = SparseMoETransformerBlock(
+                hidden_size=16, intermediate_size=128, num_experts=4, shared_experts=1,
+                experts_per_token=2, layer_name="ffn", load_balance_weight=0., router_z_loss_weight=0.)
+
+        def forward(self, x):
+            return self.moe_mlp(torch.nn.functional.dropout(x, .2))[0]
+
+    for layer in block.layers:
+        layer.attn = torch.nn.MultiheadAttention(16, 2, batch_first=True)
+        layer.mlp = Routed()
+
+    def run(mode):
+        pipe.set_gradient_checkpointing(mode)
+        torch.manual_seed(47)
+        x = torch.randn(2, 32, 16, requires_grad=True)
+        sizes = []
+        h = x
+        with torch.autograd.graph.saved_tensors_hooks(
+                lambda t: sizes.append(t.nbytes) or t, lambda t: t):
+            for layer in block.layers:
+                def forward(z, layer=layer):
+                    z = z + layer.attn(z, z, z, need_weights=False)[0]
+                    if mode == "moe_only":
+                        return z + layer._checkpoint_moe(layer.mlp, z)
+                    return z + layer.mlp(z)
+
+                h = checkpoint(forward, h, use_reentrant=False) if block.gradient_checkpointing else forward(h)
+        return sum(sizes), h, torch.autograd.grad(h.square().mean(), (x, *block.parameters()))
+
+    size, out, grads = run("moe_only")
+    for mode in ("off", "standard"):
+        saved, ref, expected = run(mode)
+        if mode == "off":
+            assert size < saved
+        torch.testing.assert_close(out, ref)
+        for actual, target in zip(grads, expected):
+            torch.testing.assert_close(actual, target)

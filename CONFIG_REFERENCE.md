@@ -4522,7 +4522,9 @@ Grad-breakdown log interval ([`gradients.py`](mirai/core/training/optim/gradient
 
 - **Type:** str/bool→str
 - **Default:** `"standard"`
-- **Allowed / range:** `off`, `standard`, `selective`, `aggressive`
+- **Allowed / range:** `off`, `standard`, `selective`, `moe_only`, `aggressive`
+
+Experimental `moe_only` replays routed FFNs with preserved RNG on resident MAGI-2 Preview, LingBot and sparse test blocks. Compare step time and peak memory against `standard` on the same batch.
 
 Activation checkpointing mode; `selective` caches expensive matrix/attention operators while recomputing elementwise work; TOML `true`/`false` coerce to `standard`/`off`.
 

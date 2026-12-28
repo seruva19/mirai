@@ -50,3 +50,13 @@ def make_tape_sac_policy(budget_gib: float, *, recompute_moe_act: bool = False, 
         dependency_search=dependency_search,
         reload_cost_ms_per_gb=reload_cost_ms_per_gb, layer_profile_path=layer_profile_path, architecture=architecture,
     )
+
+
+def checkpoint_moe(module, *args, **kwargs):
+    """Replay only the FFN, including router randomness and dispatch context."""
+    import torch
+    from torch.utils.checkpoint import checkpoint
+
+    if not torch.is_grad_enabled() or not module.training:
+        return module(*args, **kwargs)
+    return checkpoint(module, *args, use_reentrant=False, preserve_rng_state=True, **kwargs)

@@ -3722,7 +3722,9 @@ class TransformerLayer(nn.Module):
         submit = getattr(self, "_mirai_segment_submit", None)
         if submit is not None:
             return submit(s_, h_post_mlp_, h_res_mlp_, mlp_in, modality_dispatcher)
-        mlp_out = self.mlp(mlp_in, modality_dispatcher)
+        replay = getattr(self, "_checkpoint_moe", None)
+        mlp_out = (replay(self.mlp, mlp_in, modality_dispatcher) if replay
+                   else self.mlp(mlp_in, modality_dispatcher))
 
         with mhc_dead_cotangent_alias(True):
             s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)

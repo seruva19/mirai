@@ -6254,6 +6254,11 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
         if self._cache_aware_routing_mode in {"maskcoft", "joint_aux", "joint_spatiotemporal"} and mode != "off":
             raise ValueError("Cache-aware training requires gradient checkpointing to be off.")
         self._gradient_checkpointing = mode
+        if mode == "moe_only" or getattr(self.transformer, "_mirai_gradient_checkpointing", None) == "moe_only":
+            from mirai.core.training.residency.selective_checkpoint import checkpoint_moe
+
+            for block in self.transformer.blocks:
+                block._checkpoint_moe = checkpoint_moe if mode == "moe_only" else None
         setattr(self.transformer, "_mirai_gradient_checkpointing", mode)
         if mode == "selective":
             from mirai.core.training.residency.selective_checkpoint import (
