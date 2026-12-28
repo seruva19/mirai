@@ -263,8 +263,9 @@ class Magi2RhymeFlowEvaluator:
         v = v.view(-1, attn.num_heads_kv, attn.head_dim)
         q, k, v, gate = (dispatcher._inv_permute(z) for z in (q, k, v, gate))
         sin, cos = rope.tensor_split(2, -1)
-        q = apply_rotary_emb_torch(q.unsqueeze(0), cos, sin).squeeze(0)
-        k = apply_rotary_emb_torch(k.unsqueeze(0), cos, sin).squeeze(0)
+        rotate = getattr(attn, "_mirai_rotary", apply_rotary_emb_torch)
+        q = rotate(q.unsqueeze(0), cos, sin).squeeze(0)
+        k = rotate(k.unsqueeze(0), cos, sin).squeeze(0)
         if layer_no == 0:
             q, gate = q.index_select(0, indices), gate.index_select(0, indices)
         elif dense:

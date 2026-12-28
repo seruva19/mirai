@@ -563,6 +563,7 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
             raise ValueError("MAGI-2 paged_graph_input_workspace_pages must be a non-negative integer.")
         self._sampler_graph_mode = family.get("sampler_graph", "off")
         self._block_residual_cache = residual_cache_range(family.get("block_residual_cache"))
+        self._triton_rope = family.get("triton_rope", False)
         self._attention_tile_size = family.get("attention_tile_size", 0)
         self._training_attention_window = training_window(family.get("training_attention_window"))
         if type(self._attention_tile_size) is not int or not 0 <= self._attention_tile_size <= 1024:
@@ -1267,6 +1268,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         )
 
         requested = str(getattr(self.model_config, "attention_backend", "auto")).strip().lower()
+        if getattr(self, "_triton_rope", False):
+            from .rotary import magi2_rotary
+
+            for layer in transformer.block.layers:
+                layer.attention._mirai_rotary = magi2_rotary
         tile_size = getattr(self, "_attention_tile_size", 0)
         window = getattr(self, "_training_attention_window", None)
         if window and not tile_size:
@@ -4545,6 +4551,7 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
         "expert_packed_graph_cache_size",
         "sampler_graph",
         "block_residual_cache",
+        "triton_rope",
         "attention_tile_size",
         "training_attention_window",
         "sampler_graph_pinned_gib",
@@ -4748,6 +4755,8 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
                 errors.append("MAGI-2 block_residual_cache requires sampler_graph off.")
         except ValueError as exc:
             errors.append(str(exc))
+        if type(params.get("triton_rope", False)) is not bool:
+            errors.append("MAGI-2 triton_rope must be a boolean.")
         tile_size = params.get("attention_tile_size", 0)
         try:
             if training_window(params.get("training_attention_window")) and not tile_size:

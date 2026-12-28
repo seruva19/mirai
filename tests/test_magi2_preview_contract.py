@@ -4922,3 +4922,27 @@ def test_moe_only_replay():
         torch.testing.assert_close(out, ref)
         for actual, target in zip(grads, expected):
             torch.testing.assert_close(actual, target)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(79, 4, 128), (1, 97, 2, 128), (2, 37, 4, 64)])
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_magi2_rotary_gradients(shape, dtype, device):
+    from mirai.core.models.magi2_preview.rotary import magi2_rotary, apply_rotary_emb_torch
+
+    torch.manual_seed(19)
+    for width in (shape[-1], 3 * shape[-1] // 4, shape[-1] // 2):
+        angles = torch.randn(*shape[:-2], width // 2, device=device)
+        phase_dtype = dtype if width == shape[-1] // 2 else torch.float32
+        cos, sin = angles.cos().to(phase_dtype), angles.sin().to(phase_dtype)
+        for heads in (shape[-2], 1):
+            x = torch.randn(*shape[:-2], heads, shape[-1], dtype=dtype, device=device, requires_grad=True)
+            out = magi2_rotary(x, cos, sin)
+            ref = apply_rotary_emb_torch(x, cos, sin)
+            grad = torch.randn_like(ref)
+            dx = torch.autograd.grad(out, x, grad)[0]
+            expected = torch.autograd.grad(ref, x, grad)[0]
+            for actual, target in ((out, ref), (dx, expected)):
+                torch.testing.assert_close(actual, target, atol=1e-6 if dtype == torch.float32 else .032, rtol=0)
+                assert torch.nn.functional.cosine_similarity(
+                    actual.float().flatten(), target.float().flatten(), dim=0) >= .9999

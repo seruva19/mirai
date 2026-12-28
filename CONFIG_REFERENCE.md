@@ -8498,6 +8498,8 @@ independent adapter work with frozen projection reads in the grouped path.
 Use standard or segmented recompute autograd without relay, packed backward,
 activation quantization, paged graphs or a captured compute island.
 
+MAGI-2 Preview `model.params.family_params.triton_rope` (boolean, default `false`) enables experimental differentiable split-half 3D RoPE. Shared phases use Triton on supported CUDA devices, preserving any unrotated suffix. CPU and batched phases use PyTorch. Compare packed Q/K gradients, peak memory and step time against the disabled path.
+
 MAGI-2 Preview `family_params.attention_tile_size` (integer 0–1024, default 0)
 selects tiled attention for the base transformer when positive. Requires
 `model.attention_backend = "auto"`, sampler graph off and dense attention.

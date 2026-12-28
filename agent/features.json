@@ -3109,6 +3109,41 @@
       "promotion_evidence": ""
     },
     {
+      "name": "magi2_triton_rope",
+      "kind": "generic",
+      "status": "experimental",
+      "owner": "mirai/core/models/magi2_preview/rotary.py",
+      "check": "model_family",
+      "invariants": [
+        "owner",
+        "config",
+        "default_path",
+        "persistence",
+        "reference_parity",
+        "documentation"
+      ],
+      "symbols": [
+        "magi2_rotary"
+      ],
+      "config_keys": [
+        "model.params.family_params"
+      ],
+      "disabled_config": {
+        "model.params.family_params": {}
+      },
+      "contract_paths": [
+        "tests/test_magi2_preview_contract.py"
+      ],
+      "default_off": true,
+      "stateful": false,
+      "optimized": true,
+      "reference_path": "mirai/core/models/magi2_preview/rotary.py",
+      "readme_claim": "Differentiable Triton 3D RoPE",
+      "readme_claims": [],
+      "provenance": "Mirai",
+      "promotion_evidence": ""
+    },
+    {
       "name": "flash_adamw_and_philox_sr",
       "kind": "generic",
       "status": "experimental",

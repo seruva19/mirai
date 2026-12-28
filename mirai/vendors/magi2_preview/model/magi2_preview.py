@@ -2821,8 +2821,9 @@ class Attention(nn.Module):
             k = modality_dispatcher._inv_permute(k).unsqueeze(0)
             v = modality_dispatcher._inv_permute(v).unsqueeze(0)
 
-            q = apply_rotary_emb_torch(q, cos_emb, sin_emb)
-            k = apply_rotary_emb_torch(k, cos_emb, sin_emb)
+            rotate = getattr(self, "_mirai_rotary", apply_rotary_emb_torch)
+            q = rotate(q, cos_emb, sin_emb)
+            k = rotate(k, cos_emb, sin_emb)
         west_capture = getattr(self, "_mirai_west_capture_run", None)
         if west_capture is not None:
             west_capture.observe(q, k, v, layout=modality_dispatcher._mirai_basa_layout,
