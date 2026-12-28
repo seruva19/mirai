@@ -2056,6 +2056,52 @@ class LingBotMoeTritonAutogradTests(unittest.TestCase):
             torch.bincount(indices.flatten(), minlength=7).to(torch.int32),
         )
 
+    def test_for_loop_resolves_parametrized_expert_weights_once_per_forward(self) -> None:
+        from torch.nn.utils import parametrize
+
+        from mirai.vendors.lingbot_video.transformer_lingbot_video import (
+            LingBotVideoSparseMoeBlock,
+        )
+
+        torch.manual_seed(0)
+        block = LingBotVideoSparseMoeBlock(
+            dim=8,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            num_experts=4,
+            top_k=2,
+            norm_topk_prob=True,
+        )
+        calls = {"w1": 0, "w2": 0, "w3": 0}
+
+        class CountingDelta(torch.nn.Module):
+            def __init__(self, key: str, shape: tuple[int, ...]) -> None:
+                super().__init__()
+                self.key = key
+                self.delta = torch.nn.Parameter(torch.randn(shape) * 0.05)
+
+            def forward(self, base: torch.Tensor) -> torch.Tensor:
+                calls[self.key] += 1
+                return base + self.delta
+
+        for key in ("w1", "w2", "w3"):
+            base_shape = tuple(getattr(block.experts, key).shape)
+            parametrize.register_parametrization(
+                block.experts, key, CountingDelta(key, base_shape)
+            )
+
+        tokens = torch.randn(8, 8, requires_grad=True)
+        counts = torch.tensor([2, 2, 2, 2], dtype=torch.int32)
+        out = block._run_experts_for_loop(tokens, counts)
+        out.sum().backward()
+
+        self.assertEqual(calls, {"w1": 1, "w2": 1, "w3": 1})
+        self.assertIsNotNone(tokens.grad)
+        for key in ("w1", "w2", "w3"):
+            param = getattr(block.experts.parametrizations, key)[0].delta
+            self.assertIsNotNone(param.grad)
+            self.assertTrue(torch.isfinite(param.grad).all())
+
 
 if __name__ == "__main__":
     unittest.main()

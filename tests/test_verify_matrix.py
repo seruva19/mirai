@@ -644,3 +644,13 @@ def test_velocity_bundle_needs_top_level_inputs(tmp_path, monkeypatch):
     sample.rename(data / sample.name)
     assert matrix.run("velocity_diff") == 0 and matrix.rows[-1]["status"] == "PASS"
     native.assert_called_once()
+
+
+def test_magi2_render_command_uses_bounded_preview_geometry(tmp_path):
+    api = _api("CASES", "command")
+    magi2_render = next(c for c in api.CASES if c.suite == "magi2" and c.name == "render")
+    agnes_render = next(c for c in api.CASES if c.suite == "agnes" and c.name == "render")
+    magi2_args = api.command(magi2_render, tmp_path / "cfg.toml", tmp_path, {})
+    agnes_args = api.command(agnes_render, tmp_path / "cfg.toml", tmp_path, {})
+    assert ["--width", "448", "--height", "256", "--frames", "57", "--steps", "8"] == magi2_args[-8:]
+    assert "--frames" not in agnes_args

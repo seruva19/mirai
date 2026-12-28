@@ -19,8 +19,9 @@ block_swap_mode = "sync"
 [inference]
 blocks_to_swap = 0
 task = "text_to_video"
-cfg_mode = "batched"
+cfg_mode = "paired"
 stage_text_encoder_before_denoiser = true
+stage_vae_after_denoiser = true
 text_encoder_weight_quantization = "nf4"
 keep_text_encoder_resident = false
 keep_vae_resident = false

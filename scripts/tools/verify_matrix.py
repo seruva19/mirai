@@ -469,6 +469,8 @@ def command(case, cfg, work, env):
         args.extend(
             ["--prompt", "A river in morning light", "--seed", "42", "--out", work / "preview.mp4"]
         )
+        if case.suite == "magi2":
+            args.extend(["--width", "448", "--height", "256", "--frames", "57", "--steps", "8"])
     elif case.script == DUMP:
         inputs = Path(env.get("datasets", {}).get(case.data) or "<inputs>")
         args.extend(

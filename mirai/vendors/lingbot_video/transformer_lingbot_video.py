@@ -2072,6 +2072,14 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             return int8_runner(tokens, counts)
         count_list = counts.tolist()
         splits = torch.split(tokens, count_list, dim=0)
+        cache = getattr(self.experts, "_dual_orientation_cache", None)
+        if cache is None and any(expert_tokens.numel() > 0 for expert_tokens in splits):
+            # Resolve parametrized 3D expert weights once per block instead of once per expert.
+            w1 = self.experts.w1
+            w3 = self.experts.w3
+            w2 = self.experts.w2
+        else:
+            w1 = w3 = w2 = None
         outputs = []
         for expert_idx, expert_tokens in enumerate(splits):
             if expert_tokens.numel() == 0:
@@ -2079,17 +2087,16 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             observer = self._mirai_importance_calibration_observer
             if observer is not None:
                 observer.record(expert_idx, ("w1", "w3"), expert_tokens)
-            cache = getattr(self.experts, "_dual_orientation_cache", None)
             if cache is None:
-                h = F.silu(expert_tokens @ self.experts.w1[expert_idx].transpose(-2, -1))
-                h = h * (expert_tokens @ self.experts.w3[expert_idx].transpose(-2, -1))
+                h = F.silu(expert_tokens @ w1[expert_idx].transpose(-2, -1))
+                h = h * (expert_tokens @ w3[expert_idx].transpose(-2, -1))
             else:
                 h = F.silu(cache.project(expert_tokens, self.experts, "w1", expert_idx))
                 h = h * cache.project(expert_tokens, self.experts, "w3", expert_idx)
             self._capture_expert_intermediate(h)
             if observer is not None:
                 observer.record(expert_idx, "w2", h)
-            h = (h @ self.experts.w2[expert_idx].transpose(-2, -1) if cache is None
+            h = (h @ w2[expert_idx].transpose(-2, -1) if cache is None
                  else cache.project(h, self.experts, "w2", expert_idx))
             outputs.append(h)
         if not outputs:

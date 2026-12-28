@@ -13,6 +13,7 @@ blocks_to_swap = 0
 [adapter]
 type = "lora"
 target_preset = "attn_router_routed_experts"
+expert_tensor_lora_backend = "activation"
 rank = 32
 alpha = 32.0
 

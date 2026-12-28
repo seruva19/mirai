@@ -2585,6 +2585,9 @@ def test_shipped_residency_profiles():
     assert configs["inference_32gb_96gb_ram/agnes_video"].inference.cfg_mode == "batched"
     fast = configs["inference_nf4_80gb_fast/magi2_preview"]
     assert fast.training.blocks_to_swap == fast.inference.blocks_to_swap == 0
+    assert fast.inference.cfg_mode == "paired"
+    assert fast.inference.stage_vae_after_denoiser is True
+    assert configs["train_bf16/lingbot_video"].adapter.expert_tensor_lora_backend == "activation"
     for key, cfg in configs.items():
         if key.startswith(("inference_nvfp4_disk_stream_", "train_nvfp4_pingpong_")):
             assert cfg.model.params.family_params["expert_fused_fp4"]
