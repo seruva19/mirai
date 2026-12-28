@@ -68,6 +68,11 @@ class Magi2ExpertLoRA(ActiveExpertLoRA):
             return expert_idx
         return self._expert_rows[expert_idx]
 
+    def active_expert_ids(self) -> list[int]:
+        if self._expert_rows is not None:
+            return list(self._expert_rows)
+        return super().active_expert_ids()
+
     def compact_expert_ids(self) -> tuple[int, ...] | None:
         return tuple(self._expert_rows) if self._expert_rows is not None else None
 

@@ -1144,3 +1144,73 @@ def test_retirement_does_not_scan_other_activations():
     assert owner._shared_storages.scanned == 0
     assert not owner._shared_storages and not owner._pending_by_layer and not owner._storages_by_layer
     assert owner.reserved_bytes == 0
+
+
+def test_moe_sieve_calibration_and_resume(monkeypatch):
+    from mirai.core.training.calibration import expert_selection as selection
+    from mirai.core.moe.calibration.selection import add_expert_selection_counts, select_hot_experts
+
+    cfg = TrainingConfig.from_dict({
+        "model": {"type": "magi2-preview"},
+        "adapter": {"target_preset": "attn_router_routed_experts", "expert_selection": "moe_sieve",
+                    "sieve_warmup_steps": 3, "expert_topk_fraction": .5},
+        "memory": {"frozen_weight_quantization": "fp8"},
+    })
+    validate_training_runtime_config(cfg)
+    pipe, module = _bare_magi_pipeline()
+    pipe.set_adapter_config(cfg.adapter)
+    assert pipe.requires_pre_optimizer_expert_selection()
+    adapters = module._mirai_expert_lora
+    before = sum(x.numel() for x in adapters.parameters())
+    n = module.local_flatten_num_experts
+    routes = torch.repeat_interleave(torch.arange(n), torch.tensor([100 // (1+i) for i in range(n)]))
+    counts = selection.DeviceRoutingCounts()
+    add_expert_selection_counts(counts, "layer", routes, n)
+    assert torch.equal(counts["layer"], torch.bincount(routes))
+    assert select_hot_experts(torch.tensor([2, 4, 2, 2]), .5) == [0, 1]
+    calls = []
+
+    def calibrate(batch, training):
+        calls.append(batch)
+        # Each router head uses local IDs. Equal counts across heads break ties by flat ID.
+        local = routes[routes < module.num_experts]
+        module._mirai_expert_selection_observer(local.view(1, -1, 1).expand(module.num_heads, -1, -1))
+
+    monkeypatch.setattr(selection, "resolve_step_sampling_context", lambda session: None)
+    monkeypatch.setattr(selection, "_build_training_batch_factory", lambda **kw: lambda i: i)
+    session = SimpleNamespace(config=cfg, trainer=SimpleNamespace(pipeline=pipe, compute_loss=calibrate))
+    report = selection.maybe_calibrate_expert_selection(session)
+    assert calls == [0, 1, 2]
+    assert selection.maybe_calibrate_expert_selection(session) is report
+    pipe.prepare_compact_expert_lora()
+    ids = tuple(i for i in range(n) if i % module.num_experts < module.num_experts // 2)
+    for adapter in adapters.values():
+        assert adapter.compact_expert_ids() == ids
+        assert adapter.active_expert_mask.nonzero().flatten().tolist() == list(ids)
+    assert sum(x.numel() for x in adapters.parameters() if x.requires_grad) == before // 2
+    opt = torch.optim.AdamW(adapters.parameters())
+    module._mirai_moe_kernel_backend = Magi2QuantizedGroupedMoEBackend(
+        Magi2GroupedMoEPlan(forward_backend="bmm", dx_backend="bmm"))
+    inputs = torch.randn(32, 16, requires_grad=True)
+    module(inputs).sum().backward()
+    assert inputs.grad.isfinite().all()
+    opt.step()
+    assert sum(s["exp_avg"].numel() for s in opt.state.values()) == before // 2
+    state = pipe.state_dict()
+    restored, other = _bare_magi_pipeline()
+    restored.set_adapter_config(cfg.adapter)
+    restored.prepare_compact_expert_lora(state)
+    restored.load_state_dict(state)
+    resumed = torch.optim.AdamW(other._mirai_expert_lora.parameters())
+    resumed.load_state_dict(opt.state_dict())
+    for original, loaded in zip(opt.state.values(), resumed.state.values()):
+        torch.testing.assert_close(original["exp_avg"], loaded["exp_avg"])
+        torch.testing.assert_close(original["exp_avg_sq"], loaded["exp_avg_sq"])
+    for key, tensor in restored.state_dict().items():
+        torch.testing.assert_close(tensor, state[key])
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_sieve_warmup_domain(value):
+    with pytest.raises(ValueError, match="sieve_warmup_steps"):
+        TrainingConfig.from_dict({"adapter": {"sieve_warmup_steps": value}})

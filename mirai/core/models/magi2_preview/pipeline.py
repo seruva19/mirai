@@ -2518,9 +2518,11 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         ):
             raise ValueError("MAGI-2 routed expert LoRA requires fully packed, unconsolidated experts.")
         expert_selection = str(getattr(adapter_config, "expert_selection", "all")).strip().lower()
-        if expert_selection not in {"all", "routing_topk", "esft_gate", "esft_token"}:
-            raise ValueError("MAGI-2 expert_selection must be all, routing_topk, esft_gate, or esft_token.")
-        selected_expert_lora = expert_selection in {"routing_topk", "esft_gate", "esft_token"}
+        if expert_selection not in {"all", "routing_topk", "moe_sieve", "esft_gate", "esft_token"}:
+            raise ValueError("MAGI-2 expert_selection must be all, routing_topk, moe_sieve, esft_gate, or esft_token.")
+        selected_expert_lora = expert_selection in {"routing_topk", "moe_sieve", "esft_gate", "esft_token"}
+        if expert_selection == "moe_sieve":
+            self._compact_expert_lora = True
         if selected_expert_lora and not expert_targets:
             raise ValueError("MAGI-2 expert selection requires adapter.target_preset='attn_router_routed_experts'.")
         sparse_export = bool(getattr(adapter_config, "sparse_expert_export", False))
@@ -4618,6 +4620,9 @@ class Magi2PreviewModelFamilyProvider(ModelFamilyProvider):
             dataset_caption_formats=("raw",),
             pipeline_type=Magi2PreviewPipeline,
         )
+
+    def supports_moe_sieve(self, cfg: Any) -> bool:
+        return self.supports_esft_expert_selection(cfg)
 
     def supports_esft_expert_selection(self, cfg: Any = None) -> bool:
         return cfg is None or (

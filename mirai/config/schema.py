@@ -913,6 +913,7 @@ class AdapterConfig:
     rank_schedule_min_scale: float = 1.0
     lr_multipliers: dict[str, float] = field(default_factory=dict)
     expert_selection: str = "all"
+    sieve_warmup_steps: int = 8
     expert_topk_fraction: float = 0.25
     expert_calibration_steps: int = 8
     # ESFT (arXiv:2407.01906): select the minimum per-layer expert prefix
@@ -4684,6 +4685,7 @@ def _parse_adapter(
         "rank_schedule_min_scale",
         "lr_multipliers",
         "expert_selection",
+        "sieve_warmup_steps",
         "expert_topk_fraction",
         "expert_calibration_steps",
         "esft_selection_mass",
@@ -4781,6 +4783,7 @@ def _parse_adapter(
         expert_selection=str(
             adapter_table.get("expert_selection", "all")
         ).strip().lower(),
+        sieve_warmup_steps=adapter_table.get("sieve_warmup_steps", 8),
         expert_topk_fraction=float(
             adapter_table.get("expert_topk_fraction", 0.25)
         ),
@@ -4912,14 +4915,23 @@ def _parse_adapter(
     if adapter.expert_selection not in {
         "all",
         "routing_topk",
+        "moe_sieve",
         "esft_gate",
         "esft_token",
     }:
         raise ConfigError(
-            "adapter.expert_selection must be 'all', 'routing_topk', "
+            "adapter.expert_selection must be 'all', 'routing_topk', 'moe_sieve', "
             "'esft_gate', or 'esft_token'."
         )
-    if adapter.expert_selection == "routing_topk":
+    if type(adapter.sieve_warmup_steps) is not int or adapter.sieve_warmup_steps < 1:
+        raise ConfigError("adapter.sieve_warmup_steps must be a positive integer.")
+    if adapter.expert_selection == "moe_sieve":
+        if adapter.type != "lora" or adapter.perft_e_enabled or adapter.ladder_side_enabled:
+            raise ConfigError("moe_sieve requires standalone routed expert LoRA.")
+        if "sparse_expert_export" in adapter_table and not adapter.sparse_expert_export:
+            raise ConfigError("moe_sieve requires sparse_expert_export.")
+        adapter.sparse_expert_export = True
+    if adapter.expert_selection in {"routing_topk", "moe_sieve"}:
         if not (0.0 < adapter.expert_topk_fraction <= 1.0):
             raise ConfigError(
                 "adapter.expert_topk_fraction must be in (0, 1]."

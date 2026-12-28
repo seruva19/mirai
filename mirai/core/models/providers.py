@@ -553,6 +553,10 @@ class ModelFamilyProvider:
     def supports_domain_expert_specialization(self, cfg: "TrainingConfig | None" = None) -> bool:
         return bool(self.domain_expert_specialization)
 
+    def supports_moe_sieve(self, cfg: "TrainingConfig") -> bool:
+        """Whether routed LoRA rows can be compacted before optimizer binding."""
+        return False
+
     def supports_esft_expert_selection(
         self, cfg: "TrainingConfig | None" = None
     ) -> bool:

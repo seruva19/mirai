@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from typing import Any
 
 from mirai.core.moe.calibration.selection import (
+    DeviceRoutingCounts,
     ExpertSelectionReport,
     apply_routing_topk_selection,
     iter_expert_lora_blocks,
@@ -43,7 +44,8 @@ def maybe_calibrate_expert_selection(session: Any) -> ExpertSelectionReport | No
     """
     config = session.config
     adapter = config.adapter
-    if str(getattr(adapter, "expert_selection", "all")).strip().lower() != "routing_topk":
+    mode = str(getattr(adapter, "expert_selection", "all")).strip().lower()
+    if mode not in {"routing_topk", "moe_sieve"}:
         return None
     if (existing := getattr(session, "expert_selection_report", None)) is not None:
         return existing
@@ -68,7 +70,7 @@ def maybe_calibrate_expert_selection(session: Any) -> ExpertSelectionReport | No
         )
         return None
 
-    steps = int(adapter.expert_calibration_steps)
+    steps = int(adapter.sieve_warmup_steps if mode == "moe_sieve" else adapter.expert_calibration_steps)
     fraction = float(adapter.expert_topk_fraction)
     sampling_context = resolve_step_sampling_context(session)
     build_batch = _build_training_batch_factory(
@@ -82,10 +84,10 @@ def maybe_calibrate_expert_selection(session: Any) -> ExpertSelectionReport | No
 
     trainer = session.trainer
     was_training = bool(getattr(transformer, "training", True))
-    accumulator: dict[str, Any] = {}
+    accumulator: dict[str, Any] = DeviceRoutingCounts() if mode == "moe_sieve" else {}
     _log(
         session,
-        f"[expert-selection] calibrating routing_topk: fraction={fraction} "
+        f"[expert-selection] calibrating {mode}: fraction={fraction} "
         f"steps={steps} layers={len(blocks)}",
     )
     # Router forward hooks capture routed counts before the pipeline clears the
@@ -110,6 +112,8 @@ def maybe_calibrate_expert_selection(session: Any) -> ExpertSelectionReport | No
         if missing:
             raise RuntimeError(f"Expert selection saw no routes for layers {missing[:4]}.")
 
+    if mode == "moe_sieve":
+        accumulator = {name: counts.cpu() for name, counts in accumulator.items()}
     report = apply_routing_topk_selection(
         transformer,
         accumulator,

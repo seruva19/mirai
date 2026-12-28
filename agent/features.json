@@ -9180,11 +9180,13 @@
         "documentation"
       ],
       "symbols": [
+        "DeviceRoutingCounts",
         "ExpertSelectionReport",
         "apply_routing_topk_selection"
       ],
       "config_keys": [
         "adapter.expert_selection",
+        "adapter.sieve_warmup_steps",
         "adapter.expert_topk_fraction",
         "adapter.expert_calibration_steps"
       ],

@@ -149,9 +149,22 @@ def accumulate_routing_counts(
     return accumulator
 
 
+class DeviceRoutingCounts(dict):
+    """Fixed-size integer histograms without device-to-host reads during calibration."""
+
+    def observe(self, name, indices, num_experts):
+        ids = indices.detach().reshape(-1).long()
+        if name not in self:
+            self[name] = ids.new_zeros(num_experts)
+        self[name].scatter_add_(0, ids, torch.ones_like(ids))
+
+
 def add_expert_selection_counts(
     accumulator: dict[str, Any], name: str, indices: Any, num_experts: int
 ) -> None:
+    if isinstance(accumulator, DeviceRoutingCounts):
+        accumulator.observe(name, indices, num_experts)
+        return
     counts = torch.bincount(
         indices.detach().reshape(-1).to(torch.long),
         minlength=num_experts,

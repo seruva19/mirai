@@ -5997,15 +5997,25 @@ Per-group LR multipliers ([`optimizer.py`](mirai/core/training/optim/optimizer.p
 
 - **Type:** str
 - **Default:** `"all"`
-- **Allowed / range:** `all`, `routing_topk`, `esft_gate`, `esft_token`
+- **Allowed / range:** `all`, `routing_topk`, `moe_sieve`, `esft_gate`, `esft_token`
 
 Selection policy. `routing_topk` is MoE-Sieve masking for routed-expert LoRA and requires a supported quantized expert format. `esft_gate` and `esft_token` build a per-layer expert-update plan from downstream routing affinity before optimizer construction. They require either direct `type="selected_expert"` tuning or a model-family provider that explicitly supports ESFT with `type="lora"` and the configured target preset.
+
+Experimental `moe_sieve` uses forward-only calibration before the first optimizer step on packed MAGI-2 Preview LoRA with `target_preset="attn_router_routed_experts"`. It enables sparse expert export and compacts factors to the hottest rows per layer, breaking ties by lower ID. Cold experts still run their base projections. Resume restores selected IDs before optimizer binding. Compare held-out loss, optimizer bytes and step latency with `all`.
+
+### `sieve_warmup_steps`
+
+- **Type:** int
+- **Default:** `8`
+- **Allowed / range:** positive integer
+
+Number of calibration batches for `moe_sieve`. Counts remain on device until selection.
 
 ### `expert_topk_fraction`
 
 - **Type:** float
 - **Default:** `0.25`
-- **Allowed / range:** in (0, 1] when `routing_topk`
+- **Allowed / range:** in (0, 1] when `routing_topk` or `moe_sieve`
 
 Fraction of experts kept after routing calibration.
 

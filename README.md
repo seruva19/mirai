@@ -392,7 +392,7 @@ configuration and compatibility rules are documented in
 - **Expert-aware LoRA allocation** — Explicit allocation and export contracts for dense, router, shared-MLP, and rank-3 expert-tensor targets.
 - **Activation-space expert LoRA** — Fuses adapter updates into active expert execution without materializing dense expert deltas (PERFT-E). [(paper)](https://aclanthology.org/2026.findings-eacl.232/) [(repo)](https://github.com/liuyilun2000/PERFT)
 - **Parallel expert low-rank adaptation** — Default-off adapter-owned routed parallel experts for supported native MoE families (experimental). [(paper)](https://aclanthology.org/2026.findings-eacl.232/) [(repo)](https://github.com/liuyilun2000/PERFT)
-- **Routing-aware expert selection** — Calibration selects experts whose adapter coverage best matches observed routing mass. [(paper)](https://arxiv.org/abs/2603.24044)
+- **Routing-aware expert selection** — Calibration selects experts by routing mass. Experimental `moe_sieve` compacts expert LoRA rows before optimizer binding. [(paper)](https://arxiv.org/abs/2603.24044)
 - **LoRA-FA adapters** — Fixes the A matrix to reduce trainable state and activation memory while updating B. [(paper)](https://arxiv.org/abs/2308.03303)
 - **LoftQ initialization** — Initializes adapters to compensate low-bit base quantization error before training. [(paper)](https://arxiv.org/abs/2310.08659)
 - **EVA and adaptive expert ranks** — Activation calibration allocates rank by explained variance under an explicit global budget. [(paper)](https://arxiv.org/abs/2410.07170)

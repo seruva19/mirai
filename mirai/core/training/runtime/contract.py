@@ -1563,13 +1563,18 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         not direct_expert or not bool(config.training.optimizer_cpu_offload),
         "adapter.type='selected_expert' does not support optimizer CPU offload.",
     )
-    if str(config.adapter.expert_selection).strip().lower() == "routing_topk":
+    if config.adapter.expert_selection == "moe_sieve":
+        provider = get_model_family_provider(config.model.type)
+        _check(provider is not None and provider.supports_moe_sieve(config)
+               and config.adapter.sparse_expert_export and not selected_ids,
+               "moe_sieve requires provider-supported compact routed LoRA and sparse export.")
+    if str(config.adapter.expert_selection).strip().lower() in {"routing_topk", "moe_sieve"}:
         from mirai.core.models.quantization import expert_quantization_formats
 
         _check(
             str(config.memory.frozen_weight_quantization).strip().lower()
             in expert_quantization_formats(),
-            "adapter.expert_selection='routing_topk' requires a quantized expert "
+            f"adapter.expert_selection='{config.adapter.expert_selection}' requires a quantized expert "
             "format supported by routed experts "
             "(routed-expert LoRA masking exists only on the quantized expert "
             "module; unquantized bf16 expert LoRA silently ignores the selection), "
