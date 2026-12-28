@@ -537,8 +537,11 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         "training.gradient_checkpointing must be one of: off, standard, selective, moe_only, aggressive.",
     )
     if normalize_checkpointing_mode(config.training.gradient_checkpointing) == "moe_only":
-        _check(not config.training.blocks_to_swap and config.memory.weight_residency_strategy == "disabled",
-               "moe_only requires resident blocks.")
+        _check(
+            not config.training.blocks_to_swap
+            and str(config.memory.weight_residency_strategy).strip().lower() == "disabled",
+            "moe_only requires resident blocks.",
+        )
     tape_policy = str(config.memory.activation_checkpointing_policy).strip().lower()
     tape_budget = float(config.memory.tape_sac_budget_gib)
     tape_recompute_moe_act = getattr(config.memory, "tape_sac_recompute_moe_act", False)
@@ -1563,7 +1566,7 @@ def validate_training_runtime_config(config: TrainingConfig) -> None:
         not direct_expert or not bool(config.training.optimizer_cpu_offload),
         "adapter.type='selected_expert' does not support optimizer CPU offload.",
     )
-    if config.adapter.expert_selection == "moe_sieve":
+    if str(config.adapter.expert_selection).strip().lower() == "moe_sieve":
         provider = get_model_family_provider(config.model.type)
         _check(provider is not None and provider.supports_moe_sieve(config)
                and config.adapter.sparse_expert_export and not selected_ids,

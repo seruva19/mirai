@@ -564,6 +564,8 @@ class Magi2PreviewPipeline(nn.Module, NativeVideoPipeline):
         self._sampler_graph_mode = family.get("sampler_graph", "off")
         self._block_residual_cache = residual_cache_range(family.get("block_residual_cache"))
         self._triton_rope = family.get("triton_rope", False)
+        if type(self._triton_rope) is not bool:
+            raise ValueError("MAGI-2 triton_rope must be a boolean.")
         self._attention_tile_size = family.get("attention_tile_size", 0)
         self._training_attention_window = training_window(family.get("training_attention_window"))
         if type(self._attention_tile_size) is not int or not 0 <= self._attention_tile_size <= 1024:

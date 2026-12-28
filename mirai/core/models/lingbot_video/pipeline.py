@@ -6355,7 +6355,7 @@ class LingBotVideoPipeline(nn.Module, AdaptiveRankPlanLineageHost, NativeVideoPi
                 raise ValueError(
                     "LingBot-Video H2D residency requires a configured LoRA adapter."
                 )
-            if self._gradient_checkpointing in {"off", "false", "none", "0", ""}:
+            if self._gradient_checkpointing in {"off", "false", "none", "0", "", "moe_only"}:
                 raise ValueError(
                     "LingBot-Video H2D residency requires training.gradient_checkpointing "
                     "to be standard or aggressive."
